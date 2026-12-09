@@ -131,6 +131,19 @@ fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
 }
 
+/// Full-width scripts (CJK, kana, Hangul) whose glyphs are one em wide.
+fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x3FFFD)
+}
+
 /// Emoji advance in multiples of the font size.
 const EMOJI_ADVANCE: f32 = 1.15;
 
@@ -146,6 +159,10 @@ pub fn text_width(text: &str, size: f32, mono: bool) -> f32 {
         }
         if is_emoji(c) {
             width += size * EMOJI_ADVANCE;
+            continue;
+        }
+        if is_wide(c) {
+            width += size;
             continue;
         }
         width += char_width(c, size, mono);
