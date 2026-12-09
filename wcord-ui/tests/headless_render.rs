@@ -182,6 +182,47 @@ fn emoji_picker_draws_cells() {
 }
 
 #[test]
+fn friends_view_and_profile_panel_draw() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.relationships = vec![serde_json::from_value(serde_json::json!({
+        "id": "1", "type": 1, "user": {"id": "1", "username": "alice"}
+    }))
+    .unwrap()];
+    app.friends_open = true;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Friends"), "{text}");
+    assert!(text.contains("alice"), "{text}");
+    assert!(!app.hit.friend_rows.is_empty(), "friend row clickable");
+
+    app.friends_open = false;
+    app.profile = Some(wcord_ui::app::ProfileView {
+        user_id: 1,
+        loading: false,
+        data: Some(
+            serde_json::from_value(serde_json::json!({
+                "user": {"id": "1", "username": "alice", "global_name": "Alice"},
+                "user_profile": {"bio": "hello bio"},
+                "mutual_guilds": [{"id": "10"}],
+                "guild_member": {"joined_at": "2026-01-02T03:04:05+00:00"}
+            }))
+            .unwrap(),
+        ),
+    });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Alice"), "{text}");
+    assert!(text.contains("hello bio"), "{text}");
+    assert!(text.contains("Member since 2026-01-02"), "{text}");
+    assert!(app.hit.profile_close.w > 0.0);
+    assert!(app.hit.profile_message.w > 0.0);
+}
+
+#[test]
 fn voice_channel_is_listed_and_mute_toggles() {
     let mut app = test_app();
     app.screen = Screen::Main;

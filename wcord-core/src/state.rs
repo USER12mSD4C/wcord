@@ -346,6 +346,15 @@ impl ClientState {
 
     // -------------------------------------------------------------- members
 
+    /// Best-known status for a user (first guild presence that has one).
+    pub fn status_of(&self, user_id: Snowflake) -> String {
+        self.presences
+            .iter()
+            .find(|((_, id), _)| *id == user_id)
+            .map(|(_, presence)| presence.status.clone())
+            .unwrap_or_else(|| "offline".into())
+    }
+
     pub fn member_rows(&self, guild_id: Snowflake) -> Vec<MemberRow> {
         let Some(guild) = self.guilds.get(&guild_id) else { return Vec::new() };
         let mut rows: Vec<MemberRow> = guild

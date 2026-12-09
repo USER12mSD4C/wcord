@@ -31,6 +31,10 @@ pub enum RestRequest {
     JoinThread { thread_id: Snowflake },
     /// Search (or trend, with an empty query) using Discord's GIF proxy.
     SearchGifs { query: String },
+    /// Friend list, pending requests and blocked users.
+    FetchRelationships,
+    /// Full profile of a user (bio, banner, mutual servers, guild member).
+    FetchUserProfile { user_id: Snowflake },
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +51,8 @@ pub enum RestOutcome {
     /// Request succeeded and has nothing to report (reactions, join, ...).
     Done,
     Gifs(Vec<GifResult>),
+    Relationships(Vec<Relationship>),
+    Profile(Box<UserProfile>),
     Error { status: Option<u16>, message: String, retry_after: Option<f64> },
 }
 
@@ -131,7 +137,9 @@ impl RestRequest {
             RestRequest::DeleteMessage { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } => "POST",
             RestRequest::JoinThread { .. } => "PUT",
-            RestRequest::SearchGifs { .. } => "GET",
+            RestRequest::SearchGifs { .. }
+            | RestRequest::FetchRelationships
+            | RestRequest::FetchUserProfile { .. } => "GET",
             RestRequest::AddReaction { .. } => "PUT",
             RestRequest::RemoveReaction { .. } => "DELETE",
             RestRequest::SendTyping { .. } | RestRequest::AckMessage { .. } => "POST",
@@ -175,6 +183,10 @@ impl RestRequest {
             RestRequest::JoinThread { thread_id } => {
                 format!("{api_base}/channels/{thread_id}/thread-members/@me")
             }
+            RestRequest::FetchRelationships => format!("{api_base}/users/@me/relationships"),
+            RestRequest::FetchUserProfile { user_id } => {
+                format!("{api_base}/users/{user_id}/profile?with_mutual_guilds=true")
+            }
             RestRequest::SearchGifs { query } => {
                 let query = query.trim();
                 if query.is_empty() {
@@ -213,6 +225,8 @@ impl RestRequest {
                 format!("PUT /channels/{thread_id}/thread-members")
             }
             RestRequest::SearchGifs { .. } => "GET /gifs".into(),
+            RestRequest::FetchRelationships => "GET /users/@me/relationships".into(),
+            RestRequest::FetchUserProfile { .. } => "GET /users/@me/profile".into(),
         }
     }
 
@@ -408,6 +422,14 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::AddReaction { .. }
         | RestRequest::RemoveReaction { .. }
         | RestRequest::JoinThread { .. } => RestOutcome::Done,
+        RestRequest::FetchRelationships => match serde_json::from_value::<Vec<Relationship>>(value) {
+            Ok(relationships) => RestOutcome::Relationships(relationships),
+            Err(e) => RestOutcome::Error { status: None, message: format!("bad relationships payload: {e}"), retry_after: None },
+        },
+        RestRequest::FetchUserProfile { .. } => match serde_json::from_value::<UserProfile>(value) {
+            Ok(profile) => RestOutcome::Profile(Box::new(profile)),
+            Err(e) => RestOutcome::Error { status: None, message: format!("bad profile payload: {e}"), retry_after: None },
+        },
         RestRequest::SearchGifs { .. } => {
             // Search returns an array; trending wraps it in an object.
             let list = match value {

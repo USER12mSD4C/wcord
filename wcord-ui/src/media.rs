@@ -426,6 +426,12 @@ pub fn guild_icon_url(guild: &Guild, size: u16) -> Option<String> {
     ))
 }
 
+/// Profile banner image (animated banners are GIFs, first frame shown).
+pub fn banner_url(user_id: u64, banner: &str, size: u16) -> String {
+    let ext = if banner.starts_with("a_") { "gif" } else { "png" };
+    format!("https://cdn.discordapp.com/banners/{user_id}/{banner}.{ext}?size={size}")
+}
+
 /// Group DM icon (Discord serves these from the channel-icons CDN).
 pub fn group_dm_icon_url(channel: &Channel, size: u16) -> Option<String> {
     let hash = channel.icon.as_ref()?;

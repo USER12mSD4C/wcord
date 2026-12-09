@@ -88,7 +88,11 @@ Notes:
   included) from the hover action bar.
 - Inline image attachments open in a full-window viewer (click to open,
   click or Esc to close).
-- Member list with avatars and presence; click a member to open a DM.
+- Member list with avatars and presence; click a member to open their
+  profile (banner, roles, bio, mutual servers, member since) with a Message
+  button that opens the DM.
+- Friends list (Friends button in the DM sidebar): friends, incoming and
+  outgoing requests, blocked users, with live status.
 - Sidebar user panel with avatar, name, status and the settings button.
 - Threads: nested under their parent channel, auto-joined when opened, and
   created from any message with the hover "thread" button.

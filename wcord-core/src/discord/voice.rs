@@ -503,7 +503,6 @@ impl Drop for AudioSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
 
@@ -615,7 +614,6 @@ mod tests {
 
         let (command_tx, commands) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
-        let waker: Waker = std::sync::Arc::new(|| {});
         let events_for_client = event_tx.clone();
         let client = std::thread::spawn(move || {
             let emit = move |event: VoiceEvent| {

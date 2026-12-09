@@ -620,7 +620,28 @@ impl WcordApp {
             self.composer_focused = true;
             return;
         }
+        if self.hit.profile_close.contains(position) {
+            self.profile = None;
+            self.dirty = true;
+            return;
+        }
+        if self.hit.profile_message.contains(position) {
+            if let Some(view) = self.profile.clone() {
+                self.open_dm(view.user_id);
+                self.profile = None;
+            }
+            return;
+        }
         if let Some((user, _)) = self.hit.member_rows.iter().find(|(_, rect)| rect.contains(position)) {
+            let user = *user;
+            self.open_profile(user);
+            return;
+        }
+        if self.hit.friends_button.contains(position) {
+            self.open_friends();
+            return;
+        }
+        if let Some((user, _)) = self.hit.friend_rows.iter().find(|(_, rect)| rect.contains(position)) {
             let user = *user;
             self.open_dm(user);
             return;

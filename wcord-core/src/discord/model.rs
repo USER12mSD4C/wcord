@@ -377,6 +377,58 @@ impl ReactionEmoji {
     }
 }
 
+pub const RELATIONSHIP_FRIEND: u8 = 1;
+pub const RELATIONSHIP_BLOCKED: u8 = 2;
+pub const RELATIONSHIP_INCOMING: u8 = 3;
+pub const RELATIONSHIP_OUTGOING: u8 = 4;
+
+/// One entry of the account's relationship list (friends, pending, blocked).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Relationship {
+    /// Same as `user.id`.
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+    #[serde(default)]
+    pub user: User,
+    #[serde(default)]
+    pub nickname: Option<String>,
+}
+
+/// `GET /users/{id}/profile` payload.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UserProfile {
+    #[serde(default)]
+    pub user: User,
+    #[serde(default)]
+    pub user_profile: Option<ProfileDetails>,
+    #[serde(default)]
+    pub mutual_guilds: Vec<MutualGuild>,
+    #[serde(default)]
+    pub guild_member: Option<Member>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfileDetails {
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub banner: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<u32>,
+    #[serde(default)]
+    pub pronouns: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MutualGuild {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub nick: Option<String>,
+}
+
 /// VOICE_STATE_UPDATE payload (only the fields a client needs).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct VoiceState {

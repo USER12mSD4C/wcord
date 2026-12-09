@@ -1448,6 +1448,26 @@ impl WcordApp {
                 }
             }
             None => {
+                let friends = Rect::new(sidebar.x + 8.0, y, row_width, 34.0);
+                if friends.bottom() <= content_bottom {
+                    if self.friends_open {
+                        paint.rounded(friends, 5.0, self.theme.background_selected);
+                    } else if hovered(mouse, friends) {
+                        paint.rounded(friends, 5.0, self.theme.background_hover);
+                    }
+                    paint.text_in(Rect::new(friends.x + 10.0, friends.y, friends.w - 40.0, friends.h), "Friends", 14.0, self.theme.text_bright, false, friends.w - 40.0);
+                    let pending = self
+                        .relationships
+                        .iter()
+                        .filter(|r| r.kind == wcord_core::discord::model::RELATIONSHIP_INCOMING)
+                        .count();
+                    if pending > 0 {
+                        paint.centered_text(friends.right() - 22.0, friends.y + 10.0, &pending.to_string(), 10.0, self.theme.danger, false);
+                    }
+                    self.hit.friends_button = friends;
+                    max_y = max_y.max(friends.bottom());
+                }
+                y += 38.0;
                 let dms = self.state.dm_channels();
                 if dms.is_empty() {
                     paint.text_top(sidebar.x + 16.0, y + 4.0, "No direct messages", SMALL_FONT, self.theme.text_muted, false);
@@ -1551,6 +1571,10 @@ impl WcordApp {
     }
 
     fn draw_chat(&mut self, paint: &mut Paint, chat: Rect) {
+        if self.friends_open {
+            self.draw_friends(paint, chat);
+            return;
+        }
         paint.rect(chat, self.theme.background_primary);
         paint.rect(
             Rect::new(chat.x, chat.y, chat.w, HEADER_H),
@@ -2060,6 +2084,10 @@ impl WcordApp {
     }
 
     fn draw_members(&mut self, paint: &mut Paint, area: Rect) {
+        if self.profile.is_some() {
+            self.draw_profile(paint, area);
+            return;
+        }
         let Some(guild_id) = self.active_guild else { return };
         let old_clip = paint.clip;
         paint.clip = Some(area);
@@ -2117,6 +2145,210 @@ impl WcordApp {
         }
         self.max_member_scroll = (max_y + self.member_scroll - area.bottom() + 12.0).max(0.0);
         self.member_scroll = self.member_scroll.clamp(0.0, self.max_member_scroll);
+        paint.clip = old_clip;
+    }
+
+    /// Friends list (Friends button in the DM sidebar).
+    fn draw_friends(&mut self, paint: &mut Paint, chat: Rect) {
+        use wcord_core::discord::model::{
+            RELATIONSHIP_BLOCKED, RELATIONSHIP_FRIEND, RELATIONSHIP_INCOMING, RELATIONSHIP_OUTGOING,
+        };
+        let old_clip = paint.clip;
+        paint.clip = Some(chat);
+        paint.rect(chat, self.theme.background_primary);
+        paint.rect(Rect::new(chat.x, chat.y, chat.w, HEADER_H), self.theme.background_primary);
+        paint.rect(
+            Rect::new(chat.x, chat.y + HEADER_H - 1.0, chat.w, 1.0),
+            with_alpha(self.theme.border, 0.8),
+        );
+        paint.text_top(chat.x + 16.0, 15.0, "Friends", 15.0, self.theme.text_bright, false);
+
+        let relationships = self.relationships.clone();
+        let sections: [(&str, u8); 4] = [
+            ("Pending", RELATIONSHIP_INCOMING),
+            ("Friends", RELATIONSHIP_FRIEND),
+            ("Outgoing", RELATIONSHIP_OUTGOING),
+            ("Blocked", RELATIONSHIP_BLOCKED),
+        ];
+        let mut y = HEADER_H + 10.0;
+        for (title, kind) in sections {
+            let mut entries: Vec<&wcord_core::discord::model::Relationship> =
+                relationships.iter().filter(|r| r.kind == kind).collect();
+            if entries.is_empty() {
+                continue;
+            }
+            if kind == RELATIONSHIP_FRIEND {
+                entries.sort_by_key(|r| {
+                    (self.state.status_of(r.user.id) == "offline", r.user.display_name().to_lowercase())
+                });
+            }
+            let color = match kind {
+                RELATIONSHIP_INCOMING => self.theme.warning,
+                RELATIONSHIP_BLOCKED => self.theme.danger,
+                _ => self.theme.text_muted,
+            };
+            paint.text_top(chat.x + 16.0, y, &format!("{title} - {}", entries.len()), 12.0, color, false);
+            y += 22.0;
+            for relationship in entries {
+                let rect = Rect::new(chat.x + 8.0, y, chat.w - 16.0, 44.0);
+                y += 46.0;
+                if rect.bottom() > chat.bottom() {
+                    continue;
+                }
+                if hovered(self.mouse, rect) {
+                    paint.rounded(rect, 6.0, self.theme.background_hover);
+                }
+                let user = &relationship.user;
+                let avatar = crate::media::avatar_url(user, crate::media::AVATAR_SIZE);
+                let avatar_rect = Rect::new(rect.x + 8.0, rect.y + 6.0, 32.0, 32.0);
+                if !self.try_draw_avatar_image(paint, avatar_rect, avatar, 16.0) {
+                    paint.circle(Vec2::new(rect.x + 24.0, rect.y + 22.0), 16.0, avatar_color(user.id));
+                    paint.centered_text(rect.x + 24.0, rect.y + 16.0, &user.initials(), 12.0, [1.0; 4], false);
+                }
+                paint.text_in(Rect::new(rect.x + 52.0, rect.y + 4.0, rect.w - 70.0, 20.0), user.display_name(), 14.0, self.theme.text_bright, false, rect.w - 70.0);
+                let subtitle = match kind {
+                    RELATIONSHIP_INCOMING => "incoming friend request".to_string(),
+                    RELATIONSHIP_OUTGOING => "request sent".to_string(),
+                    RELATIONSHIP_BLOCKED => "blocked".to_string(),
+                    _ => self.state.status_of(user.id),
+                };
+                paint.text_in(Rect::new(rect.x + 52.0, rect.y + 22.0, rect.w - 70.0, 18.0), &subtitle, 11.0, self.theme.text_muted, false, rect.w - 70.0);
+                self.hit.friend_rows.push((user.id, rect));
+            }
+            y += 8.0;
+        }
+        if relationships.is_empty() {
+            paint.text_top(chat.x + 16.0, y, "No friends loaded yet.", 12.0, self.theme.text_muted, false);
+        }
+        paint.clip = old_clip;
+    }
+
+    /// Profile panel (right side, replaces the member list while open).
+    fn draw_profile(&mut self, paint: &mut Paint, area: Rect) {
+        let Some(view) = self.profile.clone() else { return };
+        let old_clip = paint.clip;
+        paint.clip = Some(area);
+        paint.rect(area, self.theme.background_secondary);
+        paint.rect(Rect::new(area.x, area.y, area.w, HEADER_H), self.theme.background_secondary);
+        paint.text_top(area.x + 16.0, 15.0, "Profile", 15.0, self.theme.text_bright, false);
+        let close = Rect::new(area.right() - 36.0, 12.0, 24.0, 24.0);
+        if hovered(self.mouse, close) {
+            paint.rounded(close, 5.0, self.theme.background_hover);
+        }
+        paint.centered_text(close.x + close.w / 2.0, close.y + 4.0, "x", 13.0, self.theme.text_normal, false);
+        self.hit.profile_close = close;
+        paint.rect(
+            Rect::new(area.x, area.y + HEADER_H - 1.0, area.w, 1.0),
+            with_alpha(self.theme.border, 0.8),
+        );
+
+        let Some(profile) = view.data else {
+            paint.text_top(area.x + 16.0, HEADER_H + 16.0, "loading profile...", 12.0, self.theme.text_muted, false);
+            paint.clip = old_clip;
+            return;
+        };
+        let user = &profile.user;
+        let banner = profile.user_profile.as_ref().and_then(|d| d.banner.clone());
+        let accent = profile
+            .user_profile
+            .as_ref()
+            .and_then(|d| d.accent_color)
+            .map(role_color)
+            .unwrap_or(self.theme.accent);
+        let banner_rect = Rect::new(area.x + 8.0, HEADER_H + 8.0, area.w - 16.0, 64.0);
+        paint.rounded(banner_rect, 8.0, accent);
+        if let Some(hash) = banner {
+            let url = crate::media::banner_url(user.id, &hash, 600);
+            let id = crate::media::url_id(&url);
+            self.media.request(id, url, 600);
+            if let Some(image) = self.media.get(id) {
+                let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
+                paint.image(id, banner_rect, w, h, rgba, [1.0; 4], 8.0);
+            }
+        }
+        let avatar_rect = Rect::new(area.x + 16.0, banner_rect.bottom() - 24.0, 64.0, 64.0);
+        let avatar = crate::media::avatar_url(user, crate::media::AVATAR_SIZE);
+        if !self.try_draw_avatar_image(paint, avatar_rect, avatar, 32.0) {
+            paint.circle(Vec2::new(avatar_rect.x + 32.0, avatar_rect.y + 32.0), 32.0, avatar_color(user.id));
+            paint.centered_text(avatar_rect.x + 32.0, avatar_rect.y + 24.0, &user.initials(), 18.0, [1.0; 4], false);
+        }
+        let mut y = avatar_rect.bottom() + 6.0;
+        paint.text_top(area.x + 16.0, y, user.display_name(), 18.0, self.theme.text_bright, false);
+        y += 24.0;
+        paint.text_top(area.x + 16.0, y, &format!("@{}", user.username), 12.0, self.theme.text_muted, false);
+        y += 20.0;
+        if let Some(pronouns) = profile.user_profile.as_ref().and_then(|d| d.pronouns.clone()) {
+            paint.text_top(area.x + 16.0, y, &pronouns, 12.0, self.theme.text_muted, false);
+            y += 18.0;
+        }
+
+        // Role pills from the guild member.
+        if let (Some(member), Some(guild_id)) = (&profile.guild_member, self.active_guild) {
+            if let Some(guild) = self.state.guilds.get(&guild_id) {
+                let mut roles: Vec<&wcord_core::discord::model::Role> = guild
+                    .roles
+                    .iter()
+                    .filter(|role| member.roles.contains(&role.id) && role.id != guild.id)
+                    .collect();
+                roles.sort_by_key(|role| std::cmp::Reverse(role.position));
+                let mut x = area.x + 16.0;
+                let mut drawn = false;
+                for role in roles.iter().take(6) {
+                    let w = text_width(&role.name, 10.0, false) + 14.0;
+                    if x + w > area.right() - 12.0 {
+                        break;
+                    }
+                    let pill = Rect::new(x, y, w, 18.0);
+                    paint.rounded(pill, 9.0, with_alpha(role_color(role.color), 0.35));
+                    paint.text_in(pill, &role.name, 10.0, self.theme.text_normal, false, w);
+                    x += w + 6.0;
+                    drawn = true;
+                }
+                if drawn {
+                    y += 26.0;
+                }
+            }
+        }
+
+        if let Some(bio) = profile.user_profile.as_ref().and_then(|d| d.bio.clone()) {
+            if !bio.trim().is_empty() {
+                for line in wrap_text(&bio, area.w - 32.0, 12.0, false).into_iter().take(6) {
+                    paint.text_top(area.x + 16.0, y, &line, 12.0, self.theme.text_normal, false);
+                    y += 17.0;
+                }
+                y += 6.0;
+            }
+        }
+        if !profile.mutual_guilds.is_empty() {
+            paint.text_top(area.x + 16.0, y, &format!("{} mutual server(s)", profile.mutual_guilds.len()), 11.0, self.theme.text_muted, false);
+            y += 16.0;
+            for mutual in profile.mutual_guilds.iter().take(5) {
+                let name = self
+                    .state
+                    .guilds
+                    .get(&mutual.id)
+                    .map(|guild| guild.name.clone())
+                    .unwrap_or_else(|| mutual.id.to_string());
+                paint.text_top(area.x + 16.0, y, &format!("- {name}"), 11.0, self.theme.text_muted, false);
+                y += 15.0;
+            }
+            y += 6.0;
+        }
+        if let Some(joined) = profile.guild_member.as_ref().and_then(|m| m.joined_at.as_ref()) {
+            let date = joined.split('T').next().unwrap_or(joined);
+            paint.text_top(area.x + 16.0, y, &format!("Member since {date}"), 11.0, self.theme.text_muted, false);
+            y += 18.0;
+        }
+
+        let message = Rect::new(area.x + 16.0, (area.bottom() - 46.0).max(y + 6.0), area.w - 32.0, 32.0);
+        let color = if hovered(self.mouse, message) {
+            lighten(self.theme.accent, 0.1)
+        } else {
+            self.theme.accent
+        };
+        paint.rounded(message, 6.0, color);
+        paint.centered_text(message.x + message.w / 2.0, message.y + 8.0, "Message", 12.0, [1.0; 4], false);
+        self.hit.profile_message = message;
         paint.clip = old_clip;
     }
 

@@ -88,6 +88,14 @@ pub struct ViewerImage {
     pub filename: String,
 }
 
+/// User profile shown in the right-hand panel.
+#[derive(Debug, Clone)]
+pub struct ProfileView {
+    pub user_id: Snowflake,
+    pub loading: bool,
+    pub data: Option<UserProfile>,
+}
+
 /// One row of the in-app file browser.
 #[derive(Debug, Clone)]
 pub struct FileEntry {
@@ -165,6 +173,8 @@ pub enum Pending {
     CreateThread { channel_id: Snowflake, message_id: Snowflake },
     Gifs,
     JoinThread { thread_id: Snowflake },
+    Relationships,
+    Profile { user_id: Snowflake },
     Ack,
     Reaction,
 }
@@ -224,6 +234,10 @@ pub struct Hitboxes {
     pub composer_file: Rect,
     pub voice_mute: Rect,
     pub voice_deaf: Rect,
+    pub friends_button: Rect,
+    pub friend_rows: Vec<(Snowflake, Rect)>,
+    pub profile_close: Rect,
+    pub profile_message: Rect,
     pub file_rows: Vec<(usize, Rect)>,
     pub file_close: Rect,
     pub file_panel: Rect,
@@ -298,6 +312,10 @@ pub struct WcordApp {
     pub voice_connected: bool,
     pub self_mute: bool,
     pub self_deaf: bool,
+    pub relationships: Vec<Relationship>,
+    pub friends_open: bool,
+    pub profile: Option<ProfileView>,
+    pub profile_scroll: f32,
     pub search_open: bool,
     pub search: TextInput,
     pub search_results: Vec<SearchHit>,
@@ -402,6 +420,10 @@ impl WcordApp {
             voice_connected: false,
             self_mute: false,
             self_deaf: false,
+            relationships: Vec::new(),
+            friends_open: false,
+            profile: None,
+            profile_scroll: 0.0,
             search_open: false,
             search: TextInput::default(),
             search_results: Vec::new(),
@@ -858,6 +880,7 @@ impl WcordApp {
                 if self.active_guild.is_none() && self.active_channel.is_none() {
                     self.auto_select();
                 }
+                self.request(Pending::Relationships, RestRequest::FetchRelationships);
             }
             GatewayEvent::VoiceState(voice) => {
                 let me = self.state.me.as_ref().map(|me| me.id);
@@ -946,6 +969,19 @@ impl WcordApp {
                 self.state.remove_message(channel_id, message_id);
             }
             RestOutcome::Typing | RestOutcome::Acked | RestOutcome::Done => {}
+            RestOutcome::Relationships(relationships) => {
+                self.relationships = relationships;
+            }
+            RestOutcome::Profile(profile) => {
+                if let Pending::Profile { user_id } = pending {
+                    if let Some(open) = &mut self.profile {
+                        if open.user_id == user_id {
+                            open.data = Some(*profile);
+                            open.loading = false;
+                        }
+                    }
+                }
+            }
             RestOutcome::Gifs(gifs) => {
                 if let Some(picker) = &mut self.gif_picker {
                     picker.results = gifs;
@@ -1042,6 +1078,7 @@ impl WcordApp {
     }
 
     pub fn select_channel(&mut self, channel_id: Snowflake) {
+        self.friends_open = false;
         self.active_channel = Some(channel_id);
         self.composer_focused = true;
         self.reply_to = None;
@@ -1076,6 +1113,7 @@ impl WcordApp {
     }
 
     pub fn select_guild(&mut self, guild_id: Option<Snowflake>) {
+        self.friends_open = false;
         self.active_guild = guild_id;
         self.channel_scroll = 0.0;
         self.member_scroll = 0.0;
@@ -1333,6 +1371,24 @@ impl WcordApp {
             self.toast_text("at most 5 attachments per message");
         }
         self.file_picker = None;
+        self.dirty = true;
+    }
+
+    // -------------------------------------------------------------- friends
+
+    /// Show the friends list and refresh it from Discord.
+    pub fn open_friends(&mut self) {
+        self.friends_open = true;
+        self.active_channel = None;
+        self.request(Pending::Relationships, RestRequest::FetchRelationships);
+        self.dirty = true;
+    }
+
+    /// Open the profile panel for a user.
+    pub fn open_profile(&mut self, user_id: Snowflake) {
+        self.profile = Some(ProfileView { user_id, loading: true, data: None });
+        self.profile_scroll = 0.0;
+        self.request(Pending::Profile { user_id }, RestRequest::FetchUserProfile { user_id });
         self.dirty = true;
     }
 
