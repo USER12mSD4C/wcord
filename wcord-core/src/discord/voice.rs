@@ -41,6 +41,8 @@ pub enum VoiceCommand {
         /// Voice token from `VOICE_SERVER_UPDATE`.
         token: String,
     },
+    /// Mute or unmute the microphone.
+    SetMute { muted: bool },
     /// Leave the current connection.
     Disconnect,
     /// Stop the worker.
@@ -112,6 +114,9 @@ fn voice_session(
     let mut ssrc = 0u32;
     let mut sink: Option<AudioSink> = None;
     let mut receiving = false;
+    let mut server_addr: Option<SocketAddr> = None;
+    let muted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut _microphone: Option<MicSender> = None;
 
     loop {
         // Commands.
@@ -124,6 +129,9 @@ fn voice_session(
                 Ok(VoiceCommand::Stop) => {
                     let _ = socket.close(None);
                     return SessionEnd::Stopped;
+                }
+                Ok(VoiceCommand::SetMute { muted: muted_now }) => {
+                    muted.store(muted_now, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(VoiceCommand::Connect { .. }) => {}
                 Err(TryRecvError::Empty) => break,
@@ -192,6 +200,7 @@ fn voice_session(
                             Ok(server) => server,
                             Err(error) => return SessionEnd::Error(format!("voice server address: {error}")),
                         };
+                        server_addr = Some(server);
                         let bound = match UdpSocket::bind("0.0.0.0:0") {
                             Ok(bound) => bound,
                             Err(error) => return SessionEnd::Error(format!("voice udp bind: {error}")),
@@ -234,6 +243,13 @@ fn voice_session(
                         key_bytes.copy_from_slice(&key);
                         secret_key = Some(key_bytes);
                         sink = AudioSink::new();
+                        // Announce that we speak, then start the microphone.
+                        let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }));
+                        if let (Some(socket_udp), Some(server)) = (udp.as_ref(), server_addr) {
+                            if let Ok(send_socket) = socket_udp.try_clone() {
+                                _microphone = MicSender::start(send_socket, server, key_bytes, ssrc, muted.clone());
+                            }
+                        }
                         emit(VoiceEvent::Connected { ssrc });
                     }
                     6 => {} // heartbeat ack
@@ -371,8 +387,16 @@ struct OpusDecoder {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct OpusEncoder {
+    _private: [u8; 0],
+}
+
 #[link(name = "opus")]
 extern "C" {
+    fn opus_encoder_create(fs: i32, channels: i32, application: i32, error: *mut i32) -> *mut OpusEncoder;
+    fn opus_encode(encoder: *mut OpusEncoder, pcm: *const i16, frame_size: i32, data: *mut u8, max_data_bytes: i32) -> i32;
+    fn opus_encoder_destroy(encoder: *mut OpusEncoder);
     fn opus_decoder_create(fs: i32, channels: i32, error: *mut i32) -> *mut OpusDecoder;
     fn opus_decode(
         decoder: *mut OpusDecoder,
@@ -426,6 +450,7 @@ extern "C" {
         error: *mut i32,
     ) -> *mut PaSimple;
     fn pa_simple_write(stream: *mut PaSimple, data: *const u8, bytes: usize, error: *mut i32) -> i32;
+    fn pa_simple_read(stream: *mut PaSimple, data: *mut u8, bytes: usize, error: *mut i32) -> i32;
     fn pa_simple_free(stream: *mut PaSimple);
 }
 
@@ -500,6 +525,130 @@ impl Drop for AudioSink {
     }
 }
 
+/// 20 ms of 48 kHz stereo audio: one opus frame.
+const FRAME_SAMPLES: usize = 960;
+
+/// Microphone capture, opus encoding and RTP encryption on its own thread.
+struct MicSender {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MicSender {
+    fn start(
+        socket: UdpSocket,
+        server: SocketAddr,
+        key: [u8; 32],
+        ssrc: u32,
+        muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Self> {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("wcord-mic".into())
+            .spawn(move || mic_loop(socket, server, key, ssrc, muted, stop_thread))
+            .ok()?;
+        Some(Self { stop, _handle: Some(handle) })
+    }
+}
+
+impl Drop for MicSender {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn mic_loop(
+    socket: UdpSocket,
+    server: SocketAddr,
+    key: [u8; 32],
+    ssrc: u32,
+    muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    unsafe {
+        let mut error = 0i32;
+        // OPUS_APPLICATION_VOIP keeps latency low and tunes for speech.
+        let encoder = opus_encoder_create(48_000, 2, 2_048, &mut error);
+        if encoder.is_null() || error != 0 {
+            return;
+        }
+        let spec = PaSampleSpec { format: 3 /* S16LE */, rate: 48_000, channels: 2 };
+        let mut map = PaChannelMap { channels: 2, map: [0; 32] };
+        map.map[0] = 1;
+        map.map[1] = 2;
+        let stream = pa_simple_new(
+            std::ptr::null(),
+            b"wcord\0".as_ptr() as *const i8,
+            2, // record
+            std::ptr::null(),
+            b"voice-in\0".as_ptr() as *const i8,
+            &spec,
+            &map,
+            std::ptr::null(),
+            &mut error,
+        );
+        if stream.is_null() {
+            opus_encoder_destroy(encoder);
+            return;
+        }
+        let mut pcm = [0i16; FRAME_SAMPLES * 2];
+        let mut encoded = [0u8; 4000];
+        let mut sequence: u16 = 0;
+        let mut timestamp: u32 = 0;
+        let mut counter: u32 = 0;
+        while !stop.load(Ordering::Relaxed) {
+            let mut error = 0i32;
+            let bytes = std::mem::size_of_val(&pcm);
+            if pa_simple_read(stream, pcm.as_mut_ptr() as *mut u8, bytes, &mut error) < 0 {
+                break;
+            }
+            if muted.load(Ordering::Relaxed) {
+                continue;
+            }
+            let len = opus_encode(encoder, pcm.as_ptr(), FRAME_SAMPLES as i32, encoded.as_mut_ptr(), encoded.len() as i32);
+            if len <= 0 {
+                continue;
+            }
+            let header = rtp_header(sequence, timestamp, ssrc);
+            let packet = encrypt_packet(&key, counter, &header, &encoded[..len as usize]);
+            let _ = socket.send_to(&packet, server);
+            sequence = sequence.wrapping_add(1);
+            timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
+            counter = counter.wrapping_add(1);
+        }
+        pa_simple_free(stream);
+        opus_encoder_destroy(encoder);
+    }
+}
+
+fn rtp_header(sequence: u16, timestamp: u32, ssrc: u32) -> [u8; 12] {
+    let mut header = [0u8; 12];
+    header[0] = 0x80; // version 2
+    header[1] = 0x78; // opus
+    header[2..4].copy_from_slice(&sequence.to_be_bytes());
+    header[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    header[8..12].copy_from_slice(&ssrc.to_be_bytes());
+    header
+}
+
+/// Encrypt one outgoing RTP packet (AES-256-GCM, `rtpsize` nonce layout).
+pub fn encrypt_packet(key: &[u8; 32], counter: u32, header: &[u8; 12], payload: &[u8]) -> Vec<u8> {
+    let cipher = Aes256Gcm::new_from_slice(key).expect("32-byte key");
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes[..8].copy_from_slice(&header[..8]);
+    nonce_bytes[8..].copy_from_slice(&counter.to_le_bytes());
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let mut buffer = payload.to_vec();
+    let tag = cipher.encrypt_in_place_detached(nonce, b"", &mut buffer).expect("encrypt");
+    let mut packet = header.to_vec();
+    packet.extend_from_slice(&buffer);
+    packet.extend_from_slice(&tag);
+    packet.extend_from_slice(&counter.to_le_bytes());
+    packet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,21 +674,45 @@ mod tests {
         assert!(decrypt_packet(&[8u8; 32], &packet).is_none());
     }
 
-    /// Mirror of the client-side encryption, for tests only.
     fn encrypt_test_packet(key: &[u8; 32], counter: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
-        let cipher = Aes256Gcm::new_from_slice(key).unwrap();
-        let header = [0x80u8, 0x78, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, ssrc.to_be_bytes()[0], ssrc.to_be_bytes()[1], ssrc.to_be_bytes()[2], ssrc.to_be_bytes()[3]];
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..8].copy_from_slice(&header[..8]);
-        nonce_bytes[8..].copy_from_slice(&counter.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let mut buffer = payload.to_vec();
-        let tag = cipher.encrypt_in_place_detached(nonce, b"", &mut buffer).unwrap();
-        let mut packet = header.to_vec();
-        packet.extend_from_slice(&buffer);
-        packet.extend_from_slice(&tag);
-        packet.extend_from_slice(&counter.to_le_bytes());
-        packet
+        let header = rtp_header(1, 2, ssrc);
+        encrypt_packet(key, counter, &header, payload)
+    }
+
+    /// Real audio stack check: capture one frame from the default source and
+    /// encode it with opus. Opt-in because it needs a microphone.
+    #[test]
+    #[ignore = "needs an audio server and a microphone"]
+    fn mic_capture_and_opus_encode_work() {
+        unsafe {
+            let mut error = 0i32;
+            let encoder = opus_encoder_create(48_000, 2, 2_048, &mut error);
+            assert!(!encoder.is_null() && error == 0, "opus encoder: {error}");
+            let spec = PaSampleSpec { format: 3, rate: 48_000, channels: 2 };
+            let mut map = PaChannelMap { channels: 2, map: [0; 32] };
+            map.map[0] = 1;
+            map.map[1] = 2;
+            let stream = pa_simple_new(
+                std::ptr::null(),
+                b"wcord\0".as_ptr() as *const i8,
+                2,
+                std::ptr::null(),
+                b"voice-test\0".as_ptr() as *const i8,
+                &spec,
+                &map,
+                std::ptr::null(),
+                &mut error,
+            );
+            assert!(!stream.is_null(), "no audio source: {error}");
+            let mut pcm = [0i16; FRAME_SAMPLES * 2];
+            let read = pa_simple_read(stream, pcm.as_mut_ptr() as *mut u8, std::mem::size_of_val(&pcm), &mut error);
+            assert!(read >= 0, "capture failed: {error}");
+            let mut encoded = [0u8; 4000];
+            let len = opus_encode(encoder, pcm.as_ptr(), FRAME_SAMPLES as i32, encoded.as_mut_ptr(), encoded.len() as i32);
+            assert!(len > 0, "encode failed: {len}");
+            pa_simple_free(stream);
+            opus_encoder_destroy(encoder);
+        }
     }
 
     /// Full handshake against a mock voice gateway and UDP socket.

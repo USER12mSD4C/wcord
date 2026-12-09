@@ -167,6 +167,11 @@ impl Network {
         let _ = self.voice_tx.send(VoiceCommand::Disconnect);
     }
 
+    /// Mute or unmute the microphone in the voice worker.
+    pub fn voice_set_mute(&self, muted: bool) {
+        let _ = self.voice_tx.send(VoiceCommand::SetMute { muted });
+    }
+
     pub fn submit_mfa(&self, code: &str, ticket: &str) {
         let _ = self.auth_tx.send(LoginCommand::Mfa {
             code: code.to_string(),

@@ -1449,6 +1449,8 @@ impl WcordApp {
         if let Some(channel) = self.voice_channel {
             self.network.voice_state(self.voice_guild, Some(channel), self.self_mute, self.self_deaf);
         }
+        // Deafened means we send nothing either.
+        self.network.voice_set_mute(self.self_mute || self.self_deaf);
         self.dirty = true;
     }
 
