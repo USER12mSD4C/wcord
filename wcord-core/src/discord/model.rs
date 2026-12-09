@@ -1,0 +1,506 @@
+//! Discord data model (the subset of objects wcord needs).
+//!
+//! Only fields that are useful for a fast, low-memory text client are kept.
+//! Everything unknown is ignored by serde, which is exactly what we want:
+//! Discord adds fields all the time.
+
+use serde::{Deserialize, Serialize};
+
+pub type Snowflake = u64;
+
+/// Discord sends snowflakes as strings. Keep them as u64 in memory (8 bytes)
+/// and convert at the (de)serialization boundary.
+pub mod snowflake {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+
+    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub mod option {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let raw = Option::<String>::deserialize(deserializer)?;
+            match raw {
+                None => Ok(None),
+                Some(raw) => raw.parse().map(Some).map_err(serde::de::Error::custom),
+            }
+        }
+
+        pub fn serialize<S>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            match value {
+                None => serializer.serialize_none(),
+                Some(value) => serializer.serialize_str(&value.to_string()),
+            }
+        }
+    }
+
+    pub mod vec {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let raw = Vec::<String>::deserialize(deserializer)?;
+            raw.into_iter()
+                .map(|s| s.parse().map_err(serde::de::Error::custom))
+                .collect()
+        }
+
+        pub fn serialize<S>(value: &[u64], serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            use serde::Serialize;
+            let raw: Vec<String> = value.iter().map(|v| v.to_string()).collect();
+            raw.serialize(serializer)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct User {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub global_name: Option<String>,
+    #[serde(default)]
+    pub discriminator: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub bot: bool,
+}
+
+impl User {
+    pub fn display_name(&self) -> &str {
+        self.global_name.as_deref().unwrap_or(&self.username)
+    }
+
+    pub fn tag(&self) -> String {
+        match &self.discriminator {
+            Some(d) if d != "0" => format!("{}#{}", self.username, d),
+            _ => self.username.clone(),
+        }
+    }
+
+    pub fn initials(&self) -> String {
+        let name = self.display_name();
+        let mut out = String::new();
+        for word in name.split_whitespace().take(2) {
+            if let Some(c) = word.chars().next() {
+                out.push(c.to_ascii_uppercase());
+            }
+        }
+        if out.is_empty() {
+            out.push('?');
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Role {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: u32,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
+    pub hoist: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Member {
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default, with = "snowflake::vec")]
+    pub roles: Vec<Snowflake>,
+    #[serde(default)]
+    pub joined_at: Option<String>,
+}
+
+impl Member {
+    pub fn display_name(&self) -> &str {
+        self.nick
+            .as_deref()
+            .or_else(|| self.user.as_ref().map(|u| u.display_name()))
+            .unwrap_or("unknown")
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Activity {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Presence {
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub activities: Vec<Activity>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Guild {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default, with = "snowflake::option")]
+    pub owner_id: Option<Snowflake>,
+    #[serde(default)]
+    pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub members: Vec<Member>,
+    #[serde(default)]
+    pub roles: Vec<Role>,
+    #[serde(default)]
+    pub presences: Vec<Presence>,
+    #[serde(default)]
+    pub threads: Vec<Channel>,
+    #[serde(default)]
+    pub unavailable: bool,
+}
+
+impl Guild {
+    pub fn initials(&self) -> String {
+        let mut out = String::new();
+        for word in self.name.split_whitespace().take(2) {
+            if let Some(c) = word.chars().next() {
+                out.push(c.to_ascii_uppercase());
+            }
+        }
+        if out.is_empty() {
+            out.push('?');
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ThreadMetadata {
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub auto_archive_duration: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Channel {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub position: Option<i32>,
+    #[serde(default, with = "snowflake::option")]
+    pub parent_id: Option<Snowflake>,
+    #[serde(default)]
+    pub recipients: Vec<User>,
+    #[serde(default, with = "snowflake::option")]
+    pub last_message_id: Option<Snowflake>,
+    #[serde(default)]
+    pub nsfw: bool,
+    #[serde(default)]
+    pub thread_metadata: Option<ThreadMetadata>,
+    #[serde(default)]
+    pub member_count: Option<u32>,
+    #[serde(default)]
+    pub message_count: Option<u32>,
+    #[serde(default, with = "snowflake::option")]
+    pub owner_id: Option<Snowflake>,
+}
+
+pub const CHANNEL_TEXT: u8 = 0;
+pub const CHANNEL_DM: u8 = 1;
+pub const CHANNEL_VOICE: u8 = 2;
+pub const CHANNEL_GROUP_DM: u8 = 3;
+pub const CHANNEL_CATEGORY: u8 = 4;
+pub const CHANNEL_ANNOUNCEMENT: u8 = 5;
+pub const CHANNEL_STORE: u8 = 6;
+pub const CHANNEL_THREAD: u8 = 11;
+pub const CHANNEL_FORUM: u8 = 15;
+
+impl Channel {
+    pub fn is_dm(&self) -> bool {
+        matches!(self.kind, CHANNEL_DM | CHANNEL_GROUP_DM)
+    }
+
+    pub fn is_thread(&self) -> bool {
+        matches!(self.kind, 10 | 11 | 12)
+    }
+
+    pub fn is_text_like(&self) -> bool {
+        matches!(
+            self.kind,
+            CHANNEL_TEXT | CHANNEL_ANNOUNCEMENT | CHANNEL_THREAD | CHANNEL_FORUM
+        ) || self.is_dm()
+            || self.is_thread()
+    }
+
+    /// Name shown in the sidebar / header. DMs have no `name`, so derive one
+    /// from the recipients.
+    pub fn display_name(&self, me: Option<&User>) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        match self.kind {
+            CHANNEL_DM => {
+                let other = self
+                    .recipients
+                    .iter()
+                    .find(|u| me.map(|me| me.id != u.id).unwrap_or(true))
+                    .or_else(|| self.recipients.first());
+                other.map(|u| u.display_name().to_string()).unwrap_or_else(|| "Direct Message".into())
+            }
+            CHANNEL_GROUP_DM => {
+                let names: Vec<&str> = self
+                    .recipients
+                    .iter()
+                    .filter(|u| me.map(|me| me.id != u.id).unwrap_or(true))
+                    .map(|u| u.display_name())
+                    .collect();
+                if names.is_empty() {
+                    "Group DM".into()
+                } else {
+                    names.join(", ")
+                }
+            }
+            _ => "unknown-channel".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Attachment {
+    #[serde(default, with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Embed {
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MessageReference {
+    #[serde(default, with = "snowflake::option")]
+    pub message_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub channel_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ReactionEmoji {
+    #[serde(default, with = "snowflake::option")]
+    pub id: Option<Snowflake>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl ReactionEmoji {
+    /// Stable identity: custom emoji by id, unicode emoji by name.
+    pub fn key(&self) -> String {
+        match self.id {
+            Some(id) => format!("{}:{id}", self.name.clone().unwrap_or_default()),
+            None => self.name.clone().unwrap_or_default(),
+        }
+    }
+
+    /// The value Discord's reaction endpoints expect.
+    pub fn api_name(&self) -> String {
+        match self.id {
+            Some(id) => format!("{}:{id}", self.name.clone().unwrap_or_default()),
+            None => self.name.clone().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Reaction {
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub me: bool,
+    #[serde(default)]
+    pub emoji: ReactionEmoji,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Message {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(with = "snowflake")]
+    pub channel_id: Snowflake,
+    #[serde(default)]
+    pub author: User,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub referenced_message: Option<Box<Message>>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub embeds: Vec<Embed>,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    #[serde(default)]
+    pub nonce: Option<serde_json::Value>,
+    #[serde(default)]
+    pub mentions: Vec<User>,
+    #[serde(default)]
+    pub message_reference: Option<MessageReference>,
+    /// Local-only flag for optimistic messages that have not been confirmed.
+    #[serde(skip)]
+    pub pending: bool,
+}
+
+impl Message {
+    pub fn nonce_key(&self) -> Option<String> {
+        self.nonce.as_ref().map(|n| match n {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MessageUpdate {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(with = "snowflake")]
+    pub channel_id: Snowflake,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub embeds: Option<Vec<Embed>>,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UnavailableGuild {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub unavailable: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReadState {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, with = "snowflake::option")]
+    pub last_message_id: Option<Snowflake>,
+    #[serde(default)]
+    pub mention_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Ready {
+    pub user: User,
+    #[serde(default)]
+    pub guilds: Vec<UnavailableGuild>,
+    #[serde(default)]
+    pub private_channels: Vec<Channel>,
+    #[serde(default)]
+    pub read_state: Vec<ReadState>,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub resume_gateway_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GatewayPayload {
+    #[serde(default)]
+    pub op: u8,
+    #[serde(default)]
+    pub d: serde_json::Value,
+    #[serde(default)]
+    pub s: Option<u64>,
+    #[serde(default)]
+    pub t: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snowflake_is_parsed_from_string() {
+        let user: User = serde_json::from_str(r#"{"id":"123456789012345678","username":"a"}"#).unwrap();
+        assert_eq!(user.id, 123456789012345678);
+    }
+
+    #[test]
+    fn missing_optional_fields_are_tolerated() {
+        let msg: Message =
+            serde_json::from_str(r#"{"id":"1","channel_id":"2","content":"hi"}"#).unwrap();
+        assert_eq!(msg.channel_id, 2);
+        assert_eq!(msg.content, "hi");
+        assert!(!msg.pending);
+    }
+}

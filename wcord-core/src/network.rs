@@ -1,0 +1,175 @@
+//! Threading glue: one WebSocket thread + one REST thread, both talking to
+//! the UI through channels. The UI is woken with a `waker` callback instead
+//! of polling, which keeps idle CPU usage near zero.
+
+use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
+use crate::discord::login::{self, LoginCommand, LoginEvent};
+use crate::discord::qr_login::{self, QrCommand, QrEvent};
+use crate::discord::rest::{self, RestCommand, RestEvent, RestOutcome, RestRequest};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+/// A cheap "wake the UI thread" callback (usually an EventLoopProxy).
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug)]
+pub enum NetMsg {
+    Gateway(GatewayEvent),
+    Rest { id: u64, outcome: RestOutcome },
+    Qr(QrEvent),
+    Auth(LoginEvent),
+    RateLimited { retry_after: f64 },
+    Log(String),
+}
+
+pub struct Network {
+    gateway_tx: Sender<GatewayCommand>,
+    rest_tx: Sender<RestCommand>,
+    qr_tx: Sender<QrCommand>,
+    auth_tx: Sender<LoginCommand>,
+    gateway_rx: Receiver<GatewayEvent>,
+    rest_rx: Receiver<RestEvent>,
+    qr_rx: Receiver<QrEvent>,
+    auth_rx: Receiver<LoginEvent>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Network {
+    pub fn spawn(waker: Waker, gateway_url: String, api_base: String, intents: Option<u64>) -> Self {
+        let (gateway_tx, gateway_cmds) = mpsc::channel();
+        let (gateway_events, gateway_rx) = mpsc::channel();
+        let (rest_tx, rest_cmds) = mpsc::channel();
+        let (rest_events, rest_rx) = mpsc::channel();
+        let (qr_tx, qr_cmds) = mpsc::channel();
+        let (qr_events, qr_rx) = mpsc::channel();
+        let (auth_tx, auth_cmds) = mpsc::channel();
+        let (auth_events, auth_rx) = mpsc::channel();
+
+        let waker_gw = waker.clone();
+        let gateway_handle = std::thread::Builder::new()
+            .name("wcord-gateway".into())
+            .spawn(move || gateway::run_gateway(gateway_cmds, gateway_events, waker_gw, gateway_url, intents))
+            .expect("spawn gateway thread");
+
+        let waker_rest = waker.clone();
+        let rest_api_base = api_base.clone();
+        let rest_handle = std::thread::Builder::new()
+            .name("wcord-rest".into())
+            .spawn(move || rest::run_rest(rest_cmds, rest_events, waker_rest, rest_api_base, None))
+            .expect("spawn rest thread");
+
+        let qr_api_base = api_base.clone();
+        let waker_qr = waker.clone();
+        let qr_handle = std::thread::Builder::new()
+            .name("wcord-qr-login".into())
+            .spawn(move || qr_login::run_qr_login(qr_cmds, qr_events, waker_qr, qr_api_base))
+            .expect("spawn qr login thread");
+
+        let waker_auth = waker.clone();
+        let auth_handle = std::thread::Builder::new()
+            .name("wcord-login".into())
+            .spawn(move || login::run_login(auth_cmds, auth_events, waker_auth, api_base))
+            .expect("spawn login thread");
+
+        Self {
+            gateway_tx,
+            rest_tx,
+            qr_tx,
+            auth_tx,
+            gateway_rx,
+            rest_rx,
+            qr_rx,
+            auth_rx,
+            handles: vec![gateway_handle, rest_handle, qr_handle, auth_handle],
+        }
+    }
+
+    pub fn start(&self, token: &str, status: &str) {
+        let _ = self.rest_tx.send(RestCommand::SetToken(Some(token.to_string())));
+        let _ = self.gateway_tx.send(GatewayCommand::Start {
+            token: token.to_string(),
+            status: status.to_string(),
+        });
+    }
+
+    pub fn set_token(&self, token: Option<&str>) {
+        let _ = self.rest_tx.send(RestCommand::SetToken(token.map(str::to_string)));
+    }
+
+    pub fn stop(&self) {
+        let _ = self.gateway_tx.send(GatewayCommand::Stop);
+        let _ = self.rest_tx.send(RestCommand::SetToken(None));
+    }
+
+    pub fn set_presence(&self, status: &str) {
+        let _ = self.gateway_tx.send(GatewayCommand::Presence { status: status.to_string() });
+    }
+
+    pub fn rest(&self, id: u64, request: RestRequest) {
+        let _ = self.rest_tx.send(RestCommand::Request { id, request });
+    }
+
+    /// Begin the QR login flow (opens a remote-auth websocket).
+    pub fn start_qr(&self) {
+        let _ = self.qr_tx.send(QrCommand::Start);
+    }
+
+    pub fn cancel_qr(&self) {
+        let _ = self.qr_tx.send(QrCommand::Cancel);
+    }
+
+    /// Start a native email + password login.
+    pub fn start_password_login(&self, email: &str, password: &str) {
+        let _ = self.auth_tx.send(LoginCommand::Password {
+            email: email.to_string(),
+            password: password.to_string(),
+        });
+    }
+
+    /// Answer an MFA challenge from a previous login attempt.
+    pub fn submit_mfa(&self, code: &str, ticket: &str) {
+        let _ = self.auth_tx.send(LoginCommand::Mfa {
+            code: code.to_string(),
+            ticket: ticket.to_string(),
+        });
+    }
+
+    /// Non-blocking drain of everything the network threads produced.
+    pub fn drain(&self) -> Vec<NetMsg> {
+        let mut out = Vec::new();
+        while let Ok(event) = self.gateway_rx.try_recv() {
+            out.push(NetMsg::Gateway(event));
+        }
+        while let Ok(event) = self.rest_rx.try_recv() {
+            match event {
+                RestEvent::Result { id, outcome } => out.push(NetMsg::Rest { id, outcome }),
+                RestEvent::RateLimited { retry_after } => out.push(NetMsg::RateLimited { retry_after }),
+                RestEvent::Log(message) => out.push(NetMsg::Log(message)),
+            }
+        }
+        while let Ok(event) = self.qr_rx.try_recv() {
+            out.push(NetMsg::Qr(event));
+        }
+        while let Ok(event) = self.auth_rx.try_recv() {
+            out.push(NetMsg::Auth(event));
+        }
+        out
+    }
+
+    pub fn shutdown(mut self) {
+        let _ = self.gateway_tx.send(GatewayCommand::Stop);
+        let _ = self.rest_tx.send(RestCommand::Stop);
+        let _ = self.qr_tx.send(QrCommand::Stop);
+        let _ = self.auth_tx.send(LoginCommand::Stop);
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        // Channels close when the senders drop; threads exit on their own.
+    }
+}

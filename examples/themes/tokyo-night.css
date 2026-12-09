@@ -1,0 +1,27 @@
+/**
+ * Example Vencord/BetterDiscord-style theme for wcord.
+ *
+ * Copy this file (or any theme from the Vencord/BetterDiscord theme
+ * galleries) into ~/.config/wcord/themes/ and pick it in Settings > Themes.
+ * wcord reads the CSS custom properties - it does not need a browser or a
+ * CSS engine.
+ */
+:root {
+    --background-primary: #1a1b26;
+    --background-secondary: #16161e;
+    --background-secondary-alt: #101014;
+    --background-tertiary: #15151c;
+    --channeltextarea-background: #20222e;
+    --background-modifier-hover: #24283b;
+    --background-modifier-selected: #2f3549;
+    --text-normal: #c0caf5;
+    --text-muted: #737aa2;
+    --header-primary: #e6e9ff;
+    --header-secondary: #9aa5ce;
+    --text-link: #7aa2f7;
+    --brand-500: #7aa2f7;
+    --status-online: #9ece6a;
+    --status-idle: #e0af68;
+    --status-dnd: #f7768e;
+    --status-offline: #565f89;
+}

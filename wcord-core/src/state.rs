@@ -1,0 +1,935 @@
+//! In-memory client state.
+//!
+//! Built for a small footprint: every cache is bounded (messages per channel,
+//! users, typing entries) and unknown payload fields are dropped at parse
+//! time. Applying events is O(1) except for sidebar/member sorting, which is
+//! only done on demand.
+
+use crate::discord::gateway::GatewayEvent;
+use crate::discord::model::*;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+pub const TYPING_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Offline,
+    Connecting,
+    Online,
+    Reconnecting,
+    Fatal,
+}
+
+impl Connection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Connection::Offline => "offline",
+            Connection::Connecting => "connecting",
+            Connection::Online => "online",
+            Connection::Reconnecting => "reconnecting",
+            Connection::Fatal => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TypingUser {
+    pub user_id: Snowflake,
+    pub until: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberRow {
+    pub user_id: Snowflake,
+    pub name: String,
+    pub status: String,
+    pub color: u32,
+    pub bot: bool,
+}
+
+pub enum SidebarRow {
+    Category { id: Snowflake, name: String },
+    Channel { id: Snowflake },
+}
+
+pub struct ClientState {
+    pub me: Option<User>,
+    pub guilds: HashMap<Snowflake, Guild>,
+    pub guild_order: Vec<Snowflake>,
+    pub channels: HashMap<Snowflake, Channel>,
+    pub private_channels: Vec<Snowflake>,
+    pub messages: HashMap<Snowflake, VecDeque<Message>>,
+    pub users: HashMap<Snowflake, User>,
+    /// (guild id, user id) -> presence
+    pub presences: HashMap<(Snowflake, Snowflake), Presence>,
+    pub unread: HashMap<Snowflake, u32>,
+    pub mentions: HashMap<Snowflake, u32>,
+    pub last_read: HashMap<Snowflake, Snowflake>,
+    pub typing: HashMap<Snowflake, Vec<TypingUser>>,
+    pub connection: Connection,
+    pub connection_note: String,
+    pub max_messages_per_channel: usize,
+    pub max_users: usize,
+    pub gateway_ready: bool,
+}
+
+impl ClientState {
+    pub fn new(max_messages_per_channel: usize) -> Self {
+        Self {
+            me: None,
+            guilds: HashMap::new(),
+            guild_order: Vec::new(),
+            channels: HashMap::new(),
+            private_channels: Vec::new(),
+            messages: HashMap::new(),
+            users: HashMap::new(),
+            presences: HashMap::new(),
+            unread: HashMap::new(),
+            mentions: HashMap::new(),
+            last_read: HashMap::new(),
+            typing: HashMap::new(),
+            connection: Connection::Offline,
+            connection_note: String::new(),
+            max_messages_per_channel: max_messages_per_channel.max(20),
+            max_users: 8192,
+            gateway_ready: false,
+        }
+    }
+
+    // ---------------------------------------------------------------- users
+
+    fn remember_user(&mut self, user: &User) {
+        if user.id == 0 {
+            return;
+        }
+        if self.users.len() >= self.max_users && !self.users.contains_key(&user.id) {
+            // Rare overflow: drop the cache. Guild/member data still holds
+            // names and the cache repopulates itself as events arrive.
+            self.users.clear();
+        }
+        self.users.insert(user.id, user.clone());
+    }
+
+    pub fn user_name(&self, user_id: Snowflake) -> String {
+        self.users
+            .get(&user_id)
+            .map(|u| u.display_name().to_string())
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    pub fn user(&self, user_id: Snowflake) -> Option<&User> {
+        self.users.get(&user_id)
+    }
+
+    // ------------------------------------------------------------- channels
+
+    pub fn channel(&self, channel_id: Snowflake) -> Option<&Channel> {
+        self.channels.get(&channel_id)
+    }
+
+    pub fn channel_name(&self, channel_id: Snowflake) -> String {
+        self.channels
+            .get(&channel_id)
+            .map(|c| c.display_name(self.me.as_ref()))
+            .unwrap_or_else(|| "unknown-channel".into())
+    }
+
+    /// Sorted sidebar rows for a guild: categories with their text channels.
+    pub fn guild_sidebar(&self, guild_id: Snowflake) -> Vec<SidebarRow> {
+        let Some(guild) = self.guilds.get(&guild_id) else { return Vec::new() };
+        let mut categories: Vec<&Channel> = guild
+            .channels
+            .iter()
+            .filter(|c| c.kind == CHANNEL_CATEGORY)
+            .collect();
+        categories.sort_by_key(|c| (c.position.unwrap_or(0), c.id));
+
+        let mut orphans: Vec<&Channel> = guild
+            .channels
+            .iter()
+            .filter(|c| c.is_text_like() && c.kind != CHANNEL_DM && c.kind != CHANNEL_GROUP_DM)
+            .filter(|c| c.parent_id.is_none_or(|p| !self.channels.contains_key(&p)))
+            .collect();
+        orphans.sort_by_key(|c| (c.position.unwrap_or(0), c.id));
+
+        let mut rows = Vec::with_capacity(guild.channels.len());
+        for channel in orphans {
+            rows.push(SidebarRow::Channel { id: channel.id });
+            self.push_threads(&mut rows, channel.id);
+        }
+        for category in categories {
+            rows.push(SidebarRow::Category {
+                id: category.id,
+                name: category.name.clone().unwrap_or_else(|| "category".into()),
+            });
+            let mut children: Vec<&Channel> = guild
+                .channels
+                .iter()
+                .filter(|c| c.parent_id == Some(category.id) && c.is_text_like() && !c.is_thread())
+                .collect();
+            children.sort_by_key(|c| (c.position.unwrap_or(0), c.id));
+            for channel in children {
+                rows.push(SidebarRow::Channel { id: channel.id });
+                self.push_threads(&mut rows, channel.id);
+            }
+        }
+        rows
+    }
+
+    /// Active threads of a channel, newest activity first.
+    fn push_threads(&self, rows: &mut Vec<SidebarRow>, parent_id: Snowflake) {
+        let mut threads: Vec<&Channel> = self
+            .channels
+            .values()
+            .filter(|c| {
+                c.is_thread()
+                    && c.parent_id == Some(parent_id)
+                    && !c.thread_metadata.as_ref().map(|m| m.archived).unwrap_or(false)
+            })
+            .collect();
+        threads.sort_by_key(|c| std::cmp::Reverse(c.last_message_id.unwrap_or(c.id)));
+        for thread in threads.into_iter().take(12) {
+            rows.push(SidebarRow::Channel { id: thread.id });
+        }
+    }
+
+    pub fn dm_channels(&self) -> Vec<Snowflake> {
+        let mut ids: Vec<Snowflake> = self
+            .private_channels
+            .iter()
+            .copied()
+            .filter(|id| self.channels.contains_key(id))
+            .collect();
+        ids.sort_by_key(|id| {
+            std::cmp::Reverse(self.channels.get(id).and_then(|c| c.last_message_id).unwrap_or(0))
+        });
+        ids
+    }
+
+    pub fn guild_channels(&self, guild_id: Snowflake) -> Vec<Snowflake> {
+        let Some(guild) = self.guilds.get(&guild_id) else { return Vec::new() };
+        guild.channels.iter().map(|c| c.id).collect()
+    }
+
+    // ------------------------------------------------------------- messages
+
+    /// Messages as a single contiguous slice-like iterator (handles the
+    /// VecDeque wrap-around).
+    pub fn messages(&self, channel_id: Snowflake) -> impl Iterator<Item = &Message> {
+        self.messages.get(&channel_id).into_iter().flat_map(|m| m.iter())
+    }
+
+    pub fn last_message_id(&self, channel_id: Snowflake) -> Option<Snowflake> {
+        self.messages.get(&channel_id).and_then(|m| m.back()).map(|m| m.id)
+    }
+
+    fn push_message(&mut self, message: Message) {
+        let cap = self.max_messages_per_channel;
+        let queue = self.messages.entry(message.channel_id).or_default();
+        // Replace an optimistic copy that has the same nonce.
+        if let Some(nonce) = message.nonce_key() {
+            if let Some(existing) = queue.iter_mut().find(|m| m.pending && m.nonce_key().as_deref() == Some(nonce.as_str())) {
+                *existing = message;
+                return;
+            }
+        }
+        // The gateway and the REST response can both report the same message.
+        if queue.iter().any(|m| m.id == message.id) {
+            return;
+        }
+        if queue.len() >= cap {
+            queue.pop_front();
+        }
+        queue.push_back(message);
+    }
+
+    pub fn add_local_message(&mut self, message: Message) {
+        self.push_message(message);
+    }
+
+    /// Insert older messages (from a REST history fetch) at the front.
+    pub fn prepend_messages(&mut self, channel_id: Snowflake, messages: Vec<Message>) {
+        let cap = self.max_messages_per_channel.saturating_mul(2);
+        let queue = self.messages.entry(channel_id).or_default();
+        for message in messages.into_iter().rev() {
+            if queue.iter().any(|m| m.id == message.id) {
+                continue;
+            }
+            queue.push_front(message);
+        }
+        while queue.len() > cap {
+            queue.pop_back();
+        }
+    }
+
+    /// Insert a message confirmed by REST without waiting for the gateway echo.
+    pub fn apply_message(&mut self, message: Message) {
+        self.push_message(message);
+    }
+
+    pub fn edit_message(
+        &mut self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        content: String,
+        edited_timestamp: Option<String>,
+    ) {
+        if let Some(queue) = self.messages.get_mut(&channel_id) {
+            if let Some(message) = queue.iter_mut().find(|m| m.id == message_id) {
+                message.content = content;
+                message.edited_timestamp = edited_timestamp;
+            }
+        }
+    }
+
+    pub fn insert_private_channel(&mut self, channel: Channel) {
+        self.insert_channel(channel);
+    }
+
+    pub fn remove_message(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        if let Some(queue) = self.messages.get_mut(&channel_id) {
+            queue.retain(|m| m.id != message_id);
+        }
+    }
+
+    pub fn mark_read(&mut self, channel_id: Snowflake, message_id: Option<Snowflake>) {
+        self.unread.remove(&channel_id);
+        self.mentions.remove(&channel_id);
+        if let Some(message_id) = message_id {
+            let entry = self.last_read.entry(channel_id).or_insert(0);
+            *entry = (*entry).max(message_id);
+        }
+        self.typing.remove(&channel_id);
+    }
+
+    pub fn unread(&self, channel_id: Snowflake) -> u32 {
+        self.unread.get(&channel_id).copied().unwrap_or(0)
+    }
+
+    pub fn mentions(&self, channel_id: Snowflake) -> u32 {
+        self.mentions.get(&channel_id).copied().unwrap_or(0)
+    }
+
+    // --------------------------------------------------------------- typing
+
+    pub fn add_typing(&mut self, channel_id: Snowflake, user_id: Snowflake) {
+        let until = Instant::now() + TYPING_TIMEOUT;
+        let list = self.typing.entry(channel_id).or_default();
+        if let Some(existing) = list.iter_mut().find(|t| t.user_id == user_id) {
+            existing.until = until;
+        } else {
+            list.push(TypingUser { user_id, until });
+        }
+    }
+
+    pub fn prune_typing(&mut self, now: Instant) {
+        self.typing.retain(|_, list| {
+            list.retain(|t| t.until > now);
+            !list.is_empty()
+        });
+    }
+
+    pub fn typing_names(&self, channel_id: Snowflake) -> Vec<String> {
+        let now = Instant::now();
+        self.typing
+            .get(&channel_id)
+            .map(|list| {
+                list.iter()
+                    .filter(|t| t.until > now)
+                    .filter(|t| self.me.as_ref().map(|me| me.id != t.user_id).unwrap_or(true))
+                    .map(|t| self.user_name(t.user_id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    // -------------------------------------------------------------- members
+
+    pub fn member_rows(&self, guild_id: Snowflake) -> Vec<MemberRow> {
+        let Some(guild) = self.guilds.get(&guild_id) else { return Vec::new() };
+        let mut rows: Vec<MemberRow> = guild
+            .members
+            .iter()
+            .filter_map(|member| {
+                let user = member.user.as_ref()?;
+                let status = self
+                    .presences
+                    .get(&(guild_id, user.id))
+                    .map(|p| p.status.as_str())
+                    .unwrap_or("offline")
+                    .to_string();
+                let color = self.member_color(guild, member);
+                Some(MemberRow {
+                    user_id: user.id,
+                    name: member.display_name().to_string(),
+                    status,
+                    color,
+                    bot: user.bot,
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            status_rank(&a.status)
+                .cmp(&status_rank(&b.status))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        rows
+    }
+
+    fn member_color(&self, guild: &Guild, member: &Member) -> u32 {
+        member
+            .roles
+            .iter()
+            .filter_map(|role_id| guild.roles.iter().find(|r| r.id == *role_id))
+            .filter(|r| r.color != 0)
+            .max_by_key(|r| r.position)
+            .map(|r| r.color)
+            .unwrap_or(0)
+    }
+
+    /// Highest colored role of a guild member, or 0.
+    pub fn role_color_for(&self, guild_id: Snowflake, user_id: Snowflake) -> u32 {
+        let Some(guild) = self.guilds.get(&guild_id) else { return 0 };
+        let Some(member) = guild.members.iter().find(|m| m.user.as_ref().map(|u| u.id) == Some(user_id)) else {
+            return 0;
+        };
+        self.member_color(guild, member)
+    }
+
+    // --------------------------------------------------------------- events
+
+    pub fn apply(&mut self, event: &GatewayEvent) {
+        match event {
+            GatewayEvent::Connecting => {
+                self.connection = Connection::Connecting;
+            }
+            GatewayEvent::Connected => {
+                self.connection_note.clear();
+            }
+            GatewayEvent::Hello { .. } | GatewayEvent::HeartbeatAck => {}
+            GatewayEvent::Ready(ready) => {
+                // A fresh READY means a fresh session: drop stale state.
+                self.guilds.clear();
+                self.guild_order.clear();
+                self.channels.clear();
+                self.private_channels.clear();
+                self.messages.clear();
+                self.presences.clear();
+                self.unread.clear();
+                self.mentions.clear();
+                self.last_read.clear();
+                self.typing.clear();
+                self.me = Some(ready.user.clone());
+                self.remember_user(&ready.user);
+                for channel in &ready.private_channels {
+                    // `insert_channel` registers DMs in `private_channels`
+                    // itself; pushing here too duplicated every DM.
+                    self.insert_channel(channel.clone());
+                }
+                for read in &ready.read_state {
+                    if let Some(last) = read.last_message_id {
+                        self.last_read.insert(read.id, last);
+                    }
+                    if read.mention_count > 0 {
+                        self.mentions.insert(read.id, read.mention_count as u32);
+                    }
+                }
+                self.connection = Connection::Online;
+                self.connection_note.clear();
+                self.gateway_ready = true;
+            }
+            GatewayEvent::Resumed => {
+                self.connection = Connection::Online;
+                self.connection_note.clear();
+            }
+            GatewayEvent::GuildCreate(guild) => {
+                for channel in &guild.channels {
+                    self.insert_channel(channel.clone());
+                }
+                for thread in &guild.threads {
+                    self.insert_channel(thread.clone());
+                }
+                for member in &guild.members {
+                    if let Some(user) = &member.user {
+                        self.remember_user(user);
+                    }
+                }
+                for presence in &guild.presences {
+                    if let Some(user) = &presence.user {
+                        self.remember_user(user);
+                        self.presences.insert((guild.id, user.id), presence.clone());
+                    }
+                }
+                if !self.guilds.contains_key(&guild.id) {
+                    self.guild_order.push(guild.id);
+                }
+                self.guilds.insert(guild.id, (**guild).clone());
+            }
+            GatewayEvent::GuildUpdate(guild) => {
+                if let Some(existing) = self.guilds.get_mut(&guild.id) {
+                    if !guild.name.is_empty() {
+                        existing.name = guild.name.clone();
+                    }
+                    if guild.icon.is_some() {
+                        existing.icon = guild.icon.clone();
+                    }
+                    existing.unavailable = guild.unavailable;
+                } else {
+                    self.guild_order.push(guild.id);
+                    self.guilds.insert(guild.id, (**guild).clone());
+                }
+            }
+            GatewayEvent::GuildDelete { id, unavailable } => {
+                if *unavailable {
+                    if let Some(guild) = self.guilds.get_mut(id) {
+                        guild.unavailable = true;
+                    }
+                } else if let Some(guild) = self.guilds.remove(id) {
+                    self.guild_order.retain(|g| g != id);
+                    for channel in &guild.channels {
+                        self.channels.remove(&channel.id);
+                        self.messages.remove(&channel.id);
+                    }
+                }
+            }
+            GatewayEvent::ChannelCreate(channel) => {
+                self.insert_channel((**channel).clone());
+            }
+            GatewayEvent::ChannelUpdate(channel) => {
+                self.insert_channel((**channel).clone());
+            }
+            GatewayEvent::ChannelDelete(channel) => {
+                self.channels.remove(&channel.id);
+                self.messages.remove(&channel.id);
+                if let Some(guild_id) = channel.guild_id {
+                    if let Some(guild) = self.guilds.get_mut(&guild_id) {
+                        guild.channels.retain(|c| c.id != channel.id);
+                    }
+                }
+                self.private_channels.retain(|id| *id != channel.id);
+            }
+            GatewayEvent::MessageCreate(message) => {
+                self.remember_user(&message.author);
+                for mention in &message.mentions {
+                    self.remember_user(mention);
+                }
+                let is_me = self.me.as_ref().map(|me| me.id == message.author.id).unwrap_or(false);
+                let channel_id = message.channel_id;
+                let mentioned = message.mentions.iter().any(|u| self.me.as_ref().map(|me| me.id == u.id).unwrap_or(false));
+                self.push_message((**message).clone());
+                if let Some(channel) = self.channels.get_mut(&channel_id) {
+                    channel.last_message_id = Some(message.id);
+                }
+                if !is_me {
+                    *self.unread.entry(channel_id).or_insert(0) += 1;
+                    if mentioned {
+                        *self.mentions.entry(channel_id).or_insert(0) += 1;
+                    }
+                }
+            }
+            GatewayEvent::MessageUpdate(update) => {
+                if let Some(queue) = self.messages.get_mut(&update.channel_id) {
+                    if let Some(message) = queue.iter_mut().find(|m| m.id == update.id) {
+                        if let Some(content) = &update.content {
+                            message.content = content.clone();
+                        }
+                        if let Some(embeds) = &update.embeds {
+                            message.embeds = embeds.clone();
+                        }
+                        if update.edited_timestamp.is_some() {
+                            message.edited_timestamp = update.edited_timestamp.clone();
+                        }
+                    }
+                }
+            }
+            GatewayEvent::MessageDelete { id, channel_id } => {
+                self.remove_message(*channel_id, *id);
+            }
+            GatewayEvent::MessageAck { id, channel_id } => {
+                self.mark_read(*channel_id, Some(*id));
+            }
+            GatewayEvent::ReactionAdd { channel_id, message_id, user_id, emoji } => {
+                let by_me = self.me.as_ref().map(|m| m.id == *user_id).unwrap_or(false);
+                self.update_reaction(*channel_id, *message_id, emoji, 1, by_me);
+            }
+            GatewayEvent::ReactionRemove { channel_id, message_id, user_id, emoji } => {
+                let by_me = self.me.as_ref().map(|m| m.id == *user_id).unwrap_or(false);
+                self.update_reaction(*channel_id, *message_id, emoji, -1, by_me);
+            }
+            GatewayEvent::ReactionRemoveAll { channel_id, message_id } => {
+                if let Some(queue) = self.messages.get_mut(channel_id) {
+                    if let Some(message) = queue.iter_mut().find(|m| m.id == *message_id) {
+                        message.reactions.clear();
+                    }
+                }
+            }
+            GatewayEvent::ReactionRemoveEmoji { channel_id, message_id, emoji } => {
+                if let Some(queue) = self.messages.get_mut(channel_id) {
+                    if let Some(message) = queue.iter_mut().find(|m| m.id == *message_id) {
+                        let key = emoji.key();
+                        message.reactions.retain(|r| r.emoji.key() != key);
+                    }
+                }
+            }
+            GatewayEvent::TypingStart { channel_id, user_id } => {
+                self.add_typing(*channel_id, *user_id);
+            }
+            GatewayEvent::PresenceUpdate { guild_id, presence } => {
+                if let Some(user) = &presence.user {
+                    self.remember_user(user);
+                    if let Some(guild_id) = guild_id {
+                        self.presences.insert((*guild_id, user.id), presence.clone());
+                    }
+                }
+            }
+            GatewayEvent::GuildMemberAdd { guild_id, member } => {
+                if let Some(user) = &member.user {
+                    self.remember_user(user);
+                    if let Some(guild) = self.guilds.get_mut(guild_id) {
+                        guild.members.retain(|m| m.user.as_ref().map(|u| u.id) != Some(user.id));
+                        guild.members.push(member.clone());
+                    }
+                }
+            }
+            GatewayEvent::GuildMemberUpdate { guild_id, member } => {
+                if let Some(user) = &member.user {
+                    self.remember_user(user);
+                    if let Some(guild) = self.guilds.get_mut(guild_id) {
+                        if let Some(existing) = guild
+                            .members
+                            .iter_mut()
+                            .find(|m| m.user.as_ref().map(|u| u.id) == Some(user.id))
+                        {
+                            *existing = member.clone();
+                        } else {
+                            guild.members.push(member.clone());
+                        }
+                    }
+                }
+            }
+            GatewayEvent::GuildMemberRemove { guild_id, user } => {
+                if let Some(guild) = self.guilds.get_mut(guild_id) {
+                    guild.members.retain(|m| m.user.as_ref().map(|u| u.id) != Some(user.id));
+                    self.presences.remove(&(*guild_id, user.id));
+                }
+            }
+            GatewayEvent::ReadySupplemental { guilds } => {
+                for guild in guilds {
+                    for presence in &guild.presences {
+                        if let Some(user) = &presence.user {
+                            self.remember_user(user);
+                            self.presences.insert((guild.id, user.id), presence.clone());
+                        }
+                    }
+                }
+            }
+            GatewayEvent::InvalidSession { resumable } => {
+                self.connection = Connection::Reconnecting;
+                self.connection_note = if *resumable {
+                    "session invalid, resuming…".into()
+                } else {
+                    "session expired, logging in again…".into()
+                };
+            }
+            GatewayEvent::Closed { code, reason } => {
+                self.connection = Connection::Reconnecting;
+                self.connection_note = match code {
+                    Some(code) => format!("{reason} ({code})"),
+                    None => reason.clone(),
+                };
+            }
+            GatewayEvent::Fatal { code, reason } => {
+                self.connection = Connection::Fatal;
+                self.connection_note = match code {
+                    Some(code) => format!("{reason} ({code})"),
+                    None => reason.clone(),
+                };
+            }
+            GatewayEvent::Reconnecting { attempt, delay_ms, reason } => {
+                self.connection = Connection::Reconnecting;
+                self.connection_note = format!("{reason} - retry {attempt} in {}s", delay_ms / 1000);
+            }
+        }
+    }
+
+    fn update_reaction(
+        &mut self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        emoji: &ReactionEmoji,
+        delta: i32,
+        by_me: bool,
+    ) {
+        let Some(queue) = self.messages.get_mut(&channel_id) else { return };
+        let Some(message) = queue.iter_mut().find(|m| m.id == message_id) else { return };
+        let key = emoji.key();
+        let existing = message.reactions.iter().position(|r| r.emoji.key() == key);
+        match (delta > 0, existing) {
+            (true, Some(index)) => {
+                let reaction = &mut message.reactions[index];
+                reaction.count += 1;
+                if by_me {
+                    reaction.me = true;
+                }
+            }
+            (true, None) => message.reactions.push(Reaction {
+                count: 1,
+                me: by_me,
+                emoji: emoji.clone(),
+            }),
+            (false, Some(index)) => {
+                let reaction = &mut message.reactions[index];
+                reaction.count = reaction.count.saturating_sub(1);
+                if by_me {
+                    reaction.me = false;
+                }
+                if reaction.count == 0 {
+                    message.reactions.remove(index);
+                }
+            }
+            (false, None) => {}
+        }
+    }
+
+    pub fn insert_channel(&mut self, channel: Channel) {
+        let guild_id = channel.guild_id;
+        let channel_id = channel.id;
+        let kind = channel.kind;
+        for recipient in &channel.recipients {
+            self.remember_user(recipient);
+        }
+        self.channels.insert(channel_id, channel.clone());
+        if let Some(guild_id) = guild_id {
+            if let Some(guild) = self.guilds.get_mut(&guild_id) {
+                if channel.is_thread() {
+                    // Threads live in the global channel map and are nested
+                    // under their parent in the sidebar.
+                } else if let Some(existing) = guild.channels.iter_mut().find(|c| c.id == channel_id) {
+                    *existing = channel;
+                } else {
+                    guild.channels.push(channel);
+                }
+            }
+        } else if kind == CHANNEL_DM || kind == CHANNEL_GROUP_DM {
+            if !self.private_channels.contains(&channel_id) {
+                self.private_channels.push(channel_id);
+            }
+        }
+    }
+}
+
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "online" => 0,
+        "idle" => 1,
+        "dnd" => 2,
+        _ => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ready() -> Ready {
+        serde_json::from_value(json!({
+            "user": {"id": "1", "username": "me"},
+            "session_id": "s",
+            "private_channels": [],
+            "read_state": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ready_sets_me_and_connection() {
+        let mut state = ClientState::new(100);
+        state.apply(&GatewayEvent::Ready(Box::new(ready())));
+        assert_eq!(state.me.as_ref().unwrap().id, 1);
+        assert_eq!(state.connection, Connection::Online);
+    }
+
+    #[test]
+    fn ready_does_not_duplicate_private_channels() {
+        let mut state = ClientState::new(100);
+        let ready: Ready = serde_json::from_value(json!({
+            "user": {"id": "1", "username": "me"},
+            "session_id": "s",
+            "private_channels": [
+                {"id": "7", "type": 1, "recipients": [{"id": "2", "username": "bob"}]}
+            ],
+            "read_state": []
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::Ready(Box::new(ready)));
+        assert_eq!(state.dm_channels(), vec![7]);
+    }
+
+    #[test]
+    fn messages_are_capped() {
+        let mut state = ClientState::new(20);
+        for id in 1..=100u64 {
+            let message: Message = serde_json::from_value(json!({
+                "id": id.to_string(),
+                "channel_id": "7",
+                "content": "x"
+            }))
+            .unwrap();
+            state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        }
+        assert_eq!(state.messages(7).count(), 20);
+        assert_eq!(state.messages(7).last().unwrap().id, 100);
+    }
+
+    #[test]
+    fn pending_message_is_replaced_by_nonce() {
+        let mut state = ClientState::new(100);
+        let mut local: Message = serde_json::from_value(json!({
+            "id": "1",
+            "channel_id": "7",
+            "content": "hello"
+        }))
+        .unwrap();
+        local.pending = true;
+        local.nonce = Some(json!("abc"));
+        state.add_local_message(local);
+
+        let confirmed: Message = serde_json::from_value(json!({
+            "id": "2",
+            "channel_id": "7",
+            "content": "hello",
+            "nonce": "abc"
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::MessageCreate(Box::new(confirmed)));
+        assert_eq!(state.messages(7).count(), 1);
+        assert_eq!(state.messages(7).next().unwrap().id, 2);
+        assert!(!state.messages(7).next().unwrap().pending);
+    }
+
+    #[test]
+    fn guild_sidebar_groups_channels_under_categories() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [
+                {"id": "11", "type": 4, "name": "General", "position": 1},
+                {"id": "12", "type": 0, "name": "chat", "parent_id": "11", "position": 2},
+                {"id": "13", "type": 0, "name": "random", "parent_id": "11", "position": 1},
+                {"id": "14", "type": 2, "name": "voice", "parent_id": "11", "position": 3}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let rows = state.guild_sidebar(10);
+        let ids: Vec<String> = rows
+            .iter()
+            .map(|row| match row {
+                SidebarRow::Category { id, .. } => format!("cat:{id}"),
+                SidebarRow::Channel { id } => format!("chan:{id}"),
+            })
+            .collect();
+        assert_eq!(ids, vec!["cat:11", "chan:13", "chan:12"]);
+    }
+
+    #[test]
+    fn threads_are_nested_under_their_parent_channel() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [
+                {"id": "12", "type": 0, "name": "chat"}
+            ],
+            "threads": [
+                {"id": "21", "type": 11, "name": "older", "guild_id": "10", "parent_id": "12", "last_message_id": "100"},
+                {"id": "22", "type": 11, "name": "newest", "guild_id": "10", "parent_id": "12", "last_message_id": "200"}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let ids: Vec<String> = state
+            .guild_sidebar(10)
+            .iter()
+            .map(|row| match row {
+                SidebarRow::Category { id, .. } => format!("cat:{id}"),
+                SidebarRow::Channel { id } => format!("chan:{id}"),
+            })
+            .collect();
+        assert_eq!(ids, vec!["chan:12", "chan:22", "chan:21"]);
+        assert!(state.channel(22).unwrap().is_thread());
+        // Threads must not leak into the parent's channel list.
+        assert_eq!(state.guilds.get(&10).unwrap().channels.len(), 1);
+    }
+
+    #[test]
+    fn thread_create_event_updates_existing_thread() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [{"id": "12", "type": 0, "name": "chat"}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let thread: Channel = serde_json::from_value(json!({
+            "id": "31", "type": 11, "name": "fresh", "guild_id": "10", "parent_id": "12"
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::ChannelCreate(Box::new(thread.clone())));
+        state.apply(&GatewayEvent::ChannelCreate(Box::new(thread)));
+        assert_eq!(state.channel_name(31), "fresh");
+        assert_eq!(state.guild_sidebar(10).len(), 2);
+        assert_eq!(state.guilds.get(&10).unwrap().channels.len(), 1);
+    }
+
+    #[test]
+    fn typing_expires() {
+        let mut state = ClientState::new(100);
+        state.add_typing(5, 6);
+        assert_eq!(state.typing_names(5).len(), 1);
+        state.prune_typing(Instant::now() + TYPING_TIMEOUT + Duration::from_secs(1));
+        assert!(state.typing_names(5).is_empty());
+    }
+
+    #[test]
+    fn reactions_are_added_and_removed() {
+        let mut state = ClientState::new(100);
+        state.me = Some(User { id: 1, username: "me".into(), ..User::default() });
+        let message: Message = serde_json::from_value(json!({
+            "id": "10",
+            "channel_id": "7",
+            "content": "x",
+            "reactions": [{"count": 2, "me": false, "emoji": {"name": "thumbsup"}}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+        let emoji = ReactionEmoji { id: None, name: Some("thumbsup".into()) };
+        state.apply(&GatewayEvent::ReactionAdd {
+            channel_id: 7,
+            message_id: 10,
+            user_id: 1,
+            emoji: emoji.clone(),
+        });
+        let reaction = &state.messages(7).next().unwrap().reactions[0];
+        assert_eq!(reaction.count, 3);
+        assert!(reaction.me);
+
+        state.apply(&GatewayEvent::ReactionRemove {
+            channel_id: 7,
+            message_id: 10,
+            user_id: 1,
+            emoji,
+        });
+        let reaction = &state.messages(7).next().unwrap().reactions[0];
+        assert_eq!(reaction.count, 2);
+        assert!(!reaction.me);
+
+        state.apply(&GatewayEvent::ReactionRemoveAll { channel_id: 7, message_id: 10 });
+        assert!(state.messages(7).next().unwrap().reactions.is_empty());
+    }
+}

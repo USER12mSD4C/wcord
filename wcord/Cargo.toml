@@ -1,0 +1,18 @@
+[package]
+name = "wcord"
+description = "Native, fast, low-memory Discord client built on yhandi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wcord"
+path = "src/main.rs"
+
+[dependencies]
+wcord-core = { workspace = true }
+wcord-ui = { workspace = true }
+yhandi_engine = { workspace = true }
+winit = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }

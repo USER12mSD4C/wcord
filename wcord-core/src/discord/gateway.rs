@@ -1,0 +1,767 @@
+//! Discord gateway (v10) client.
+//!
+//! One background thread owns the WebSocket. It identifies/resumes, sends
+//! heartbeats, handles reconnects and forwards compact events to the UI.
+//! Compression is intentionally not negotiated: it saves a few KB/s of
+//! bandwidth but costs CPU and memory, and wcord optimises for the latter.
+
+use crate::discord::model::*;
+use log::{debug, warn};
+use serde_json::{json, Value};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message as WsMessage, WebSocket};
+
+pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
+
+/// Intents a normal user client needs, minus the privileged ones. Without an
+/// explicit intents field the gateway may not send guild events at all, which
+/// left the client with DMs only. `GUILDS` is the important bit here.
+pub const DEFAULT_USER_INTENTS: u64 = (1 << 0)   // GUILDS
+    | (1 << 3)                                    // GUILD_EMOJIS_AND_STICKERS
+    | (1 << 7)                                    // GUILD_VOICE_STATES
+    | (1 << 9)                                    // GUILD_MESSAGES
+    | (1 << 10)                                   // GUILD_MESSAGE_REACTIONS
+    | (1 << 11)                                   // GUILD_MESSAGE_TYPING
+    | (1 << 12)                                   // DIRECT_MESSAGES
+    | (1 << 13)                                   // DIRECT_MESSAGE_REACTIONS
+    | (1 << 14);                                  // DIRECT_MESSAGE_TYPING
+
+/// Discord closes the socket with these codes when retrying is pointless.
+fn is_fatal_close(code: u16) -> bool {
+    matches!(code, 4004 | 4010 | 4011 | 4012 | 4013 | 4014)
+}
+
+fn is_clear_session_close(code: u16) -> bool {
+    matches!(code, 4007 | 4009)
+}
+
+fn close_reason(code: u16) -> &'static str {
+    match code {
+        4000 => "unknown error",
+        4001 => "unknown opcode",
+        4002 => "decode error",
+        4003 => "not authenticated",
+        4004 => "authentication failed - check your token",
+        4005 => "already authenticated",
+        4007 => "invalid sequence",
+        4008 => "rate limited",
+        4009 => "session timed out",
+        4010 => "invalid shard",
+        4011 => "sharding required",
+        4012 => "invalid API version",
+        4013 => "invalid intents",
+        4014 => "disallowed intents",
+        _ => "gateway closed",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum GatewayCommand {
+    /// Connect (or reconnect) with this token.
+    Start { token: String, status: String },
+    /// Change the presence of the current session.
+    Presence { status: String },
+    /// Disconnect and stay idle.
+    Stop,
+}
+
+/// Everything the UI needs to know from the gateway.
+#[derive(Debug, Clone)]
+pub enum GatewayEvent {
+    Connecting,
+    Connected,
+    Hello { heartbeat_interval_ms: u64 },
+    Ready(Box<Ready>),
+    Resumed,
+    GuildCreate(Box<Guild>),
+    GuildUpdate(Box<Guild>),
+    GuildDelete { id: Snowflake, unavailable: bool },
+    ChannelCreate(Box<Channel>),
+    ChannelUpdate(Box<Channel>),
+    ChannelDelete(Box<Channel>),
+    MessageCreate(Box<Message>),
+    MessageUpdate(Box<MessageUpdate>),
+    MessageDelete { id: Snowflake, channel_id: Snowflake },
+    MessageAck { id: Snowflake, channel_id: Snowflake },
+    ReactionAdd { channel_id: Snowflake, message_id: Snowflake, user_id: Snowflake, emoji: ReactionEmoji },
+    ReactionRemove { channel_id: Snowflake, message_id: Snowflake, user_id: Snowflake, emoji: ReactionEmoji },
+    ReactionRemoveAll { channel_id: Snowflake, message_id: Snowflake },
+    ReactionRemoveEmoji { channel_id: Snowflake, message_id: Snowflake, emoji: ReactionEmoji },
+    TypingStart { channel_id: Snowflake, user_id: Snowflake },
+    PresenceUpdate { guild_id: Option<Snowflake>, presence: Presence },
+    GuildMemberAdd { guild_id: Snowflake, member: Member },
+    GuildMemberRemove { guild_id: Snowflake, user: User },
+    GuildMemberUpdate { guild_id: Snowflake, member: Member },
+    ReadySupplemental { guilds: Vec<SupplementalGuild> },
+    InvalidSession { resumable: bool },
+    Closed { code: Option<u16>, reason: String },
+    Fatal { code: Option<u16>, reason: String },
+    Reconnecting { attempt: u32, delay_ms: u64, reason: String },
+    HeartbeatAck,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SupplementalGuild {
+    pub id: Snowflake,
+    pub presences: Vec<Presence>,
+}
+
+struct Session {
+    token: String,
+    status: String,
+    seq: Option<u64>,
+    session_id: Option<String>,
+    resume_url: Option<String>,
+}
+
+impl Session {
+    fn new(token: String, status: String) -> Self {
+        Self { token, status, seq: None, session_id: None, resume_url: None }
+    }
+
+    fn can_resume(&self) -> bool {
+        self.session_id.is_some()
+    }
+
+    fn reset(&mut self) {
+        self.seq = None;
+        self.session_id = None;
+        self.resume_url = None;
+    }
+}
+
+enum RunOutcome {
+    /// Socket died; try to resume after a backoff.
+    Disconnected { reason: String },
+    /// Session is gone: identify again after a backoff.
+    InvalidSession { resumable: bool },
+    /// Fatal: wait for a new Start command.
+    Fatal { code: Option<u16>, reason: String },
+    /// UI asked us to stop.
+    Stopped,
+}
+
+type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
+
+/// Runs the gateway thread until the command channel is closed.
+pub fn run_gateway(
+    commands: Receiver<GatewayCommand>,
+    events: Sender<GatewayEvent>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+    gateway_url: String,
+    intents: Option<u64>,
+) {
+    let emit = |event: GatewayEvent| {
+        let _ = events.send(event);
+        waker();
+    };
+    let mut session: Option<Session> = None;
+    let mut attempt: u32 = 0;
+
+    'outer: loop {
+        // Wait until the UI asks for a connection.
+        if session.is_none() {
+            match commands.recv() {
+                Ok(GatewayCommand::Start { token, status }) => {
+                    session = Some(Session::new(token, status));
+                    attempt = 0;
+                }
+                Ok(GatewayCommand::Presence { .. }) => continue,
+                Ok(GatewayCommand::Stop) => continue,
+                Err(_) => return,
+            }
+        }
+
+        let sess = session.as_mut().unwrap();
+        let url = match (&sess.resume_url, sess.can_resume()) {
+            (Some(base), true) => ws_url_for(base),
+            _ => gateway_url.clone(),
+        };
+
+        emit(GatewayEvent::Connecting);
+        let connect_result = connect_socket(&url);
+        let mut socket = match connect_result {
+            Ok(socket) => socket,
+            Err(err) => {
+                attempt = attempt.saturating_add(1);
+                let delay_ms = backoff_ms(attempt);
+                emit(GatewayEvent::Reconnecting {
+                    attempt,
+                    delay_ms,
+                    reason: format!("connect failed: {err}"),
+                });
+                if !sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session) {
+                    continue;
+                }
+                continue 'outer;
+            }
+        };
+        emit(GatewayEvent::Connected);
+
+        let mut sess = session.take().unwrap();
+        let outcome = run_socket(&mut socket, &mut sess, &commands, &emit, intents);
+        let stopped = matches!(outcome, Err(RunOutcome::Stopped) | Err(RunOutcome::Fatal { .. }));
+        if !stopped {
+            session = Some(sess);
+        }
+        match outcome {
+            Ok(()) => {}
+            Err(outcome) => match outcome {
+                RunOutcome::Stopped => {
+                    session = None;
+                    continue 'outer;
+                }
+                RunOutcome::Fatal { code, reason } => {
+                    emit(GatewayEvent::Fatal { code, reason });
+                    session = None;
+                    continue 'outer;
+                }
+                RunOutcome::InvalidSession { resumable } => {
+                    let sess = session.as_mut().unwrap();
+                    if !resumable {
+                        sess.reset();
+                    }
+                    emit(GatewayEvent::InvalidSession { resumable });
+                    let delay = if resumable { 1_000 } else { 3_000 };
+                    if !sleep_interruptible(Duration::from_millis(delay), &commands, &mut session) {
+                        continue 'outer;
+                    }
+                    continue 'outer;
+                }
+                RunOutcome::Disconnected { reason } => {
+                    if session.as_ref().map(Session::can_resume).unwrap_or(false) {
+                        attempt = 0;
+                    }
+                    attempt = attempt.saturating_add(1);
+                    let delay_ms = backoff_ms(attempt);
+                    emit(GatewayEvent::Reconnecting { attempt, delay_ms, reason });
+                    if !sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session) {
+                        continue 'outer;
+                    }
+                    continue 'outer;
+                }
+            },
+        }
+        // run_socket only returns Ok when the socket ended cleanly.
+        attempt = attempt.saturating_add(1);
+        let delay_ms = backoff_ms(attempt);
+        emit(GatewayEvent::Reconnecting { attempt, delay_ms, reason: "socket closed".into() });
+        let _ = sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session);
+    }
+}
+
+fn backoff_ms(attempt: u32) -> u64 {
+    // 0.5s, 1s, 2s, 4s ... capped at 30s
+    (500u64 << attempt.min(6)).min(30_000)
+}
+
+/// Sleep, but react to Stop/Start while waiting. Returns whether a session
+/// still exists afterwards.
+fn sleep_interruptible(
+    duration: Duration,
+    commands: &Receiver<GatewayCommand>,
+    session: &mut Option<Session>,
+) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return session.is_some();
+        }
+        let left = deadline - now;
+        match commands.recv_timeout(left.min(Duration::from_millis(200))) {
+            Ok(GatewayCommand::Stop) => {
+                *session = None;
+                return false;
+            }
+            Ok(GatewayCommand::Start { token, status }) => {
+                *session = Some(Session::new(token, status));
+                return true;
+            }
+            Ok(GatewayCommand::Presence { status }) => {
+                if let Some(sess) = session.as_mut() {
+                    sess.status = status;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                *session = None;
+                return false;
+            }
+        }
+    }
+}
+
+fn connect_socket(url: &str) -> Result<Socket, String> {
+    let (socket, _response) =
+        tungstenite::connect(url).map_err(|e| format!("websocket connect: {e}"))?;
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(tcp) => {
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+        }
+        MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(250)));
+        }
+        _ => {}
+    }
+    Ok(socket)
+}
+
+fn ws_url_for(base: &str) -> String {
+    if base.contains('?') {
+        base.to_string()
+    } else {
+        format!("{}/?v=10&encoding=json", base.trim_end_matches('/'))
+    }
+}
+
+fn send_json(socket: &mut Socket, value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    socket.send(WsMessage::Text(text.into())).map_err(|e| e.to_string())
+}
+
+fn identify_payload(session: &Session, intents: Option<u64>) -> Value {
+    let mut d = json!({
+        "token": session.token,
+        "properties": {
+            "os": std::env::consts::OS,
+            "browser": "wcord",
+            "device": "wcord"
+        },
+        "compress": false,
+        "presence": {
+            "status": session.status,
+            "since": 0,
+            "activities": [],
+            "afk": false
+        }
+    });
+    if let Some(intents) = intents {
+        d["intents"] = json!(intents);
+    }
+    json!({ "op": 2, "d": d })
+}
+
+fn resume_payload(session: &Session) -> Value {
+    json!({
+        "op": 6,
+        "d": {
+            "token": session.token,
+            "session_id": session.session_id.clone().unwrap_or_default(),
+            "seq": session.seq.unwrap_or(0)
+        }
+    })
+}
+
+fn heartbeat_payload(session: &Session) -> Value {
+    match session.seq {
+        Some(seq) => json!({ "op": 1, "d": seq }),
+        None => json!({ "op": 1, "d": null }),
+    }
+}
+
+fn presence_payload(status: &str) -> Value {
+    json!({
+        "op": 3,
+        "d": { "since": 0, "activities": [], "status": status, "afk": false }
+    })
+}
+
+/// Runs one websocket session. `session` is a clone so that partially
+/// received data (sequence, session id) can be written back even on failure.
+fn run_socket(
+    socket: &mut Socket,
+    session: &mut Session,
+    commands: &Receiver<GatewayCommand>,
+    emit: &dyn Fn(GatewayEvent),
+    intents: Option<u64>,
+) -> Result<(), RunOutcome> {
+    // --- Hello -----------------------------------------------------------
+    let hello = loop {
+        match socket.read() {
+            Ok(WsMessage::Text(text)) => {
+                let payload: GatewayPayload = serde_json::from_str(&text)
+                    .map_err(|e| RunOutcome::Disconnected { reason: e.to_string() })?;
+                if payload.op == 10 {
+                    break payload;
+                }
+            }
+            Ok(WsMessage::Close(frame)) => {
+                return Err(close_outcome(frame.map(|f| u16::from(f.code)), None));
+            }
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+            {
+                continue
+            }
+            Err(e) => return Err(RunOutcome::Disconnected { reason: e.to_string() }),
+        }
+    };
+
+    let interval_ms = hello.d.get("heartbeat_interval").and_then(|v| v.as_u64()).unwrap_or(41_250);
+    emit(GatewayEvent::Hello { heartbeat_interval_ms: interval_ms });
+    let interval = Duration::from_millis(interval_ms.max(1_000));
+
+    // --- Identify / Resume ------------------------------------------------
+    if session.can_resume() {
+        send_json(socket, &resume_payload(session))
+            .map_err(|reason| RunOutcome::Disconnected { reason })?;
+    } else {
+        send_json(socket, &identify_payload(session, intents))
+            .map_err(|reason| RunOutcome::Disconnected { reason })?;
+    }
+
+    let mut acked = true;
+    let mut next_heartbeat = Instant::now() + interval;
+
+    loop {
+        // Heartbeat timing.
+        if Instant::now() >= next_heartbeat {
+            if !acked {
+                warn!("gateway heartbeat was not acknowledged; reconnecting");
+                return Err(RunOutcome::Disconnected { reason: "heartbeat timeout".into() });
+            }
+            send_json(socket, &heartbeat_payload(session))
+                .map_err(|reason| RunOutcome::Disconnected { reason })?;
+            acked = false;
+            next_heartbeat = Instant::now() + interval;
+        }
+
+        // Commands from the UI.
+        loop {
+            match commands.try_recv() {
+                Ok(GatewayCommand::Stop) => {
+                    let _ = socket.close(None);
+                    return Err(RunOutcome::Stopped);
+                }
+                Ok(GatewayCommand::Presence { status }) => {
+                    session.status = status.clone();
+                    let _ = send_json(socket, &presence_payload(&status));
+                }
+                Ok(GatewayCommand::Start { token, status }) => {
+                    // Token changed: drop this session and identify again.
+                    session.token = token;
+                    session.status = status;
+                    session.reset();
+                    return Err(RunOutcome::Disconnected { reason: "token changed".into() });
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(RunOutcome::Stopped);
+                }
+            }
+        }
+
+        let message = match socket.read() {
+            Ok(message) => message,
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+            {
+                continue
+            }
+            Err(e) => return Err(RunOutcome::Disconnected { reason: e.to_string() }),
+        };
+
+        match message {
+            WsMessage::Text(text) => {
+                let payload: GatewayPayload = match serde_json::from_str(&text) {
+                    Ok(payload) => payload,
+                    Err(e) => {
+                        debug!("gateway: bad payload: {e}");
+                        continue;
+                    }
+                };
+                if let Some(seq) = payload.s {
+                    session.seq = Some(seq);
+                }
+                match payload.op {
+                    11 => {
+                        acked = true;
+                        emit(GatewayEvent::HeartbeatAck);
+                    }
+                    1 => {
+                        let _ = send_json(socket, &heartbeat_payload(session));
+                        acked = false;
+                        next_heartbeat = Instant::now() + interval;
+                    }
+                    7 => {
+                        return Err(RunOutcome::Disconnected { reason: "server requested reconnect".into() });
+                    }
+                    9 => {
+                        let resumable = payload.d.as_bool().unwrap_or(false);
+                        return Err(RunOutcome::InvalidSession { resumable });
+                    }
+                    0 => {
+                        let Some(name) = payload.t.as_deref() else { continue };
+                        if name == "READY" {
+                            let ready: Ready = serde_json::from_value(payload.d)
+                                .map_err(|e| RunOutcome::Disconnected { reason: format!("bad READY: {e}") })?;
+                            session.session_id = Some(ready.session_id.clone());
+                            session.resume_url = ready.resume_gateway_url.clone();
+                            emit(GatewayEvent::Ready(Box::new(ready)));
+                        } else if name == "RESUMED" {
+                            emit(GatewayEvent::Resumed);
+                        } else {
+                            dispatch(name, payload.d, emit);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WsMessage::Ping(data) => {
+                let _ = socket.send(WsMessage::Pong(data));
+            }
+            WsMessage::Close(frame) => {
+                let code = frame.as_ref().map(|f| u16::from(f.code));
+                let reason = frame.as_ref().map(|f| f.reason.to_string()).unwrap_or_default();
+                return Err(close_outcome(code, Some(reason)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn close_outcome(code: Option<u16>, reason: Option<String>) -> RunOutcome {
+    let code = code.unwrap_or(1006);
+    let reason = reason
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| close_reason(code).to_string());
+    if is_fatal_close(code) {
+        RunOutcome::Fatal { code: Some(code), reason }
+    } else if is_clear_session_close(code) {
+        RunOutcome::InvalidSession { resumable: false }
+    } else {
+        RunOutcome::Disconnected { reason: format!("{reason} ({code})") }
+    }
+}
+
+fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
+    let parsed = match name {
+        "GUILD_CREATE" => serde_json::from_value::<Guild>(d).map(|g| GatewayEvent::GuildCreate(Box::new(g))),
+        "GUILD_UPDATE" => serde_json::from_value::<Guild>(d).map(|g| GatewayEvent::GuildUpdate(Box::new(g))),
+        "GUILD_DELETE" => {
+            let id = d.get("id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let unavailable = d.get("unavailable").and_then(|v| v.as_bool()).unwrap_or(false);
+            match id {
+                Some(id) => {
+                    emit(GatewayEvent::GuildDelete { id, unavailable });
+                }
+                None => {}
+            }
+            return;
+        }
+        "CHANNEL_CREATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelCreate(Box::new(c))),
+        "CHANNEL_UPDATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelUpdate(Box::new(c))),
+        "CHANNEL_DELETE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelDelete(Box::new(c))),
+        "THREAD_CREATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelCreate(Box::new(c))),
+        "THREAD_UPDATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelUpdate(Box::new(c))),
+        "THREAD_DELETE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelDelete(Box::new(c))),
+        "THREAD_LIST_SYNC" => {
+            if let Some(threads) = d.get("threads").and_then(|v| v.as_array()) {
+                for thread in threads {
+                    if let Ok(channel) = serde_json::from_value::<Channel>(thread.clone()) {
+                        emit(GatewayEvent::ChannelCreate(Box::new(channel)));
+                    }
+                }
+            }
+            return;
+        }
+        "MESSAGE_CREATE" => serde_json::from_value::<Message>(d).map(|m| GatewayEvent::MessageCreate(Box::new(m))),
+        "MESSAGE_UPDATE" => serde_json::from_value::<MessageUpdate>(d).map(|m| GatewayEvent::MessageUpdate(Box::new(m))),
+        "MESSAGE_DELETE" => {
+            let id = d.get("id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let (Some(id), Some(channel_id)) = (id, channel_id) {
+                emit(GatewayEvent::MessageDelete { id, channel_id });
+            }
+            return;
+        }
+        "MESSAGE_ACK" => {
+            let id = d.get("message_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let (Some(id), Some(channel_id)) = (id, channel_id) {
+                emit(GatewayEvent::MessageAck { id, channel_id });
+            }
+            return;
+        }
+        "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" => {
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let message_id = d.get("message_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let user_id = d.get("user_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let emoji = d.get("emoji").cloned().and_then(|e| serde_json::from_value::<ReactionEmoji>(e).ok());
+            if let (Some(channel_id), Some(message_id), Some(user_id), Some(emoji)) = (channel_id, message_id, user_id, emoji) {
+                if name == "MESSAGE_REACTION_ADD" {
+                    emit(GatewayEvent::ReactionAdd { channel_id, message_id, user_id, emoji });
+                } else {
+                    emit(GatewayEvent::ReactionRemove { channel_id, message_id, user_id, emoji });
+                }
+            }
+            return;
+        }
+        "MESSAGE_REACTION_REMOVE_ALL" => {
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let message_id = d.get("message_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let (Some(channel_id), Some(message_id)) = (channel_id, message_id) {
+                emit(GatewayEvent::ReactionRemoveAll { channel_id, message_id });
+            }
+            return;
+        }
+        "MESSAGE_REACTION_REMOVE_EMOJI" => {
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let message_id = d.get("message_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let emoji = d.get("emoji").cloned().and_then(|e| serde_json::from_value::<ReactionEmoji>(e).ok());
+            if let (Some(channel_id), Some(message_id), Some(emoji)) = (channel_id, message_id, emoji) {
+                emit(GatewayEvent::ReactionRemoveEmoji { channel_id, message_id, emoji });
+            }
+            return;
+        }
+        "TYPING_START" => {
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let user_id = d.get("user_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let (Some(channel_id), Some(user_id)) = (channel_id, user_id) {
+                emit(GatewayEvent::TypingStart { channel_id, user_id });
+            }
+            return;
+        }
+        "PRESENCE_UPDATE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let presence = Presence {
+                user: d.get("user").cloned().and_then(|u| serde_json::from_value(u).ok()),
+                status: d.get("status").and_then(|v| v.as_str()).unwrap_or("offline").to_string(),
+                activities: d
+                    .get("activities")
+                    .cloned()
+                    .and_then(|a| serde_json::from_value(a).ok())
+                    .unwrap_or_default(),
+            };
+            emit(GatewayEvent::PresenceUpdate { guild_id, presence });
+            return;
+        }
+        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let member = serde_json::from_value::<Member>(d).ok();
+            if let (Some(guild_id), Some(member)) = (guild_id, member) {
+                if name == "GUILD_MEMBER_ADD" {
+                    emit(GatewayEvent::GuildMemberAdd { guild_id, member });
+                } else {
+                    emit(GatewayEvent::GuildMemberUpdate { guild_id, member });
+                }
+            }
+            return;
+        }
+        "GUILD_MEMBER_REMOVE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let user = d.get("user").cloned().and_then(|u| serde_json::from_value(u).ok());
+            if let (Some(guild_id), Some(user)) = (guild_id, user) {
+                emit(GatewayEvent::GuildMemberRemove { guild_id, user });
+            }
+            return;
+        }
+        "READY_SUPPLEMENTAL" => {
+            let mut guilds = Vec::new();
+            if let Some(list) = d.get("guilds").and_then(|v| v.as_array()) {
+                for item in list {
+                    let id = item.get("id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+                    let presences = item
+                        .get("presences")
+                        .cloned()
+                        .and_then(|p| serde_json::from_value(p).ok())
+                        .unwrap_or_default();
+                    if let Some(id) = id {
+                        guilds.push(SupplementalGuild { id, presences });
+                    }
+                }
+            }
+            emit(GatewayEvent::ReadySupplemental { guilds });
+            return;
+        }
+        _ => {
+            debug!("gateway: unhandled dispatch {name}");
+            return;
+        }
+    };
+    match parsed {
+        Ok(event) => emit(event),
+        Err(e) => warn!("gateway: failed to parse {name}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fatal_close_codes() {
+        assert!(is_fatal_close(4004));
+        assert!(is_fatal_close(4014));
+        assert!(!is_fatal_close(4009));
+        assert!(!is_fatal_close(1006));
+    }
+
+    #[test]
+    fn session_clearing_close_codes() {
+        assert!(is_clear_session_close(4007));
+        assert!(is_clear_session_close(4009));
+        assert!(!is_clear_session_close(4008));
+    }
+
+    #[test]
+    fn identify_has_expected_shape() {
+        let session = Session::new("tok".into(), "online".into());
+        let payload = identify_payload(&session, None);
+        assert_eq!(payload["op"], 2);
+        assert_eq!(payload["d"]["token"], "tok");
+        assert!(payload["d"].get("intents").is_none());
+        assert_eq!(payload["d"]["compress"], false);
+
+        let payload = identify_payload(&session, Some(1 | 512));
+        assert_eq!(payload["d"]["intents"], 513);
+    }
+
+    #[test]
+    fn resume_uses_seq_and_session() {
+        let mut session = Session::new("tok".into(), "online".into());
+        session.session_id = Some("abc".into());
+        session.seq = Some(42);
+        let payload = resume_payload(&session);
+        assert_eq!(payload["op"], 6);
+        assert_eq!(payload["d"]["seq"], 42);
+        assert_eq!(payload["d"]["session_id"], "abc");
+    }
+
+    #[test]
+    fn dispatches_guild_and_message_events() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+
+        dispatch(
+            "GUILD_CREATE",
+            json!({"id": "10", "name": "guild", "channels": [{"id": "11", "type": 0, "name": "chat"}]}),
+            &emit,
+        );
+        dispatch(
+            "MESSAGE_CREATE",
+            json!({"id": "20", "channel_id": "11", "content": "hello", "author": {"id": "1", "username": "a"}}),
+            &emit,
+        );
+        dispatch("MESSAGE_UPDATE", json!({"id": "20", "channel_id": "11", "content": "edited"}), &emit);
+        dispatch("MESSAGE_DELETE", json!({"id": "20", "channel_id": "11"}), &emit);
+
+        let events = events.into_inner();
+        assert!(matches!(events[0], GatewayEvent::GuildCreate(_)));
+        assert!(matches!(events[1], GatewayEvent::MessageCreate(_)));
+        assert!(matches!(events[2], GatewayEvent::MessageUpdate(_)));
+        assert!(matches!(events[3], GatewayEvent::MessageDelete { .. }));
+    }
+
+    #[test]
+    fn ws_url_is_normalised() {
+        assert_eq!(ws_url_for("wss://x"), "wss://x/?v=10&encoding=json");
+        assert_eq!(ws_url_for("wss://x/?v=10"), "wss://x/?v=10");
+    }
+}

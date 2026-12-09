@@ -1,0 +1,92 @@
+//! wcord - a native Discord client rendered with yhandi.
+
+use std::sync::{Arc, Mutex};
+use wcord_core::{Config, Network};
+use wcord_ui::WcordApp;
+use winit::event::{Event, WindowEvent};
+use winit::event_loop::{ControlFlow, EventLoop};
+use yhandi_engine::backend::{opengl::OpenGLBackend, vulkan::VulkanBackend, RenderBackend};
+use yhandi_engine::ui::UiCanvas;
+
+fn main() {
+    env_logger::init();
+
+    let config = Config::load();
+    let requested = std::env::var("WCORD_BACKEND")
+        .ok()
+        .or_else(|| config.backend.clone())
+        .unwrap_or_else(|| "vulkan".into());
+
+    let event_loop = EventLoop::<()>::new().expect("create event loop");
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    match requested.to_ascii_lowercase().as_str() {
+        "opengl" | "gl" | "gles" => run::<OpenGLBackend>(event_loop, config),
+        _ => run::<VulkanBackend>(event_loop, config),
+    }
+}
+
+#[allow(deprecated)]
+fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) {    // The proxy wakes the UI thread whenever a network worker has something
+    // new. Mutex keeps us independent of whether the platform proxy is Sync.
+    let proxy = Mutex::new(event_loop.create_proxy());
+    let waker: wcord_core::Waker = Arc::new(move || {
+        if let Ok(proxy) = proxy.lock() {
+            let _ = proxy.send_event(());
+        }
+    });
+
+    let (mut backend, window) = match B::new(&event_loop) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("wcord: could not create render backend: {error}");
+            eprintln!("hint: try WCORD_BACKEND=opengl or check your Vulkan/OpenGL drivers");
+            return;
+        }
+    };
+    window.set_title("wcord");
+
+    let measurer = backend.create_measurer();
+    let canvas_measurer = measurer.clone();
+
+    let api_base = std::env::var("WCORD_API_BASE")
+        .unwrap_or_else(|_| wcord_core::discord::rest::API_BASE.to_string());
+    let gateway_url = std::env::var("WCORD_GATEWAY_URL")
+        .unwrap_or_else(|_| wcord_core::discord::gateway::DEFAULT_GATEWAY_URL.to_string());
+    let intents = std::env::var("WCORD_INTENTS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .or(Some(wcord_core::discord::gateway::DEFAULT_USER_INTENTS));
+    let network = Network::spawn(waker.clone(), gateway_url, api_base, intents);
+
+    let mut app = WcordApp::new(network, config, measurer, waker);
+    app.bootstrap();
+
+    // One canvas for the whole lifetime of the app: `clear()` keeps its
+    // allocations, so a frame does not allocate the primitive buffers again.
+    let scale = window.scale_factor() as f32 * app.config.ui_scale;
+    let mut canvas = UiCanvas::new(backend.get_screen_size() / scale, scale, canvas_measurer);
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::RedrawRequested, .. } = &event {
+                let scale = window.scale_factor() as f32 * app.config.ui_scale;
+                app.scale = scale;
+                let screen = backend.get_screen_size() / scale;
+                app.screen_size = screen;
+                canvas.screen_size = screen;
+                canvas.scale_factor = scale;
+                canvas.clear();
+                app.draw(&mut canvas);
+                if let Err(error) = backend.draw_frame(&canvas) {
+                    log::error!("draw failed: {error}");
+                }
+                return;
+            }
+            app.handle_event(&event, elwt, &mut backend, &window);
+            if app.should_quit {
+                elwt.exit();
+            }
+        })
+        .expect("event loop");
+}

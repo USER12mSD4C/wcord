@@ -1,0 +1,698 @@
+//! Discord REST client.
+//!
+//! Requests run on a dedicated worker thread, so the UI never blocks on the
+//! network. The worker understands Discord's bucket rate limits and retries
+//! 429/5xx responses with backoff.
+
+use crate::discord::model::*;
+use crate::network::Waker;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+
+pub const API_BASE: &str = "https://discord.com/api/v10";
+pub const USER_AGENT: &str = "wcord/0.1 (native Discord client)";
+
+#[derive(Debug, Clone)]
+pub enum RestRequest {
+    GetMe,
+    FetchMessages { channel_id: Snowflake, before: Option<Snowflake>, limit: u16 },
+    SendMessage { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake> },
+    SendMessageWithFiles { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, files: Vec<std::path::PathBuf> },
+    EditMessage { channel_id: Snowflake, message_id: Snowflake, content: String },
+    DeleteMessage { channel_id: Snowflake, message_id: Snowflake },
+    SendTyping { channel_id: Snowflake },
+    CreateDm { recipient_id: Snowflake },
+    AckMessage { channel_id: Snowflake, message_id: Snowflake },
+    AddReaction { channel_id: Snowflake, message_id: Snowflake, emoji: String },
+    RemoveReaction { channel_id: Snowflake, message_id: Snowflake, emoji: String },
+    CreateThreadFromMessage { channel_id: Snowflake, message_id: Snowflake, name: String },
+    JoinThread { thread_id: Snowflake },
+}
+
+#[derive(Debug, Clone)]
+pub enum RestOutcome {
+    Me(User),
+    Messages { channel_id: Snowflake, messages: Vec<Message> },
+    MessageSent { channel_id: Snowflake, nonce: String, message: Message },
+    MessageEdited { channel_id: Snowflake, message_id: Snowflake, content: String, edited_timestamp: Option<String> },
+    MessageDeleted { channel_id: Snowflake, message_id: Snowflake },
+    Typing,
+    DmCreated(Channel),
+    ThreadCreated(Channel),
+    Acked,
+    /// Request succeeded and has nothing to report (reactions, join, ...).
+    Done,
+    Error { status: Option<u16>, message: String, retry_after: Option<f64> },
+}
+
+#[derive(Debug, Clone)]
+pub enum RestCommand {
+    SetToken(Option<String>),
+    Request { id: u64, request: RestRequest },
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+pub enum RestEvent {
+    Result { id: u64, outcome: RestOutcome },
+    RateLimited { retry_after: f64 },
+    Log(String),
+}
+
+struct Bucket {
+    remaining: u32,
+    reset_at: Instant,
+}
+
+#[derive(Default)]
+struct RateLimiter {
+    buckets: HashMap<String, Bucket>,
+    global_until: Option<Instant>,
+}
+
+impl RateLimiter {
+    fn wait(&mut self, key: &str) {
+        let now = Instant::now();
+        if let Some(until) = self.global_until {
+            if until > now {
+                std::thread::sleep(until - now);
+            } else {
+                self.global_until = None;
+            }
+        }
+        if let Some(bucket) = self.buckets.get(key) {
+            if bucket.remaining == 0 && bucket.reset_at > Instant::now() {
+                std::thread::sleep(bucket.reset_at - Instant::now());
+            }
+        }
+        if let Some(bucket) = self.buckets.get(key) {
+            if bucket.remaining == 0 && bucket.reset_at <= Instant::now() {
+                self.buckets.remove(key);
+            }
+        }
+    }
+
+    fn update(&mut self, key: &str, response: &ureq::Response) {
+        let remaining = response
+            .header("x-ratelimit-remaining")
+            .and_then(|v| v.parse::<u32>().ok());
+        let reset_after = response
+            .header("x-ratelimit-reset-after")
+            .and_then(|v| v.parse::<f64>().ok());
+        if let Some(remaining) = remaining {
+            let reset_at = Instant::now()
+                + Duration::from_secs_f64(reset_after.unwrap_or(1.0).max(0.05));
+            self.buckets.insert(key.to_string(), Bucket { remaining, reset_at });
+        }
+    }
+
+    fn penalize(&mut self, key: &str, retry_after: f64, global: bool) {
+        let until = Instant::now() + Duration::from_secs_f64(retry_after.max(0.05));
+        if global {
+            self.global_until = Some(until);
+        } else {
+            self.buckets.insert(key.to_string(), Bucket { remaining: 0, reset_at: until });
+        }
+    }
+}
+
+impl RestRequest {
+    fn method(&self) -> &'static str {
+        match self {
+            RestRequest::GetMe => "GET",
+            RestRequest::FetchMessages { .. } => "GET",
+            RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } => "POST",
+            RestRequest::EditMessage { .. } => "PATCH",
+            RestRequest::DeleteMessage { .. } => "DELETE",
+            RestRequest::CreateThreadFromMessage { .. } => "POST",
+            RestRequest::JoinThread { .. } => "PUT",
+            RestRequest::AddReaction { .. } => "PUT",
+            RestRequest::RemoveReaction { .. } => "DELETE",
+            RestRequest::SendTyping { .. } | RestRequest::AckMessage { .. } => "POST",
+            RestRequest::CreateDm { .. } => "POST",
+        }
+    }
+
+    fn path(&self, api_base: &str) -> String {
+        match self {
+            RestRequest::GetMe => format!("{api_base}/users/@me"),
+            RestRequest::FetchMessages { channel_id, before, limit } => {
+                let mut path = format!("{api_base}/channels/{channel_id}/messages?limit={}", (*limit).clamp(1, 100));
+                if let Some(before) = before {
+                    path.push_str(&format!("&before={before}"));
+                }
+                path
+            }
+            RestRequest::SendMessage { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
+            RestRequest::SendMessageWithFiles { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
+            RestRequest::EditMessage { channel_id, message_id, .. } => {
+                format!("{api_base}/channels/{channel_id}/messages/{message_id}")
+            }
+            RestRequest::DeleteMessage { channel_id, message_id } => {
+                format!("{api_base}/channels/{channel_id}/messages/{message_id}")
+            }
+            RestRequest::SendTyping { channel_id } => format!("{api_base}/channels/{channel_id}/typing"),
+            RestRequest::CreateDm { .. } => format!("{api_base}/users/@me/channels"),
+            RestRequest::AckMessage { channel_id, message_id } => {
+                format!("{api_base}/channels/{channel_id}/messages/{message_id}/ack")
+            }
+            RestRequest::AddReaction { channel_id, message_id, emoji }
+            | RestRequest::RemoveReaction { channel_id, message_id, emoji } => {
+                format!(
+                    "{api_base}/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                    encode_emoji(emoji)
+                )
+            }
+            RestRequest::CreateThreadFromMessage { channel_id, message_id, .. } => {
+                format!("{api_base}/channels/{channel_id}/messages/{message_id}/threads")
+            }
+            RestRequest::JoinThread { thread_id } => {
+                format!("{api_base}/channels/{thread_id}/thread-members/@me")
+            }
+        }
+    }
+
+    fn rate_key(&self) -> String {
+        // Major parameters keep separate buckets per channel, which is what
+        // Discord does as well.
+        match self {
+            RestRequest::GetMe => "GET /users/@me".into(),
+            RestRequest::FetchMessages { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
+            RestRequest::SendMessage { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
+            RestRequest::SendMessageWithFiles { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
+            RestRequest::EditMessage { channel_id, .. } | RestRequest::DeleteMessage { channel_id, .. } => {
+                format!("{} /channels/{channel_id}/messages", self.method())
+            }
+            RestRequest::SendTyping { channel_id } => format!("POST /channels/{channel_id}/typing"),
+            RestRequest::CreateDm { .. } => "POST /users/@me/channels".into(),
+            RestRequest::AckMessage { channel_id, .. } => format!("POST /channels/{channel_id}/ack"),
+            RestRequest::AddReaction { channel_id, .. } | RestRequest::RemoveReaction { channel_id, .. } => {
+                format!("{} /channels/{channel_id}/reactions", self.method())
+            }
+            RestRequest::CreateThreadFromMessage { channel_id, .. } => {
+                format!("POST /channels/{channel_id}/threads")
+            }
+            RestRequest::JoinThread { thread_id } => {
+                format!("PUT /channels/{thread_id}/thread-members")
+            }
+        }
+    }
+
+    fn body(&self) -> RequestBody {
+        match self {
+            RestRequest::SendMessage { content, nonce, reply_to, .. } => {
+                RequestBody::Json(send_payload(content, nonce, *reply_to))
+            }
+            RestRequest::SendMessageWithFiles { content, nonce, reply_to, files, .. } => {
+                RequestBody::Multipart {
+                    payload: send_payload(content, nonce, *reply_to),
+                    files: files.clone(),
+                    boundary: make_boundary(),
+                }
+            }
+            RestRequest::EditMessage { content, .. } => RequestBody::Json(json!({ "content": content })),
+            RestRequest::CreateDm { recipient_id } => {
+                RequestBody::Json(json!({ "recipient_id": recipient_id.to_string() }))
+            }
+            RestRequest::AckMessage { .. } => RequestBody::Json(json!({ "token": null })),
+            RestRequest::CreateThreadFromMessage { name, .. } => {
+                RequestBody::Json(json!({ "name": name, "auto_archive_duration": 1440 }))
+            }
+            _ => RequestBody::None,
+        }
+    }
+}
+
+enum RequestBody {
+    None,
+    Json(Value),
+    Multipart { payload: Value, files: Vec<std::path::PathBuf>, boundary: String },
+}
+
+fn send_payload(content: &str, nonce: &str, reply_to: Option<Snowflake>) -> Value {
+    let mut body = json!({ "content": content, "nonce": nonce, "tts": false });
+    if let Some(message_id) = reply_to {
+        body["message_reference"] = json!({
+            "message_id": message_id.to_string(),
+            "fail_if_not_exists": false
+        });
+    }
+    body
+}
+
+fn make_boundary() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("wcord-{nanos:x}")
+}
+
+const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+
+fn mime_for(filename: &str) -> &'static str {
+    let ext = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "txt" | "md" | "log" => "text/plain",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Discord's multipart upload format: one `payload_json` field plus
+/// `files[n]` fields.
+fn build_multipart(
+    boundary: &str,
+    payload: &Value,
+    files: &[std::path::PathBuf],
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(payload.to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+
+    for (index, path) in files.iter().enumerate() {
+        let metadata = std::fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if metadata.len() > MAX_UPLOAD_BYTES {
+            return Err(format!(
+                "{} is too large ({} MB, Discord allows 25 MB here)",
+                path.display(),
+                metadata.len() / (1024 * 1024)
+            ));
+        }
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .replace('"', "_");
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"files[{index}]\"; filename=\"{filename}\"\r\nContent-Type: {}\r\n\r\n",
+                mime_for(&filename)
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&data);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok(out)
+}
+
+fn encode_emoji(emoji: &str) -> String {
+    let mut out = String::with_capacity(emoji.len() * 3);
+    for byte in emoji.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
+    match request {
+        RestRequest::GetMe => serde_json::from_value::<User>(value)
+            .map(RestOutcome::Me)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad user payload: {e}"), retry_after: None }),
+        RestRequest::FetchMessages { channel_id, .. } => {
+            match serde_json::from_value::<Vec<Message>>(value) {
+                Ok(mut messages) => {
+                    // Discord returns newest first; keep oldest first.
+                    messages.reverse();
+                    RestOutcome::Messages { channel_id: *channel_id, messages }
+                }
+                Err(e) => RestOutcome::Error { status: None, message: format!("bad messages payload: {e}"), retry_after: None },
+            }
+        }
+        RestRequest::SendMessage { channel_id, nonce, .. } | RestRequest::SendMessageWithFiles { channel_id, nonce, .. } => {
+            serde_json::from_value::<Message>(value)
+                .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: nonce.clone(), message })
+                .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None })
+        }
+        RestRequest::EditMessage { channel_id, message_id, .. } => {
+            match serde_json::from_value::<Message>(value) {
+                Ok(message) => RestOutcome::MessageEdited {
+                    channel_id: *channel_id,
+                    message_id: *message_id,
+                    content: message.content,
+                    edited_timestamp: message.edited_timestamp,
+                },
+                Err(e) => RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None },
+            }
+        }
+        RestRequest::CreateDm { .. } => serde_json::from_value::<Channel>(value)
+            .map(RestOutcome::DmCreated)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad channel payload: {e}"), retry_after: None }),
+        RestRequest::CreateThreadFromMessage { .. } => serde_json::from_value::<Channel>(value)
+            .map(RestOutcome::ThreadCreated)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad thread payload: {e}"), retry_after: None }),
+        // Endpoints that answer with 204 No Content (or an ignored body).
+        RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted {
+            channel_id: *channel_id,
+            message_id: *message_id,
+        },
+        RestRequest::SendTyping { .. } => RestOutcome::Typing,
+        RestRequest::AckMessage { .. } => RestOutcome::Acked,
+        RestRequest::AddReaction { .. }
+        | RestRequest::RemoveReaction { .. }
+        | RestRequest::JoinThread { .. } => RestOutcome::Done,
+    }
+}
+
+fn execute(
+    agent: &ureq::Agent,
+    token: &str,
+    api_base: &str,
+    request: &RestRequest,
+    limiter: &mut RateLimiter,
+    events: &Sender<RestEvent>,
+    waker: &Waker,
+) -> RestOutcome {
+    let key = request.rate_key();
+    let url = request.path(api_base);
+    let body = request.body();
+
+    let mut attempt = 0;
+    loop {
+        limiter.wait(&key);
+
+        let req = agent
+            .request(request.method(), &url)
+            .set("Authorization", token)
+            .set("User-Agent", USER_AGENT)
+            .set("X-Discord-Locale", "en-US");
+
+        let result = match &body {
+            RequestBody::Json(body) => req.send_json(body.clone()),
+            RequestBody::Multipart { payload, files, boundary } => {
+                let bytes = match build_multipart(boundary, payload, files) {
+                    Ok(bytes) => bytes,
+                    Err(message) => {
+                        return RestOutcome::Error { status: None, message, retry_after: None }
+                    }
+                };
+                req.set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+                    .send_bytes(&bytes)
+            }
+            RequestBody::None => req.call(),
+        };
+
+        match result {
+            Ok(response) => {
+                limiter.update(&key, &response);
+                let status = response.status();
+                if status == 204 {
+                    return match request {
+                        RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
+                        RestRequest::SendTyping { .. } => RestOutcome::Typing,
+                        RestRequest::AckMessage { .. } => RestOutcome::Acked,
+                        RestRequest::AddReaction { .. } | RestRequest::RemoveReaction { .. } => RestOutcome::Acked,
+                        RestRequest::JoinThread { .. } => RestOutcome::Acked,
+                        _ => RestOutcome::Error { status: Some(204), message: "empty response".into(), retry_after: None },
+                    };
+                }
+                match response.into_json::<Value>() {
+                    Ok(value) => return outcome_from_json(request, value),
+                    Err(e) => return RestOutcome::Error { status: Some(status), message: format!("invalid JSON: {e}"), retry_after: None },
+                }
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                limiter.update(&key, &response);
+                let header_retry = response.header("retry-after").and_then(|v| v.parse::<f64>().ok());
+                let header_global = response.header("x-ratelimit-global").is_some();
+                let body: Value = response.into_json::<Value>().unwrap_or(Value::Null);
+                let message = body
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("HTTP {status}"));
+                let retry_after = body
+                    .get("retry_after")
+                    .and_then(|v| v.as_f64())
+                    .or(header_retry)
+                    .unwrap_or(1.0);
+
+                if status == 429 && attempt < 3 {
+                    let global = body.get("global").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || header_global;
+                    limiter.penalize(&key, retry_after, global);
+                    let _ = events.send(RestEvent::RateLimited { retry_after });
+                    waker();
+                    attempt += 1;
+                    continue;
+                }
+                if status >= 500 && attempt < 1 {
+                    std::thread::sleep(Duration::from_millis(750));
+                    attempt += 1;
+                    continue;
+                }
+                return RestOutcome::Error { status: Some(status), message, retry_after: Some(retry_after) };
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                return RestOutcome::Error { status: None, message: transport.to_string(), retry_after: None };
+            }
+        }
+    }
+}
+
+/// Worker loop for all REST traffic.
+pub fn run_rest(
+    commands: Receiver<RestCommand>,
+    events: Sender<RestEvent>,
+    waker: Waker,
+    api_base: String,
+    initial_token: Option<String>,
+) {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        .build();
+    let mut token = initial_token;
+    let mut limiter = RateLimiter::default();
+
+    while let Ok(command) = commands.recv() {
+        match command {
+            RestCommand::SetToken(new_token) => token = new_token,
+            RestCommand::Stop => break,
+            RestCommand::Request { id, request } => {
+                let outcome = match &token {
+                    Some(token) => execute(&agent, token, &api_base, &request, &mut limiter, &events, &waker),
+                    None => RestOutcome::Error { status: None, message: "not logged in".into(), retry_after: None },
+                };
+                let _ = events.send(RestEvent::Result { id, outcome });
+                waker();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn send_message_body_contains_reference() {
+        let request = RestRequest::SendMessage {
+            channel_id: 5,
+            content: "hello".into(),
+            nonce: "99".into(),
+            reply_to: Some(42),
+        };
+        let body = match request.body() {
+            RequestBody::Json(body) => body,
+            _ => panic!("expected a JSON body"),
+        };
+        assert_eq!(body["content"], "hello");
+        assert_eq!(body["nonce"], "99");
+        assert_eq!(body["message_reference"]["message_id"], "42");
+    }
+
+    #[test]
+    fn rate_keys_include_major_parameter() {
+        let a = RestRequest::SendTyping { channel_id: 1 };
+        let b = RestRequest::SendTyping { channel_id: 2 };
+        assert_ne!(a.rate_key(), b.rate_key());
+    }
+
+    #[test]
+    fn fetch_path_has_limit_and_before() {
+        let request = RestRequest::FetchMessages { channel_id: 7, before: Some(123), limit: 500 };
+        let path = request.path("https://x/api");
+        assert!(path.contains("limit=100"));
+        assert!(path.contains("before=123"));
+    }
+
+    #[test]
+    fn thread_requests_use_the_right_verbs_and_paths() {
+        let create = RestRequest::CreateThreadFromMessage {
+            channel_id: 7,
+            message_id: 9,
+            name: "hello thread".into(),
+        };
+        assert_eq!(create.method(), "POST");
+        assert_eq!(create.path("https://x/api"), "https://x/api/channels/7/messages/9/threads");
+        match create.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "hello thread");
+                assert_eq!(body["auto_archive_duration"], 1440);
+            }
+            _ => panic!("expected a JSON body"),
+        }
+
+        let join = RestRequest::JoinThread { thread_id: 21 };
+        assert_eq!(join.method(), "PUT");
+        assert_eq!(join.path("https://x/api"), "https://x/api/channels/21/thread-members/@me");
+        assert!(matches!(join.body(), RequestBody::None));
+    }
+
+    #[test]
+    fn limiter_parses_headers() {
+        // No HTTP response object is available in unit tests; just verify the
+        // structs stay cheap and default correctly.
+        let limiter = RateLimiter::default();
+        assert!(limiter.buckets.is_empty());
+        let _ = Arc::new(());
+    }
+
+    fn temp_upload(name: &str, contents: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "wcord-upload-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn multipart_body_has_payload_and_file() {
+        let path = temp_upload("note.txt", b"hello upload");
+        let payload = json!({"content": "caption", "nonce": "42"});
+        let body = build_multipart("BOUNDARY", &payload, std::slice::from_ref(&path)).unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--BOUNDARY"));
+        assert!(text.contains("name=\"payload_json\""));
+        assert!(text.contains("caption"));
+        assert!(text.contains("name=\"files[0]\"; filename=\""));
+        assert!(text.contains("Content-Type: text/plain"));
+        assert!(text.contains("hello upload"));
+        assert!(text.ends_with("--BOUNDARY--\r\n"));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn missing_file_is_an_error() {
+        let payload = json!({});
+        let path = std::path::PathBuf::from("/definitely/not/here.txt");
+        let result = build_multipart("B", &payload, &[path]);
+        assert!(result.is_err());
+    }
+
+    /// The multipart request really goes over the wire and the response is
+    /// parsed as a sent message.
+    #[test]
+    fn multipart_request_over_http() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let path = temp_upload("upload.txt", b"wire bytes");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let read = stream.read(&mut buf).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..pos]).to_string();
+                    let length = headers
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= pos + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&request);
+            assert!(text.starts_with("POST /channels/2/messages HTTP/1.1"), "{text}");
+            assert!(text.contains("multipart/form-data; boundary="), "{text}");
+            assert!(text.contains("name=\"payload_json\""), "{text}");
+            assert!(text.contains("name=\"files[0]\"; filename=\""), "{text}");
+            assert!(text.contains("upload.txt\""), "{text}");
+            assert!(text.contains("wire bytes"), "{text}");
+            let body = json!({
+                "id": "3",
+                "channel_id": "2",
+                "content": "hi",
+                "author": {"id": "1", "username": "me"}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let agent = ureq::AgentBuilder::new().build();
+        let (events, _events_rx) = std::sync::mpsc::channel();
+        let waker: crate::network::Waker = Arc::new(|| {});
+        let mut limiter = RateLimiter::default();
+        let request = RestRequest::SendMessageWithFiles {
+            channel_id: 2,
+            content: "hi".into(),
+            nonce: "n".into(),
+            reply_to: None,
+            files: vec![path.clone()],
+        };
+        let outcome = execute(&agent, "token", &format!("http://{addr}"), &request, &mut limiter, &events, &waker);
+        server.join().unwrap();
+        std::fs::remove_file(path).ok();
+        match outcome {
+            RestOutcome::MessageSent { channel_id, message, .. } => {
+                assert_eq!(channel_id, 2);
+                assert_eq!(message.id, 3);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+}

@@ -1,0 +1,227 @@
+//! Headless GUI tests: drive the real yhandi canvas without a display and
+//! assert that the UI emits primitives and text where it should. This is the
+//! part that can be verified in CI; pixels need a GPU.
+
+use glam::Vec2;
+use std::sync::Arc;
+use wcord_core::discord::gateway::GatewayEvent;
+use wcord_core::discord::login::LoginEvent;
+use wcord_core::discord::model::{Channel, Guild, Message};
+use wcord_core::{Config, Network};
+use wcord_ui::app::{LoginField, Screen, WcordApp};
+use yhandi_engine::ui::{TextMeasurer, UiCanvas};
+
+fn test_app() -> WcordApp {
+    let waker: wcord_core::Waker = Arc::new(|| {});
+    let network = Network::spawn(
+        waker.clone(),
+        "ws://127.0.0.1:1".into(),
+        "http://127.0.0.1:1".into(),
+        None,
+    );
+    WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker)
+}
+
+fn test_canvas() -> UiCanvas {
+    UiCanvas::new(Vec2::new(1280.0, 720.0), 1.0, TextMeasurer::new(7.5, 9.6))
+}
+
+fn all_text(canvas: &UiCanvas) -> String {
+    canvas
+        .texts
+        .iter()
+        .flat_map(|command| command.spans.iter().map(|span| span.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn login_screen_draws_ui() {
+    let mut app = test_app();
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("wcord"), "{text}");
+    assert!(text.contains("Sign in to Discord"), "{text}");
+    assert!(!canvas.primitives.is_empty());
+    // Password form by default; the QR panel (and its buttons) on demand.
+    assert!(text.contains("Email or phone"), "{text}");
+    app.switch_login_mode(wcord_ui::app::LoginMode::Qr);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(app.hit.login_retry.w > 0.0);
+    assert!(app.hit.login_cancel.w > 0.0);
+}
+
+fn seed_chat(app: &mut WcordApp) {
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [
+            {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}
+        ],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "20",
+        "channel_id": "11",
+        "content": "hello from headless",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:51:20.123000+00:00"
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+    app.active_guild = Some(10);
+    app.active_channel = Some(11);
+}
+
+#[test]
+fn chat_screen_draws_guild_channel_and_message() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Test Guild"), "{text}");
+    assert!(text.contains("# general"), "{text}");
+    assert!(text.contains("hello from headless"), "{text}");
+    assert!(!app.hit.channel_rows.is_empty());
+    assert!(!app.hit.message_rows.is_empty());
+}
+
+#[test]
+fn sidebar_nests_threads_and_hover_exposes_thread_button() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let thread: Channel = serde_json::from_value(serde_json::json!({
+        "id": "31",
+        "type": 11,
+        "name": "deploy talk",
+        "guild_id": "10",
+        "parent_id": "11",
+        "last_message_id": "20"
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::ChannelCreate(Box::new(thread)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("deploy talk"), "{text}");
+    assert!(app.hit.channel_rows.iter().any(|(id, _)| *id == 31));
+
+    // Second pass with the mouse over the message reveals hover actions.
+    let (_, _, row) = app.hit.message_rows[0];
+    app.mouse = Some(Vec2::new(row.x + 40.0, row.y + 10.0));
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(
+        app.hit.thread_buttons.iter().any(|(channel, message, _)| *channel == 11 && *message == 20),
+        "{:?}",
+        app.hit.thread_buttons
+    );
+}
+
+#[test]
+fn login_screen_shows_password_form_then_mfa() {
+    let mut app = test_app();
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Email or phone"), "{text}");
+    assert!(text.contains("Password"), "{text}");
+    assert!(app.hit.login_fields.iter().any(|(field, _)| *field == LoginField::Email));
+    assert!(app.hit.login_fields.iter().any(|(field, _)| *field == LoginField::Password));
+    assert!(app.hit.login_submit.w > 0.0);
+    // The QR websocket only starts when the QR tab is picked.
+    assert!(app.qr_url.is_none());
+
+    // Typing goes into the focused field, Tab moves focus.
+    app.focused_login_input().insert("a@b.c");
+    assert_eq!(app.login_email.text, "a@b.c");
+    app.cycle_login_focus();
+    assert_eq!(app.login_focus, LoginField::Password);
+
+    // Discord asks for a second factor: the code field appears and is focused.
+    app.handle_login(LoginEvent::MfaRequired { ticket: "t".into(), methods: vec!["totp".into()] });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(all_text(&canvas).contains("Authenticator code"));
+    assert_eq!(app.login_focus, LoginField::Mfa);
+
+    // Errors are shown on the card.
+    app.handle_login(LoginEvent::Error("Invalid login".into()));
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(all_text(&canvas).contains("Invalid login"));
+}
+
+#[test]
+fn image_viewer_and_drop_overlay_draw() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+
+    // Image viewer: a full-window dim layer plus the filename hint.
+    app.viewer = Some(wcord_ui::app::ViewerImage {
+        id: 1234,
+        url: "http://127.0.0.1:1/image.png".into(),
+        filename: "cat.png".into(),
+    });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("cat.png"), "{text}");
+    assert!(text.contains("click or Esc to close"), "{text}");
+    assert!(!canvas.primitives.is_empty());
+
+    // Drop overlay while a file hovers over the window.
+    app.viewer = None;
+    app.drag_hover = true;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Drop files to attach"), "{text}");
+}
+
+#[test]
+fn search_finds_and_jumps_to_cached_message() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+
+    app.open_search();
+    app.search.set("headless");
+    app.refresh_search();
+    assert_eq!(app.search_results.len(), 1);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("1 result(s)"), "{text}");
+    assert!(text.contains("hello from headless"), "{text}");
+    assert!(!app.hit.search_rows.is_empty());
+
+    app.activate_search_result(0);
+    assert!(!app.search_open);
+    assert_eq!(app.active_channel, Some(11));
+    assert_eq!(app.pending_jump, Some((11, 20)));
+}
+
+#[test]
+fn settings_overlay_draws_and_registers_rows() {
+    let mut app = test_app();
+    app.screen = Screen::Settings;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Settings"), "{text}");
+    assert!(text.contains("Themes"), "{text}");
+    assert!(!app.settings_entries.is_empty());
+    assert!(!app.hit.settings_rows.is_empty());
+}

@@ -1,0 +1,194 @@
+# wcord
+
+A native Discord client written in Rust on top of [yhandi](../yhandi) - the
+immediate-mode UI engine in `~/Projects/yhandi` - with a focus on **speed and
+low memory**.
+
+No Electron, no browser, no JavaScript runtime, no async runtime. One UI
+thread, one gateway thread, one REST thread, one image thread.
+
+```
+┌───────────────────────────────────────────────────────────────────┐
+│  wcord (binary)                                                   │
+│  ├── wcord-ui      yhandi view: layout, input, themes, plugins     │
+│  │                 (usable as a library from any yhandi app)      │
+│  ├── wcord-core    Discord gateway v10, REST, bounded state caches │
+│  └── yhandi_engine Vulkan/OpenGL renderer (path dependency)         │
+│                                                                   │
+│  ~/.config/wcord/                                                 │
+│  ├── config.json   sessions (0600), theme, status, plugin toggles  │
+│  ├── themes/       *.css (Vencord/BetterDiscord) or *.json          │
+│  └── plugins/      native *.so plugins                             │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+## Signing in
+
+There is **no token field**. Two official login paths are supported:
+
+**Email + password (default tab).** Enter the email/phone and password, then
+the 6-digit authenticator code if Discord asks for a second factor
+(`POST /auth/login`, then `POST /auth/mfa/totp`). This is a plain REST flow -
+no browser, no web engine.
+
+**QR code.** Open the official Discord app on your phone, scan the QR
+(`Settings -> Scan QR Code`), approve. This uses Discord's Remote Auth gateway
+(`remote-auth-gateway.discord.gg`, RSA-OAEP/SHA-256) and logs in whatever
+account is on the phone - including accounts created with Google. No password
+is involved.
+
+The resulting session is kept like a browser cookie: in `config.json`
+(mode `0600`) so the next launch is instant. Multiple accounts are supported -
+switch them in Settings > Account.
+
+Notes:
+
+- Discord can challenge either path with an hCaptcha. wcord shows that
+  instead of pretending to log in. An hCaptcha token only exists after
+  hCaptcha's own JavaScript has run, so a browser-free client cannot mint one;
+  a different network or account is the way around it.
+- Google sign-in has no API for third-party clients at all - its consent
+  screen is a Google-hosted web page. Use the QR path to log into a
+  Google-created Discord account.
+- Using a third-party client with a user account is against Discord's Terms
+  of Service. This is your own build; decide for yourself.
+
+## Features
+
+**Discord protocol (`wcord-core`)**
+
+- Gateway v10 over WSS (rustls, no OpenSSL): identify, resume, heartbeat with
+  ACK tracking, zombie detection, exponential reconnect backoff,
+  invalid-session handling, close-code classification.
+- REST: channel history, send/edit/delete messages, typing, DM creation,
+  read-state acks. Per-route rate-limit buckets, global limits, 429/5xx retries.
+- QR login through the official Remote Auth gateway, with RSA-OAEP/SHA-256.
+- State: guilds, channels, DMs, members, presences, roles, unread/mentions,
+  typing, message history. Bounded caches: 200 messages per channel, 8192
+  users, 10s typing entries, 512 decoded images.
+- Snowflakes stay `u64` in memory.
+- No zlib-stream compression: slightly more bandwidth, less CPU and RAM.
+
+**UI (`wcord-ui`, on yhandi)**
+
+- Guild rail with icons, channel/category sidebar, DM list, unread and
+  mention badges.
+- Messages: grouping, replies, markdown stripping, mention/emoji resolution,
+  role colors, inline image attachments, file attachments, embeds, reaction
+  pills (click to add/remove; custom and unicode emoji rendered as images).
+- Avatars and guild icons are real images fetched from Discord's CDN, decoded
+  on a worker thread and cached on disk.
+- Composer with wrapping, cursor editing, clipboard, reply and edit modes,
+  optimistic sends with nonce de-duplication, and drag-and-drop file uploads
+  with a full-window drop overlay (multipart REST, up to 5 files per message).
+- Inline image attachments open in a full-window viewer (click to open,
+  click or Esc to close).
+- Member list with avatars and presence; click a member to open a DM.
+- Sidebar user panel with avatar, name, status and the settings button.
+- Threads: nested under their parent channel, auto-joined when opened, and
+  created from any message with the hover "thread" button.
+- Message search over the cached history (`Ctrl+F`) with jump-to-message.
+- Settings: themes, plugins, accounts, presence, notifications, logout.
+- Desktop notifications for mentions and DMs (`notify-send`).
+- Vulkan or OpenGL backend (`WCORD_BACKEND=opengl`).
+- Idle CPU near zero: winit `Wait` + an `EventLoopProxy` waker, redraws only
+  when something changed.
+
+**yhandi engine upgrades (this repo now uses them)**
+
+- Real Unicode font atlas (Latin, Greek, Cyrillic, punctuation, arrows, math,
+  box drawing, symbols) instead of ASCII-only, with per-glyph slots.
+- Public image API: `UiCanvas::upload_image` / `UiCanvas::image`, packed into
+  one atlas by both backends, with rounded-corner images in the shaders.
+- Fixes generic font lookup on systems without Arial/Courier New.
+
+**Themes**
+
+- Built-in: `midnight`, `amoled`, `nord`, `light`.
+- Native JSON themes (`examples/themes/ember.json`).
+- Vencord / BetterDiscord CSS themes: wcord parses the CSS custom properties
+  and maps Discord variables (`--background-primary`, `--brand-500`, ...) onto
+  its tokens. No CSS engine involved.
+- Drop files into `~/.config/wcord/themes/` and pick them in Settings.
+
+**Plugins**
+
+- Native plugins: small shared libraries loaded with `libloading`, called
+  through `wcord-plugin-api` - zero scripting overhead.
+- Hooks: startup, messages, channel changes, composer submissions, ticks.
+  Effects: theme variables, message highlight/rewrite, composer append, send
+  message, toast.
+- Example: `plugins/example-highlight`.
+- Enable/disable in Settings.
+
+**Vencord compatibility**
+
+- CSS themes: supported.
+- JS plugins: cannot run in a native client (they patch Discord's web app).
+  Settings > Plugins reports scanned Vencord plugins and marks behaviours
+  that exist natively. Point `vencord_dir` in `config.json` at a checkout.
+
+## Build & run
+
+Requirements: Rust, Vulkan or OpenGL drivers, X11/Wayland. yhandi is expected
+at `../yhandi/yhandi_engine` (edit `[workspace.dependencies]` if elsewhere).
+
+```bash
+cargo build --release
+./target/release/wcord
+WCORD_BACKEND=opengl ./target/release/wcord   # if Vulkan is unavailable
+```
+
+Environment overrides: `WCORD_BACKEND`, `WCORD_API_BASE`,
+`WCORD_GATEWAY_URL`, `WCORD_INTENTS`.
+
+## Using wcord-ui from yhandi
+
+`wcord-ui` only depends on yhandi's public API (`UiCanvas`, `UiPrimitive`,
+`UiTextCommand`, `UiImage`, `RenderBackend`), so any yhandi app can embed it:
+
+```rust
+let network = wcord_core::Network::spawn(waker, gateway_url, api_base, None);
+let mut app = wcord_ui::WcordApp::new(network, wcord_core::Config::load(), measurer, waker);
+app.bootstrap();
+// then feed winit events: app.handle_event(&event, elwt, &mut backend, &window);
+```
+
+## Writing a plugin
+
+```bash
+cargo build -p wcord-plugin-example-highlight
+mkdir -p ~/.config/wcord/plugins
+cp target/debug/libwcord_plugin_example_highlight.so ~/.config/wcord/plugins/
+```
+
+Implement `wcord_plugin_api::WcordPlugin` and export
+`wcord_plugin_abi_version`, `wcord_plugin_create` and `wcord_plugin_destroy`.
+Host and plugin must be built with the same `wcord-plugin-api` version and a
+compatible Rust toolchain.
+
+## Tests
+
+```bash
+cargo test --workspace        # wcord
+cd ../yhandi && cargo test -p yhandi_engine
+```
+
+Covered: snowflake parsing, cache bounds, nonce de-duplication, sidebar
+ordering, gateway payloads/close codes, REST bodies/rate keys, CSS/Vencord
+theme parsing, color formats, text wrapping, RSA-OAEP roundtrip, super
+properties, plugin loading and Vencord metadata scanning, PNG decoding and
+image thumbnailing, plus headless GUI tests that drive the real yhandi canvas
+and assert the login screen, chat view and settings overlay emit the expected
+primitives and text.
+
+## Known limitations
+
+- No voice/video yet (Opus, UDP voice gateway, audio device handling).
+- Emoji are not rendered as color glyphs; custom emoji are shown as `:name:`.
+  The font atlas is outline-based, so color emoji would need bundled images.
+- Threads show only active (non-archived) threads, capped at 12 per channel.
+  No slash commands and no forum views yet.
+- Login is email/password/MFA or QR; both can be captcha-challenged by
+  Discord. Google sign-in has no third-party API.
+- Member-list sorting is O(n log n) per frame for very large guilds.

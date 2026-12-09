@@ -1,0 +1,24 @@
+[package]
+name = "wcord-ui"
+description = "yhandi-based user interface for wcord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wcord-core = { workspace = true }
+wcord-plugin-api = { workspace = true }
+yhandi_engine = { workspace = true }
+winit = { workspace = true }
+glam = { workspace = true }
+arboard = { workspace = true }
+libloading = { workspace = true }
+qrcode = { workspace = true }
+ureq = { workspace = true }
+image = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+rqrr = "0.9"

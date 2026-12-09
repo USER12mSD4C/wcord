@@ -1,0 +1,12 @@
+[package]
+name = "wcord-plugin-example-highlight"
+description = "Example wcord plugin: highlights messages that mention a keyword"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wcord-plugin-api = { workspace = true }

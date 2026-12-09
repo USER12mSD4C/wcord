@@ -1,0 +1,1405 @@
+//! Application state: owns the Discord state, the network workers, the
+//! theme, plugins and every piece of transient UI state.
+
+use crate::media::MediaCache;
+use crate::plugins::{PluginManager, VencordPlugin};
+use crate::theme::{self, Color, Theme, ThemeFile};
+use crate::widgets::{display_text, message_time, now_iso, truncate_width, TextInput};
+use glam::Vec2;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use wcord_core::config::{config_dir, plugins_dir, themes_dir};
+use wcord_core::discord::gateway::GatewayEvent;
+use wcord_core::discord::login::LoginEvent;
+use wcord_core::discord::model::*;
+use wcord_core::discord::qr_login::QrEvent;
+use wcord_core::discord::rest::{RestOutcome, RestRequest};
+use wcord_core::state::ClientState;
+use wcord_core::{Config, NetMsg, Network, Waker};
+use wcord_plugin_api::{ChannelView, MessageView, PluginEffect, PluginEvent};
+use yhandi_engine::TextMeasurer;
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Login,
+    Main,
+    Settings,
+}
+
+/// Which login method the login card shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoginMode {
+    #[default]
+    Password,
+    Qr,
+}
+
+/// Focused input on the login card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoginField {
+    #[default]
+    Email,
+    Password,
+    Mfa,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Themes,
+    Plugins,
+    Account,
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingsEntry {
+    Theme { key: String },
+    TogglePlugin { id: String },
+    ReloadPlugins,
+    SetStatus { status: String },
+    SwitchAccount { index: usize },
+    AddAccount,
+    ToggleNotifications,
+    CycleUiScale,
+    Logout,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplyTarget {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub author: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditTarget {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+}
+
+/// Image opened in the full-window viewer.
+#[derive(Debug, Clone)]
+pub struct ViewerImage {
+    pub id: u32,
+    pub url: String,
+    pub filename: String,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub until: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pending {
+    Messages { channel_id: Snowflake },
+    Send { channel_id: Snowflake, nonce: String, local_id: Snowflake, content: String, reply_to: Option<Snowflake>, files: Vec<std::path::PathBuf> },
+    Edit { channel_id: Snowflake, message_id: Snowflake },
+    Delete { channel_id: Snowflake, message_id: Snowflake },
+    Typing,
+    CreateDm { recipient_id: Snowflake },
+    CreateThread { channel_id: Snowflake, message_id: Snowflake },
+    JoinThread { thread_id: Snowflake },
+    Ack,
+    Reaction,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w: w.max(0.0), h: h.max(0.0) }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn contains(&self, point: Vec2) -> bool {
+        point.x >= self.x && point.x < self.right() && point.y >= self.y && point.y < self.bottom()
+    }
+
+    pub fn inset(&self, amount: f32) -> Rect {
+        Rect::new(self.x + amount, self.y + amount, self.w - amount * 2.0, self.h - amount * 2.0)
+    }
+}
+
+/// Hit boxes recorded while drawing, consumed by the event handler. Keeping
+/// them in one place means layout logic exists exactly once.
+#[derive(Default)]
+pub struct Hitboxes {
+    pub guild_buttons: Vec<(Option<Snowflake>, Rect)>,
+    pub channel_rows: Vec<(Snowflake, Rect)>,
+    pub member_rows: Vec<(Snowflake, Rect)>,
+    pub message_rows: Vec<(Snowflake, Snowflake, Rect)>,
+    pub reaction_buttons: Vec<(Snowflake, Snowflake, String, bool, Rect)>,
+    pub edit_buttons: Vec<(Snowflake, Snowflake, Rect)>,
+    pub delete_buttons: Vec<(Snowflake, Snowflake, Rect)>,
+    pub thread_buttons: Vec<(Snowflake, Snowflake, Rect)>,
+    pub attachment_remove: Vec<(usize, Rect)>,
+    pub image_buttons: Vec<(u32, String, String, Rect)>,
+    pub composer: Rect,
+    pub login_retry: Rect,
+    pub login_cancel: Rect,
+    pub login_accounts: Vec<(usize, Rect)>,
+    pub login_mode_tabs: Vec<(LoginMode, Rect)>,
+    pub login_fields: Vec<(LoginField, Rect)>,
+    pub login_submit: Rect,
+    pub member_toggle: Rect,
+    pub settings_buttons: Vec<Rect>,
+    pub jump_bottom: Rect,
+    pub messages_area: Rect,
+    pub members_area: Rect,
+    pub sidebar_area: Rect,
+    pub rail_area: Rect,
+    pub settings_panel: Rect,
+    pub settings_close: Rect,
+    pub settings_tabs: Vec<(SettingsTab, Rect)>,
+    pub settings_rows: Vec<(usize, Rect)>,
+    pub search_panel: Rect,
+    pub search_input: Rect,
+    pub search_rows: Vec<(usize, Rect)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub channel: String,
+    pub author: String,
+    pub snippet: String,
+    pub timestamp: String,
+}
+
+pub struct WcordApp {
+    pub state: ClientState,
+    pub network: Network,
+    pub media: MediaCache,
+    pub config: Config,
+    pub theme: Theme,
+    pub theme_base: Theme,
+    pub themes: Vec<ThemeFile>,
+    pub plugin_theme_vars: HashMap<String, Color>,
+    pub plugins: PluginManager,
+    pub vencord_plugins: Vec<VencordPlugin>,
+    pub measurer: TextMeasurer,
+
+    pub screen: Screen,
+    pub settings_tab: SettingsTab,
+    pub settings_entries: Vec<SettingsEntry>,
+    pub settings_scroll: f32,
+
+    pub active_guild: Option<Snowflake>,
+    pub active_channel: Option<Snowflake>,
+    pub last_channel: HashMap<Snowflake, Snowflake>,
+    pub composer: TextInput,
+    pub composer_focused: bool,
+    pub attachments: Vec<std::path::PathBuf>,
+    pub drag_hover: bool,
+    pub viewer: Option<ViewerImage>,
+    pub search_open: bool,
+    pub search: TextInput,
+    pub search_results: Vec<SearchHit>,
+    pub search_selected: usize,
+    pub pending_jump: Option<(Snowflake, Snowflake)>,
+    pub login_error: Option<String>,
+    pub login_mode: LoginMode,
+    pub login_email: TextInput,
+    pub login_password: TextInput,
+    pub login_mfa: TextInput,
+    pub login_mfa_ticket: Option<String>,
+    pub login_mfa_methods: Vec<String>,
+    pub login_focus: LoginField,
+    pub login_busy: bool,
+    pub qr_url: Option<String>,
+    pub qr_user: Option<String>,
+    pub qr_status: String,
+    pub active_token: Option<String>,
+    pub reply_to: Option<ReplyTarget>,
+    pub editing: Option<EditTarget>,
+
+    pub status_line: String,
+    pub toast: Option<Toast>,
+    pub pending: HashMap<u64, Pending>,
+    pub next_request_id: u64,
+
+    pub mouse: Option<Vec2>,
+    pub mouse_down: bool,
+    pub modifiers: winit::keyboard::ModifiersState,
+    pub scale: f32,
+    pub screen_size: Vec2,
+
+    pub scroll: HashMap<Snowflake, f32>,
+    pub max_scroll: HashMap<Snowflake, f32>,
+    pub channel_scroll: f32,
+    pub guild_scroll: f32,
+    pub member_scroll: f32,
+    pub max_guild_scroll: f32,
+    pub max_channel_scroll: f32,
+    pub max_member_scroll: f32,
+    pub max_settings_scroll: f32,
+
+    pub last_typing_sent: Option<Instant>,
+    pub last_ack_sent: Option<Instant>,
+    pub last_notification: Option<Instant>,
+    pub plugin_tick_at: Instant,
+    pub message_overrides: HashMap<(Snowflake, Snowflake), String>,
+    pub message_highlights: HashMap<(Snowflake, Snowflake), Color>,
+    pub auto_selected: bool,
+    pub dirty: bool,
+    pub should_quit: bool,
+    pub hit: Hitboxes,
+    pub loaded_older: HashSet<Snowflake>,
+    pub joined_threads: HashSet<Snowflake>,
+}
+
+impl WcordApp {
+    pub fn new(network: Network, config: Config, measurer: TextMeasurer, waker: Waker) -> Self {
+        // Layout uses the same glyph advances the renderer draws with.
+        crate::widgets::set_global_measurer(measurer.clone());
+        let themes = theme::discover(&themes_dir());
+        let base = themes
+            .iter()
+            .find(|t| t.key == config.theme)
+            .and_then(|t| t.load(&Theme::midnight()))
+            .or_else(|| Theme::builtin(&config.theme))
+            .unwrap_or_else(Theme::midnight);
+        let (plugins, plugin_errors) =
+            PluginManager::load_dir(&plugins_dir(), &config.disabled_plugins);
+        let mut app = Self {
+            state: ClientState::new(config.max_messages_per_channel),
+            network,
+            media: MediaCache::spawn(waker),
+            config,
+            theme: base.clone(),
+            theme_base: base,
+            themes,
+            plugin_theme_vars: HashMap::new(),
+            plugins,
+            vencord_plugins: Vec::new(),
+            measurer,
+            screen: Screen::Login,
+            settings_tab: SettingsTab::Themes,
+            settings_entries: Vec::new(),
+            settings_scroll: 0.0,
+            active_guild: None,
+            active_channel: None,
+            last_channel: HashMap::new(),
+            composer: TextInput::default(),
+            composer_focused: false,
+            attachments: Vec::new(),
+            drag_hover: false,
+            viewer: None,
+            search_open: false,
+            search: TextInput::default(),
+            search_results: Vec::new(),
+            search_selected: 0,
+            pending_jump: None,
+            login_error: None,
+            login_mode: LoginMode::default(),
+            login_email: TextInput::default(),
+            login_password: TextInput::default(),
+            login_mfa: TextInput::default(),
+            login_mfa_ticket: None,
+            login_mfa_methods: Vec::new(),
+            login_focus: LoginField::default(),
+            login_busy: false,
+            qr_url: None,
+            qr_user: None,
+            qr_status: "connecting to Discord...".into(),
+            active_token: None,
+            reply_to: None,
+            editing: None,
+            status_line: String::new(),
+            toast: None,
+            pending: HashMap::new(),
+            next_request_id: 1,
+            mouse: None,
+            mouse_down: false,
+            modifiers: winit::keyboard::ModifiersState::empty(),
+            scale: 1.0,
+            screen_size: Vec2::ZERO,
+            scroll: HashMap::new(),
+            max_scroll: HashMap::new(),
+            channel_scroll: 0.0,
+            guild_scroll: 0.0,
+            member_scroll: 0.0,
+            max_guild_scroll: 0.0,
+            max_channel_scroll: 0.0,
+            max_member_scroll: 0.0,
+            max_settings_scroll: 0.0,
+            last_typing_sent: None,
+            last_ack_sent: None,
+            last_notification: None,
+            plugin_tick_at: Instant::now() + Duration::from_secs(1),
+            message_overrides: HashMap::new(),
+            message_highlights: HashMap::new(),
+            auto_selected: false,
+            dirty: true,
+            should_quit: false,
+            hit: Hitboxes::default(),
+            loaded_older: HashSet::new(),
+            joined_threads: HashSet::new(),
+        };
+        for error in plugin_errors {
+            app.toast_text(format!("plugin: {error}"));
+        }
+        app.vencord_plugins = app
+            .config
+            .vencord_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .map(|dir| crate::plugins::scan_vencord(&dir))
+            .unwrap_or_default();
+        // Give plugins a chance to tweak the theme at startup.
+        let effects = app.plugins.dispatch(&PluginEvent::Start);
+        app.handle_effects(effects);
+        app.apply_theme_overrides();
+
+        if let Some(index) = app.config.active_account {
+            app.connect_account(index);
+        } else {
+            app.reset_login_form();
+        }
+        app
+    }
+
+    /// Start networking for the first time. Kept separate from [`Self::new`]
+    /// so the UI can be rendered headlessly in tests.
+    pub fn bootstrap(&mut self) {
+        if let Some(index) = self.config.active_account {
+            self.connect_account(index);
+        } else {
+            self.reset_login_form();
+        }
+    }
+
+    // ------------------------------------------------------------- helpers
+
+    pub fn toast_text(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast { text: text.into(), until: Instant::now() + Duration::from_secs(6) });
+        self.dirty = true;
+    }
+
+    pub fn theme_name(&self) -> &str {
+        &self.theme.name
+    }
+
+    pub fn apply_theme_overrides(&mut self) {
+        self.theme = self.theme_base.clone();
+        for (token, color) in &self.plugin_theme_vars {
+            self.theme.set_token(token, *color);
+        }
+    }
+
+    pub fn select_theme(&mut self, key: &str) {
+        let base = self
+            .themes
+            .iter()
+            .find(|t| t.key == key)
+            .and_then(|t| t.load(&Theme::midnight()))
+            .or_else(|| Theme::builtin(key));
+        if let Some(base) = base {
+            self.theme_base = base;
+            self.apply_theme_overrides();
+            self.config.theme = key.to_string();
+            self.save_config();
+            self.dirty = true;
+        }
+    }
+
+    pub fn save_config(&mut self) {
+        if let Err(error) = self.config.save() {
+            self.toast_text(format!("could not save config: {error}"));
+        }
+    }
+
+    pub fn active_channel_name(&self) -> String {
+        self.active_channel
+            .map(|id| self.state.channel_name(id))
+            .unwrap_or_else(|| "no channel".into())
+    }
+
+    pub fn status_color(&self, status: &str) -> Color {
+        match status {
+            "online" => self.theme.status_online,
+            "idle" => self.theme.status_idle,
+            "dnd" => self.theme.status_dnd,
+            _ => self.theme.status_offline,
+        }
+    }
+
+    // -------------------------------------------------------------- login
+
+    /// Clear the login card back to a fresh password form.
+    pub fn reset_login_form(&mut self) {
+        self.login_mode = LoginMode::Password;
+        self.login_email.clear();
+        self.login_password.clear();
+        self.login_mfa.clear();
+        self.login_mfa_ticket = None;
+        self.login_mfa_methods.clear();
+        self.login_focus = LoginField::Email;
+        self.login_busy = false;
+        self.login_error = None;
+        self.qr_url = None;
+        self.qr_user = None;
+        self.qr_status = "connecting to Discord...".into();
+        self.dirty = true;
+    }
+
+    /// Switch between the password form and the QR code.
+    pub fn switch_login_mode(&mut self, mode: LoginMode) {
+        if self.login_mode == mode {
+            return;
+        }
+        self.login_mode = mode;
+        self.login_error = None;
+        match mode {
+            LoginMode::Qr => self.begin_qr_login(),
+            LoginMode::Password => {
+                self.network.cancel_qr();
+                self.qr_url = None;
+                self.qr_user = None;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The input currently focused on the login card.
+    pub fn focused_login_input(&mut self) -> &mut TextInput {
+        match self.login_focus {
+            LoginField::Email => &mut self.login_email,
+            LoginField::Password => &mut self.login_password,
+            LoginField::Mfa => &mut self.login_mfa,
+        }
+    }
+
+    /// Tab order on the login card.
+    pub fn cycle_login_focus(&mut self) {
+        self.login_focus = match self.login_focus {
+            LoginField::Email => LoginField::Password,
+            LoginField::Password => {
+                if self.login_mfa_ticket.is_some() {
+                    LoginField::Mfa
+                } else {
+                    LoginField::Email
+                }
+            }
+            LoginField::Mfa => LoginField::Email,
+        };
+        self.dirty = true;
+    }
+
+    /// Enter on the login card: advance fields, then submit.
+    pub fn submit_login(&mut self) {
+        if self.login_busy {
+            return;
+        }
+        if self.login_mode == LoginMode::Qr {
+            self.begin_qr_login();
+            return;
+        }
+        if let Some(ticket) = self.login_mfa_ticket.clone() {
+            if self.login_mfa.is_empty() {
+                self.login_focus = LoginField::Mfa;
+                return;
+            }
+            self.login_busy = true;
+            self.login_error = None;
+            self.network.submit_mfa(&self.login_mfa.text, &ticket);
+            return;
+        }
+        match self.login_focus {
+            LoginField::Email => {
+                self.login_focus = LoginField::Password;
+            }
+            LoginField::Password | LoginField::Mfa => {
+                if self.login_email.is_empty() || self.login_password.is_empty() {
+                    self.login_error = Some("Enter your email and password.".into());
+                    return;
+                }
+                self.login_busy = true;
+                self.login_error = None;
+                self.network
+                    .start_password_login(&self.login_email.text, &self.login_password.text);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn on_login_token(&mut self, token: String) {
+        let name = self.qr_user.clone().unwrap_or_else(|| "Discord account".into());
+        let index = self.config.upsert_account(None, &name, &token);
+        self.connect_account(index);
+    }
+
+    pub fn handle_login(&mut self, event: LoginEvent) {
+        self.login_busy = false;
+        match event {
+            LoginEvent::Working => {
+                self.login_busy = true;
+                self.login_error = None;
+            }
+            LoginEvent::MfaRequired { ticket, methods } => {
+                self.login_mfa_ticket = Some(ticket);
+                self.login_mfa_methods = methods;
+                self.login_mfa.clear();
+                self.login_focus = LoginField::Mfa;
+            }
+            LoginEvent::Token(token) => self.on_login_token(token),
+            LoginEvent::Captcha { service, .. } => {
+                self.login_error = Some(format!(
+                    "Discord requires a {service} captcha for this login. It cannot be solved without a web engine, so try another network or the QR login."
+                ));
+            }
+            LoginEvent::Error(error) => self.login_error = Some(error),
+        }
+        self.dirty = true;
+    }
+
+    /// Open a fresh QR login session. No token, password or browser.
+    pub fn begin_qr_login(&mut self) {
+        self.qr_url = None;
+        self.qr_user = None;
+        self.login_error = None;
+        self.qr_status = "connecting to Discord...".into();
+        self.network.cancel_qr();
+        self.network.start_qr();
+        self.dirty = true;
+    }
+
+    /// Use a stored session (multi-account switcher).
+    pub fn connect_account(&mut self, index: usize) {
+        let Some(account) = self.config.accounts.get(index).cloned() else { return };
+        self.config.active_account = Some(index);
+        let status = self.config.status.clone();
+        self.active_token = Some(account.token.clone());
+        self.network.stop();
+        self.network.start(&account.token, &status);
+        self.state = ClientState::new(self.config.max_messages_per_channel);
+        self.pending.clear();
+        self.active_guild = None;
+        self.active_channel = None;
+        self.last_channel.clear();
+        self.scroll.clear();
+        self.max_scroll.clear();
+        self.loaded_older.clear();
+        self.composer.clear();
+        self.attachments.clear();
+        self.viewer = None;
+        self.drag_hover = false;
+        self.reply_to = None;
+        self.editing = None;
+        self.auto_selected = false;
+        self.qr_url = None;
+        self.qr_user = None;
+        self.login_error = None;
+        self.screen = Screen::Main;
+        self.save_config();
+        self.dirty = true;
+    }
+
+    pub fn add_account(&mut self) {
+        self.screen = Screen::Login;
+        self.reset_login_form();
+    }
+
+    pub fn cancel_qr(&mut self) {
+        self.network.cancel_qr();
+        if self.config.active().is_some() {
+            self.screen = Screen::Main;
+        }
+        self.dirty = true;
+    }
+
+    pub fn logout(&mut self) {
+        self.network.stop();
+        self.config.remove_active_account();
+        self.active_token = None;
+        self.state = ClientState::new(self.config.max_messages_per_channel);
+        self.active_guild = None;
+        self.active_channel = None;
+        self.composer.clear();
+        self.attachments.clear();
+        self.auto_selected = false;
+        if let Some(index) = self.config.active_account {
+            self.connect_account(index);
+        } else {
+            self.screen = Screen::Login;
+            self.save_config();
+            self.reset_login_form();
+        }
+        self.dirty = true;
+    }
+
+    // -------------------------------------------------------------- network
+
+    pub fn request(&mut self, pending: Pending, request: RestRequest) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.pending.insert(id, pending);
+        self.network.rest(id, request);
+        id
+    }
+
+    pub fn drain_network(&mut self) {
+        for message in self.network.drain() {
+            match message {
+                NetMsg::Gateway(event) => self.handle_gateway(event),
+                NetMsg::Rest { id, outcome } => self.handle_rest(id, outcome),
+                NetMsg::Qr(event) => self.handle_qr(event),
+                NetMsg::Auth(event) => self.handle_login(event),
+                NetMsg::RateLimited { retry_after } => {
+                    self.status_line = format!("rate limited, retrying in {retry_after:.1}s");
+                }
+                NetMsg::Log(line) => self.status_line = line,
+            }
+        }
+        self.media.drain();
+        self.dirty = true;
+    }
+
+    fn handle_qr(&mut self, event: QrEvent) {
+        match event {
+            QrEvent::Connecting => {
+                self.qr_status = "connecting to Discord...".into();
+                self.qr_url = None;
+            }
+            QrEvent::Fingerprint(url) => {
+                self.qr_url = Some(url);
+                self.qr_status = "scan with the Discord mobile app".into();
+            }
+            QrEvent::UserData { username, discriminator, .. } => {
+                self.qr_user = Some(if discriminator == "0" || discriminator.is_empty() {
+                    username
+                } else {
+                    format!("{username}#{discriminator}")
+                });
+            }
+            QrEvent::Token(token) => {
+                self.on_login_token(token);
+            }
+            QrEvent::NeedCaptcha { service, .. } => {
+                self.qr_url = None;
+                self.login_error = Some(format!(
+                    "Discord requires a {service} captcha for this login. Try again in a moment."
+                ));
+            }
+            QrEvent::Cancelled => {
+                self.qr_url = None;
+                self.qr_status = "login cancelled".into();
+            }
+            QrEvent::Timeout => {
+                self.qr_url = None;
+                self.login_error = Some("The login QR expired. Try again.".into());
+            }
+            QrEvent::Error(error) => {
+                self.qr_url = None;
+                self.login_error = Some(error);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn handle_gateway(&mut self, event: GatewayEvent) {
+        let dispatch_view = match &event {
+            GatewayEvent::MessageCreate(message) => Some(PluginEvent::Message(self.message_view(message))),
+            _ => None,
+        };
+        let channel_selected = match &event {
+            GatewayEvent::Ready(_) => true,
+            _ => false,
+        };
+        self.state.apply(&event);
+
+        if let GatewayEvent::MessageCreate(message) = &event {
+            self.maybe_notify(message);
+        }
+
+        match &event {
+            GatewayEvent::Ready(_) => {
+                self.screen = Screen::Main;
+                self.login_error = None;
+                self.qr_url = None;
+                self.qr_user = None;
+                self.loaded_older.clear();
+                // Learn the account's real name for the switcher.
+                if let (Some(index), Some(me)) = (self.config.active_account, self.state.me.clone()) {
+                    if let Some(account) = self.config.accounts.get_mut(index) {
+                        account.id = Some(me.id);
+                        account.name = if me.discriminator.as_deref().unwrap_or("0") == "0" {
+                            me.display_name().to_string()
+                        } else {
+                            format!("{}#{}", me.username, me.discriminator.clone().unwrap_or_default())
+                        };
+                    }
+                    self.save_config();
+                }
+                if self.active_guild.is_none() && self.active_channel.is_none() {
+                    self.auto_select();
+                }
+            }
+            GatewayEvent::GuildCreate(_) => {
+                // Guilds arrive after READY; let auto-select run again so
+                // the first server opens instead of a DM.
+                if self.active_guild.is_none() {
+                    self.auto_selected = false;
+                }
+            }
+            GatewayEvent::Fatal { code, reason } => {
+                self.screen = Screen::Login;
+                self.login_error = Some(match code {
+                    Some(code) => format!("{reason} ({code})"),
+                    None => reason.clone(),
+                });
+                self.network.set_token(None);
+            }
+            _ => {}
+        }
+
+        // Keep the open channel read and loaded.
+        if let Some(channel_id) = self.active_channel {
+            if let Some(last) = self.state.last_message_id(channel_id) {
+                self.mark_read(channel_id, last);
+            }
+            if self.state.messages(channel_id).next().is_none() && !self.pending.values().any(|p| matches!(p, Pending::Messages { channel_id: c } if *c == channel_id)) {
+                self.fetch_history(channel_id);
+            }
+        }
+        if channel_selected {
+            if let Some(channel_id) = self.active_channel {
+                self.dispatch_plugins(PluginEvent::ChannelSelected(self.channel_view(channel_id)));
+            }
+        }
+        if let Some(view) = dispatch_view {
+            self.dispatch_plugins(view);
+        }
+        if !self.auto_selected && self.screen == Screen::Main {
+            self.auto_select();
+        }
+    }
+
+    fn handle_rest(&mut self, id: u64, outcome: RestOutcome) {
+        let Some(pending) = self.pending.remove(&id) else { return };
+        match outcome {
+            RestOutcome::Me(user) => {
+                // Kept for callers that fetch the current user explicitly.
+                self.state.me = Some(user.clone());
+                self.state.users.insert(user.id, user);
+            }
+            RestOutcome::Messages { channel_id, messages } => {
+                let had_messages = self.state.messages(channel_id).next().is_some();
+                self.state.prepend_messages(channel_id, messages);
+                if had_messages && self.active_channel == Some(channel_id) {
+                    // Keep the viewport anchored at the top after loading older
+                    // messages: the draw pass clamps this to the new maximum.
+                    self.scroll.insert(channel_id, f32::MAX);
+                }
+            }
+            RestOutcome::MessageSent { channel_id, nonce, message } => {
+                if let Pending::Send { local_id, .. } = pending {
+                    self.state.remove_message(channel_id, local_id);
+                }
+                let _ = nonce;
+                self.state.apply_message(message);
+            }
+            RestOutcome::MessageEdited { channel_id, message_id, content, edited_timestamp } => {
+                self.state.edit_message(channel_id, message_id, content, edited_timestamp);
+                self.toast_text("message edited");
+            }
+            RestOutcome::MessageDeleted { channel_id, message_id } => {
+                self.state.remove_message(channel_id, message_id);
+            }
+            RestOutcome::Typing | RestOutcome::Acked | RestOutcome::Done => {}
+            RestOutcome::DmCreated(channel) => {
+                let id = channel.id;
+                self.state.insert_private_channel(channel);
+                self.active_guild = None;
+                self.select_channel(id);
+            }
+            RestOutcome::ThreadCreated(channel) => {
+                let id = channel.id;
+                self.state.insert_channel(channel);
+                if let Some(parent) = self.state.channel(id).and_then(|c| c.parent_id) {
+                    if let Some(guild_id) = self.state.channel(parent).and_then(|c| c.guild_id) {
+                        self.active_guild = Some(guild_id);
+                    }
+                }
+                self.select_channel(id);
+                self.request(
+                    Pending::JoinThread { thread_id: id },
+                    RestRequest::JoinThread { thread_id: id },
+                );
+                self.toast_text("thread created");
+            }
+            RestOutcome::Error { status, message, retry_after } => {
+                let text = match status {
+                    Some(status) => format!("request failed ({status}): {message}"),
+                    None => format!("request failed: {message}"),
+                };
+                let text = match retry_after {
+                    Some(seconds) if seconds > 1.0 => format!("{text} (retry in {seconds:.1}s)"),
+                    _ => text,
+                };
+                self.toast_text(text);
+                if let Pending::Send { channel_id, local_id, content, reply_to, files, .. } = pending {
+                    self.state.remove_message(channel_id, local_id);
+                    self.composer.set(content);
+                    for file in files {
+                        if self.attachments.len() < 5 {
+                            self.attachments.push(file);
+                        }
+                    }
+                    if let Some(message_id) = reply_to {
+                        self.reply_to = Some(ReplyTarget {
+                            channel_id,
+                            message_id,
+                            author: self
+                                .state
+                                .messages(channel_id)
+                                .find(|m| m.id == message_id)
+                                .map(|m| m.author.display_name().to_string())
+                                .unwrap_or_else(|| "message".into()),
+                        });
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn auto_select(&mut self) {
+        // Prefer the first guild that has a text channel. Guilds arrive
+        // after READY (as GUILD_CREATE), so this also runs again then.
+        for guild_id in self.state.guild_order.clone() {
+            if let Some(id) = self
+                .state
+                .guild_sidebar(guild_id)
+                .iter()
+                .find_map(|row| match row {
+                    wcord_core::SidebarRow::Channel { id } => Some(*id),
+                    _ => None,
+                })
+            {
+                self.active_guild = Some(guild_id);
+                self.select_channel(id);
+                self.auto_selected = true;
+                return;
+            }
+        }
+        if self.active_guild.is_none() {
+            if let Some(id) = self.state.dm_channels().first().copied() {
+                self.select_channel(id);
+                self.auto_selected = true;
+            }
+        }
+    }
+
+    pub fn select_channel(&mut self, channel_id: Snowflake) {
+        self.active_channel = Some(channel_id);
+        self.composer_focused = true;
+        self.reply_to = None;
+        self.editing = None;
+        if let Some(channel) = self.state.channel(channel_id) {
+            if let Some(guild_id) = channel.guild_id {
+                self.active_guild = Some(guild_id);
+                self.last_channel.insert(guild_id, channel_id);
+            }
+            // Threads are not readable until the account joins them, and
+            // Discord does not auto-join on click the way the web client does.
+            if channel.is_thread() && !channel.thread_metadata.as_ref().map(|m| m.archived).unwrap_or(false) {
+                if self.joined_threads.insert(channel_id) {
+                    self.request(
+                        Pending::JoinThread { thread_id: channel_id },
+                        RestRequest::JoinThread { thread_id: channel_id },
+                    );
+                }
+            }
+        }
+        self.channel_scroll = 0.0;
+        self.member_scroll = 0.0;
+        if let Some(last) = self.state.last_message_id(channel_id) {
+            self.mark_read(channel_id, last);
+        }
+        if self.state.messages(channel_id).next().is_none() {
+            self.fetch_history(channel_id);
+        }
+        self.scroll.insert(channel_id, 0.0);
+        self.dispatch_plugins(PluginEvent::ChannelSelected(self.channel_view(channel_id)));
+        self.dirty = true;
+    }
+
+    pub fn select_guild(&mut self, guild_id: Option<Snowflake>) {
+        self.active_guild = guild_id;
+        self.channel_scroll = 0.0;
+        self.member_scroll = 0.0;
+        match guild_id {
+            Some(guild_id) => {
+                if let Some(channel) = self.last_channel.get(&guild_id).copied() {
+                    self.select_channel(channel);
+                } else if let Some(id) = self
+                    .state
+                    .guild_sidebar(guild_id)
+                    .iter()
+                    .find_map(|row| match row {
+                        wcord_core::SidebarRow::Channel { id } => Some(*id),
+                        _ => None,
+                    })
+                {
+                    self.select_channel(id);
+                } else {
+                    self.active_channel = None;
+                }
+            }
+            None => {
+                if let Some(id) = self.state.dm_channels().first().copied() {
+                    self.select_channel(id);
+                } else {
+                    self.active_channel = None;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn fetch_history(&mut self, channel_id: Snowflake) {
+        if self.loaded_older.contains(&channel_id) {
+            return;
+        }
+        self.loaded_older.insert(channel_id);
+        let before = self.state.messages(channel_id).next().map(|m| m.id);
+        self.request(
+            Pending::Messages { channel_id },
+            RestRequest::FetchMessages { channel_id, before, limit: 50 },
+        );
+    }
+
+    pub fn load_older(&mut self) {
+        let Some(channel_id) = self.active_channel else { return };
+        let oldest = self.state.messages(channel_id).next().map(|m| m.id);
+        if oldest.is_none() {
+            return;
+        }
+        if self.pending.values().any(|p| matches!(p, Pending::Messages { channel_id: c } if *c == channel_id)) {
+            return;
+        }
+        self.request(
+            Pending::Messages { channel_id },
+            RestRequest::FetchMessages { channel_id, before: oldest, limit: 50 },
+        );
+    }
+
+    /// Desktop notification for a mention or DM in a channel that is not
+    /// currently open. Throttled so a burst of messages does not spawn a
+    /// process per message.
+    fn maybe_notify(&mut self, message: &Message) {
+        if !self.config.notifications {
+            return;
+        }
+        if self.state.me.as_ref().map(|me| me.id == message.author.id).unwrap_or(false) {
+            return;
+        }
+        if self.active_channel == Some(message.channel_id) {
+            return;
+        }
+        let is_dm = self.state.channel(message.channel_id).map(|c| c.is_dm()).unwrap_or(false);
+        let mentioned = message
+            .mentions
+            .iter()
+            .any(|u| self.state.me.as_ref().map(|me| me.id == u.id).unwrap_or(false));
+        if !is_dm && !mentioned {
+            return;
+        }
+        let now = Instant::now();
+        if self.last_notification.map(|t| now.duration_since(t) < Duration::from_secs(3)).unwrap_or(false) {
+            return;
+        }
+        self.last_notification = Some(now);
+        let channel = self.state.channel_name(message.channel_id);
+        let title = if is_dm { channel } else { format!("#{channel}") };
+        let content = truncate_width(
+            &crate::view::strip_markdown(&message.content),
+            140.0,
+            12.0,
+            false,
+        );
+        let body = if content.is_empty() {
+            format!("{} sent an attachment", message.author.display_name())
+        } else {
+            format!("{}: {content}", message.author.display_name())
+        };
+        let _ = std::process::Command::new("notify-send")
+            .arg(&title)
+            .arg(&body)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    fn mark_read(&mut self, channel_id: Snowflake, message_id: Snowflake) {        self.state.mark_read(channel_id, Some(message_id));
+        let now = Instant::now();
+        let throttle = self.last_ack_sent.map(|t| now.duration_since(t) < Duration::from_secs(2)).unwrap_or(false);
+        if !throttle {
+            self.last_ack_sent = Some(now);
+            self.request(Pending::Ack, RestRequest::AckMessage { channel_id, message_id });
+        }
+    }
+
+    // ------------------------------------------------------------ messages
+
+    pub fn send_composer(&mut self) {
+        let Some(channel_id) = self.active_channel else { return };
+        let content = self.composer.text.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        if let Some(edit) = self.editing.clone() {
+            self.composer.clear();
+            self.request(
+                Pending::Edit { channel_id: edit.channel_id, message_id: edit.message_id },
+                RestRequest::EditMessage {
+                    channel_id: edit.channel_id,
+                    message_id: edit.message_id,
+                    content: content.clone(),
+                },
+            );
+            self.editing = None;
+            return;
+        }
+        let reply_to = self.reply_to.as_ref().map(|r| r.message_id);
+        let nonce = format!("{}-{}", now_millis(), self.next_request_id);
+        let local_id = u64::MAX - self.next_request_id;
+        self.next_request_id += 1;
+
+        let author = self.state.me.clone().unwrap_or_default();
+        let files = std::mem::take(&mut self.attachments);
+        let message = Message {
+            id: local_id,
+            channel_id,
+            author,
+            content: content.clone(),
+            timestamp: now_iso(),
+            nonce: Some(serde_json::Value::String(nonce.clone())),
+            pending: true,
+            attachments: files
+                .iter()
+                .map(|path| Attachment {
+                    id: 0,
+                    filename: path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string(),
+                    size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                    url: String::new(),
+                    content_type: None,
+                })
+                .collect(),
+            ..Message::default()
+        };
+        self.state.add_local_message(message);
+        let request = if files.is_empty() {
+            RestRequest::SendMessage { channel_id, content: content.clone(), nonce: nonce.clone(), reply_to }
+        } else {
+            RestRequest::SendMessageWithFiles { channel_id, content: content.clone(), nonce: nonce.clone(), reply_to, files: files.clone() }
+        };
+        self.request(
+            Pending::Send {
+                channel_id,
+                nonce,
+                local_id,
+                content,
+                reply_to,
+                files,
+            },
+            request,
+        );
+        self.composer.clear();
+        self.reply_to = None;
+        self.scroll.insert(channel_id, 0.0);
+        self.dirty = true;
+    }
+
+    pub fn send_plain(&mut self, channel_id: Snowflake, content: String) {
+        if content.trim().is_empty() {
+            return;
+        }
+        let nonce = format!("{}-{}", now_millis(), self.next_request_id);
+        self.request(
+            Pending::Send { channel_id, nonce: nonce.clone(), local_id: u64::MAX - self.next_request_id, content: content.clone(), reply_to: None, files: Vec::new() },
+            RestRequest::SendMessage { channel_id, content, nonce, reply_to: None },
+        );
+    }
+
+    pub fn delete_message(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        self.request(
+            Pending::Delete { channel_id, message_id },
+            RestRequest::DeleteMessage { channel_id, message_id },
+        );
+    }
+
+    pub fn start_edit(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        if let Some(message) = self.state.messages(channel_id).find(|m| m.id == message_id) {
+            self.composer.set(message.content.clone());
+            self.composer_focused = true;
+            self.editing = Some(EditTarget { channel_id, message_id });
+        }
+    }
+
+    pub fn send_typing(&mut self) {
+        let Some(channel_id) = self.active_channel else { return };
+        let now = Instant::now();
+        if self.last_typing_sent.map(|t| now.duration_since(t) < Duration::from_secs(8)).unwrap_or(false) {
+            return;
+        }
+        self.last_typing_sent = Some(now);
+        self.request(Pending::Typing, RestRequest::SendTyping { channel_id });
+    }
+
+    pub fn open_dm(&mut self, user_id: Snowflake) {
+        self.request(Pending::CreateDm { recipient_id: user_id }, RestRequest::CreateDm { recipient_id: user_id });
+    }
+
+    /// Start a thread on a message. Discord requires a name, so the first line
+    /// of the message is used and trimmed to a sane length.
+    pub fn create_thread(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        let name = self
+            .state
+            .messages(channel_id)
+            .find(|m| m.id == message_id)
+            .map(|m| m.content.replace('\n', " "))
+            .unwrap_or_default();
+        let name: String = name.trim().chars().take(64).collect();
+        let name = if name.is_empty() { "Thread".to_string() } else { name };
+        self.request(
+            Pending::CreateThread { channel_id, message_id },
+            RestRequest::CreateThreadFromMessage { channel_id, message_id, name },
+        );
+    }
+
+    // ---------------------------------------------------------------- search
+
+    pub fn open_search(&mut self) {
+        self.search_open = true;
+        self.search.clear();
+        self.search_results.clear();
+        self.search_selected = 0;
+        self.refresh_search();
+        self.dirty = true;
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_open = false;
+        self.dirty = true;
+    }
+
+    /// Re-run the query over the cached message history (bounded: 40 shown).
+    pub fn refresh_search(&mut self) {
+        let query = self.search.text.trim().to_lowercase();
+        self.search_results.clear();
+        self.search_selected = 0;
+        if query.is_empty() {
+            return;
+        }
+        let mut hits = Vec::new();
+        'channels: for (channel_id, queue) in &self.state.messages {
+            let channel = self.state.channel_name(*channel_id);
+            for message in queue.iter().rev() {
+                let haystack = format!(
+                    "{} {}",
+                    message.author.display_name(),
+                    message.content
+                )
+                .to_lowercase();
+                if haystack.contains(&query) {
+                    let snippet: String =
+                        message.content.replace('\n', " ").chars().take(110).collect();
+                    hits.push(SearchHit {
+                        channel_id: *channel_id,
+                        message_id: message.id,
+                        channel: channel.clone(),
+                        author: message.author.display_name().to_string(),
+                        snippet,
+                        timestamp: message_time(&message.timestamp),
+                    });
+                    if hits.len() >= 200 {
+                        break 'channels;
+                    }
+                }
+            }
+        }
+        hits.sort_by(|a, b| b.message_id.cmp(&a.message_id));
+        hits.truncate(40);
+        self.search_results = hits;
+    }
+
+    pub fn activate_search_result(&mut self, index: usize) {
+        let Some(hit) = self.search_results.get(index).cloned() else { return };
+        self.search_open = false;
+        self.select_channel(hit.channel_id);
+        self.pending_jump = Some((hit.channel_id, hit.message_id));
+        self.dirty = true;
+    }
+
+    pub fn move_search_selection(&mut self, delta: i32) {
+        if self.search_results.is_empty() {
+            return;
+        }
+        let len = self.search_results.len() as i32;
+        self.search_selected = ((self.search_selected as i32 + delta).clamp(0, len - 1)) as usize;
+    }
+
+    // ------------------------------------------------------------- plugins
+
+    fn message_view(&self, message: &Message) -> MessageView {
+        let guild_id = self.state.channel(message.channel_id).and_then(|c| c.guild_id);
+        let is_mention = message.mentions.iter().any(|u| self.state.me.as_ref().map(|me| me.id == u.id).unwrap_or(false));
+        MessageView {
+            id: message.id,
+            channel_id: message.channel_id,
+            guild_id,
+            author_id: message.author.id,
+            author: message.author.display_name().to_string(),
+            content: message.content.clone(),
+            is_mention,
+        }
+    }
+
+    fn channel_view(&self, channel_id: Snowflake) -> ChannelView {
+        ChannelView {
+            id: channel_id,
+            guild_id: self.state.channel(channel_id).and_then(|c| c.guild_id),
+            name: self.state.channel_name(channel_id),
+        }
+    }
+
+    pub fn dispatch_plugins(&mut self, event: PluginEvent) {
+        let effects = self.plugins.dispatch(&event);
+        self.handle_effects(effects);
+    }
+
+    pub fn handle_effects(&mut self, effects: Vec<PluginEffect>) {
+        for effect in effects {
+            match effect {
+                PluginEffect::ThemeVariable { name, value } => {
+                    if let Some(color) = theme::parse_color(&value) {
+                        self.plugin_theme_vars.insert(name.clone(), color);
+                        self.theme.set_token(&name, color);
+                    }
+                }
+                PluginEffect::HighlightMessage { channel_id, message_id, color } => {
+                    self.message_highlights.insert((channel_id, message_id), color);
+                }
+                PluginEffect::ReplaceMessage { channel_id, message_id, text } => {
+                    self.message_overrides.insert((channel_id, message_id), text);
+                }
+                PluginEffect::AppendComposer(text) => {
+                    self.composer.insert(&text);
+                    self.composer_focused = true;
+                }
+                PluginEffect::SendMessage { channel_id, content } => {
+                    self.send_plain(channel_id, content);
+                }
+                PluginEffect::Toast(text) => self.toast_text(text),
+            }
+        }
+    }
+
+    pub fn toggle_plugin(&mut self, id: &str) {
+        let enabled = self.plugins.set_enabled(id, !self.plugins.is_enabled(id));
+        if enabled {
+            self.config.disabled_plugins.retain(|p| p != id);
+        } else if !self.config.disabled_plugins.iter().any(|p| p == id) {
+            self.config.disabled_plugins.push(id.to_string());
+        }
+        self.save_config();
+        self.dirty = true;
+    }
+
+    pub fn reload_plugins(&mut self) {
+        let (manager, errors) = PluginManager::load_dir(&plugins_dir(), &self.config.disabled_plugins);
+        self.plugins = manager;
+        for error in errors {
+            self.toast_text(format!("plugin: {error}"));
+        }
+        let effects = self.plugins.dispatch(&PluginEvent::Start);
+        self.handle_effects(effects);
+        self.toast_text("plugins reloaded");
+        self.dirty = true;
+    }
+
+    // ---------------------------------------------------------------- tick
+
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        self.state.prune_typing(now);
+        if let Some(toast) = &self.toast {
+            if toast.until <= now {
+                self.toast = None;
+                self.dirty = true;
+            }
+        }
+        if self.plugins.any_wants_tick() && now >= self.plugin_tick_at {
+            self.plugin_tick_at = now + Duration::from_secs(1);
+            self.dispatch_plugins(PluginEvent::Tick);
+            self.dirty = true;
+        }
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let typing = self.state.typing.values().flatten().map(|t| t.until).min();
+        let toast = self.toast.as_ref().map(|t| t.until);
+        let tick = if self.plugins.any_wants_tick() { Some(self.plugin_tick_at) } else { None };
+        [typing, toast, tick].into_iter().flatten().min()
+    }
+
+    // -------------------------------------------------------------- helpers
+
+    pub fn channel_title(&self) -> String {
+        match self.active_channel {
+            Some(id) => {
+                let name = self.state.channel_name(id);
+                match self.state.channel(id) {
+                    Some(channel) if channel.is_dm() => display_text(&name),
+                    _ => format!("# {}", display_text(&name)),
+                }
+            }
+            None => "wcord".into(),
+        }
+    }
+
+    pub fn channel_topic(&self) -> Option<String> {
+        self.active_channel
+            .and_then(|id| self.state.channel(id))
+            .and_then(|c| c.topic.clone())
+            .filter(|t| !t.is_empty())
+    }
+
+    pub fn me_tag(&self) -> String {
+        self.state.me.as_ref().map(|u| u.tag()).unwrap_or_else(|| "not logged in".into())
+    }
+
+    pub fn plugin_count(&self) -> usize {
+        self.plugins.enabled_count()
+    }
+
+    pub fn command_dir(&self) -> PathBuf {
+        config_dir()
+    }
+}
+
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

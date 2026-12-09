@@ -1,0 +1,20 @@
+{
+  "name": "Ember",
+  "base": "midnight",
+  "accent": "#e05c2a",
+  "background_primary": "#211d1b",
+  "background_secondary": "#1a1716",
+  "background_rail": "#121010",
+  "background_tertiary": "#171413",
+  "background_input": "#2c2725",
+  "background_hover": "#332c29",
+  "background_selected": "#443229",
+  "text_normal": "#eadfd8",
+  "text_muted": "#a08d82",
+  "text_bright": "#fff4ec",
+  "text_link": "#f0a26a",
+  "status_online": "#7fbf6a",
+  "status_idle": "#e0af68",
+  "status_dnd": "#e05c5c",
+  "mention_bg": "#4a2f22"
+}

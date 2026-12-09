@@ -1,0 +1,2416 @@
+//! All drawing. Layout is done with absolute rectangles (yhandi's canvas
+//! exposes raw primitives), which keeps scrolling and clipping exact and
+//! avoids a retain-mode widget tree.
+
+use crate::app::{now_millis, Hitboxes, LoginField, LoginMode, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
+use crate::theme::{Color, Theme};
+use crate::widgets::{
+    display_text, message_date, message_time, mix, qr_layout, role_color, text_width,
+    truncate_width, with_alpha, wrap_text, lighten,
+};
+use glam::{Vec2, Vec4};
+use wcord_core::discord::model::{Message, Reaction, Snowflake};
+use wcord_core::state::Connection;
+use yhandi_engine::ui::{FontType, UiCanvas, UiPrimitive, UiTextCommand, UiTextSpan};
+
+const RAIL_W: f32 = 72.0;
+const SIDEBAR_W: f32 = 240.0;
+const MEMBER_W: f32 = 220.0;
+const HEADER_H: f32 = 48.0;
+const STATUS_H: f32 = 22.0;
+const MSG_LINE_H: f32 = 19.0;
+const MSG_FONT: f32 = 15.0;
+const SMALL_FONT: f32 = 12.0;
+const AVATAR: f32 = 36.0;
+const ROW_H: f32 = 30.0;
+/// Fraction of the font size from the top of the line box to the baseline
+/// (matches the ascent of the fonts yhandi resolves on Linux).
+const ASCENT: f32 = 0.93;
+
+pub struct Paint<'a> {
+    pub canvas: &'a mut UiCanvas,
+    pub text_enabled: bool,
+    /// Optional rectangle that primitives and text are clipped against.
+    pub clip: Option<Rect>,
+}
+
+impl<'a> Paint<'a> {
+    pub fn new(canvas: &'a mut UiCanvas) -> Self {
+        Self { canvas, text_enabled: true, clip: None }
+    }
+
+    fn clipped(&self, rect: Rect) -> Option<Rect> {
+        match self.clip {
+            None => Some(rect),
+            Some(clip) => {
+                let x = rect.x.max(clip.x);
+                let y = rect.y.max(clip.y);
+                let right = rect.right().min(clip.right());
+                let bottom = rect.bottom().min(clip.bottom());
+                if right > x && bottom > y {
+                    Some(Rect::new(x, y, right - x, bottom - y))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn rect(&mut self, rect: Rect, color: Color) {
+        self.rounded(rect, 0.0, color);
+    }
+
+    pub fn rounded(&mut self, rect: Rect, radius: f32, color: Color) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color[3] <= 0.0 {
+            return;
+        }
+        let Some(rect) = self.clipped(rect) else { return };
+        let radius = radius.min(rect.w.min(rect.h) / 2.0);
+        self.canvas.primitives.push(UiPrimitive {
+            rect: Vec4::new(rect.x, rect.y, rect.w, rect.h),
+            uv_rect: Vec4::new(0.0, 0.0, 1.0, 1.0),
+            color: Vec4::from_array(color),
+            border_color: Vec4::ZERO,
+            border_radius: radius,
+            border_thickness: 0.0,
+            shadow_blur: 0.0,
+            _pad0: 0.0,
+            shadow_offset: Vec2::ZERO,
+            primitive_type: 0,
+            texture_index: -1,
+        });
+    }
+
+    pub fn bordered(&mut self, rect: Rect, radius: f32, fill: Color, thickness: f32, border: Color) {
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let Some(rect) = self.clipped(rect) else { return };
+        self.canvas.primitives.push(UiPrimitive {
+            rect: Vec4::new(rect.x, rect.y, rect.w, rect.h),
+            uv_rect: Vec4::new(0.0, 0.0, 1.0, 1.0),
+            color: Vec4::from_array(fill),
+            border_color: Vec4::from_array(border),
+            border_radius: radius,
+            border_thickness: thickness,
+            shadow_blur: 0.0,
+            _pad0: 0.0,
+            shadow_offset: Vec2::ZERO,
+            primitive_type: 0,
+            texture_index: -1,
+        });
+    }
+
+    pub fn circle(&mut self, center: Vec2, radius: f32, color: Color) {
+        self.rounded(Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0), radius, color);
+    }
+
+    pub fn text(&mut self, x: f32, baseline: f32, text: &str, size: f32, color: Color, mono: bool) {
+        if !self.text_enabled {
+            return;
+        }
+        if let Some(clip) = self.clip {
+            if baseline - size < clip.y || baseline > clip.bottom() || x >= clip.right() {
+                return;
+            }
+        }
+        let text = display_text(text);
+        if text.is_empty() {
+            return;
+        }
+        let available = self.clip.map(|c| c.right() - x).unwrap_or(f32::INFINITY);
+        if available <= 0.0 {
+            return;
+        }
+        let text = if text_width(&text, size, mono) > available {
+            truncate_width(&text, available.max(0.0), size, mono)
+        } else {
+            text
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.canvas.texts.push(UiTextCommand {
+            spans: vec![UiTextSpan { text, color: Vec4::from_array(color) }],
+            position: Vec2::new(x, baseline),
+            size,
+            font_type: if mono { FontType::Monospace } else { FontType::SansSerif },
+            disturbed: false,
+        });
+    }
+
+    pub fn text_top(&mut self, x: f32, top: f32, text: &str, size: f32, color: Color, mono: bool) {
+        // `top` is the top of the line box; the renderer positions glyphs from
+        // the baseline.
+        self.text(x, top + size * ASCENT, text, size, color, mono);
+    }
+
+    /// Text vertically centered in `rect` (cap-height box centered), for row
+    /// and button labels.
+    pub fn text_in(&mut self, rect: Rect, text: &str, size: f32, color: Color, mono: bool, max_width: f32) {
+        let baseline = rect.y + (rect.h + size * 0.72) / 2.0;
+        self.text_clipped(rect.x, baseline, text, size, color, mono, max_width);
+    }
+
+    /// Draw an uploaded RGBA image. The engine packs images into one texture
+    /// atlas and rewrites the UV rect, so `id` must be stable for the content.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image(
+        &mut self,
+        id: u32,
+        rect: Rect,
+        width: u32,
+        height: u32,
+        rgba: std::sync::Arc<[u8]>,
+        color: Color,
+        radius: f32,
+    ) {
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let visible = match self.clip {
+            Some(clip) => {
+                let x = rect.x.max(clip.x);
+                let y = rect.y.max(clip.y);
+                let right = rect.right().min(clip.right());
+                let bottom = rect.bottom().min(clip.bottom());
+                if right <= x || bottom <= y {
+                    return;
+                }
+                Rect::new(x, y, right - x, bottom - y)
+            }
+            None => rect,
+        };
+        // Preserve the sub-rectangle of the image when clipped.
+        let u0 = (visible.x - rect.x) / rect.w;
+        let v0 = (visible.y - rect.y) / rect.h;
+        let u1 = (visible.right() - rect.x) / rect.w;
+        let v1 = (visible.bottom() - rect.y) / rect.h;
+
+        self.canvas.upload_image(id, width, height, rgba);
+        self.canvas.primitives.push(UiPrimitive {
+            rect: Vec4::new(visible.x, visible.y, visible.w, visible.h),
+            uv_rect: Vec4::new(u0, v0, u1, v1),
+            color: Vec4::from_array(color),
+            border_color: Vec4::ZERO,
+            border_radius: radius.min(visible.w.min(visible.h) / 2.0),
+            border_thickness: 0.0,
+            shadow_blur: 0.0,
+            _pad0: 0.0,
+            shadow_offset: Vec2::ZERO,
+            primitive_type: 2,
+            texture_index: id as i32,
+        });
+    }
+
+    pub fn text_clipped(&mut self, x: f32, baseline: f32, text: &str, size: f32, color: Color, mono: bool, max_width: f32) {
+        let text = truncate_width(text, max_width, size, mono);
+        self.text(x, baseline, &text, size, color, mono);
+    }
+
+    pub fn centered_text(&mut self, center_x: f32, top: f32, text: &str, size: f32, color: Color, mono: bool) {
+        let width = text_width(text, size, mono);
+        self.text(center_x - width / 2.0, top + size * ASCENT, text, size, color, mono);
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn hovered(mouse: Option<Vec2>, rect: Rect) -> bool {
+    mouse.map(|p| rect.contains(p)).unwrap_or(false)
+}
+
+fn dot_color(theme: &Theme, status: &str) -> Color {
+    match status {
+        "online" => theme.status_online,
+        "idle" => theme.status_idle,
+        "dnd" => theme.status_dnd,
+        _ => theme.status_offline,
+    }
+}
+
+fn avatar_color(id: u64) -> Color {
+    const PALETTE: [[f32; 4]; 10] = [
+        [0.35, 0.45, 0.95, 1.0],
+        [0.85, 0.35, 0.45, 1.0],
+        [0.25, 0.65, 0.55, 1.0],
+        [0.75, 0.50, 0.20, 1.0],
+        [0.55, 0.40, 0.85, 1.0],
+        [0.20, 0.60, 0.80, 1.0],
+        [0.80, 0.45, 0.65, 1.0],
+        [0.45, 0.60, 0.30, 1.0],
+        [0.65, 0.35, 0.30, 1.0],
+        [0.30, 0.50, 0.60, 1.0],
+    ];
+    PALETTE[(id % PALETTE.len() as u64) as usize]
+}
+
+fn minutes_of_day(timestamp: &str) -> Option<u32> {
+    let t = timestamp.find('T')?;
+    let time = &timestamp[t + 1..];
+    let mut parts = time.split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    Some(h * 60 + m)
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn reaction_pill_width(reaction: &Reaction) -> f32 {
+    8.0 + 14.0 + 4.0 + text_width(&reaction.count.to_string(), 11.0, false) + 8.0
+}
+
+/// Greedy row layout for reaction pills, shared by height calculation and
+/// drawing so they can never disagree.
+fn layout_reactions(reactions: &[Reaction], width: f32) -> Vec<Vec<Reaction>> {
+    let mut rows: Vec<Vec<Reaction>> = Vec::new();
+    let mut row: Vec<Reaction> = Vec::new();
+    let mut x = 0.0;
+    for reaction in reactions.iter().take(12) {
+        let pill = reaction_pill_width(reaction) + 4.0;
+        if x + pill > width && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            x = 0.0;
+        }
+        x += pill;
+        row.push(reaction.clone());
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+// ------------------------------------------------------------------ message
+
+struct ImagePlan {
+    id: u32,
+    url: String,
+    filename: String,
+}
+
+struct MsgPlan {
+    id: Snowflake,
+    author_id: Snowflake,
+    author: String,
+    initials: String,
+    avatar: Color,
+    avatar_url: Option<String>,
+    author_color: Color,
+    time: String,
+    compact: bool,
+    pending: bool,
+    mentioned: bool,
+    content: Vec<String>,
+    reply: Option<String>,
+    attachments: Vec<String>,
+    images: Vec<ImagePlan>,
+    reaction_rows: Vec<Vec<Reaction>>,
+    embeds: Vec<(String, Vec<String>)>,
+    highlight: Option<Color>,
+    height: f32,
+    y: f32,
+}
+
+impl WcordApp {
+    /// Draw a fetched avatar/icon. Returns false when the image is not ready
+    /// yet (the caller draws its colored-initials fallback).
+    fn try_draw_avatar_image(
+        &mut self,
+        paint: &mut Paint,
+        rect: Rect,
+        url: Option<String>,
+        radius: f32,
+    ) -> bool {
+        let Some(url) = url else { return false };
+        let id = crate::media::url_id(&url);
+        if let Some(image) = self.media.get(id) {
+            let (width, height, rgba) = (image.width, image.height, image.rgba.clone());
+            paint.image(id, rect, width, height, rgba, [1.0; 4], radius);
+            return true;
+        }
+        self.media.request(id, url, 128);
+        false
+    }
+
+    fn render_content(&self, message: &Message) -> String {
+        let mut content = message.content.clone();
+        // Resolve user/channel/role mentions.
+        content = replace_angle_tokens(&content, |kind, inner| match kind {
+            '@' => {
+                let is_role = inner.starts_with('&');
+                let id: u64 = inner.trim_start_matches(['&', '!']).parse().ok()?;
+                if is_role {
+                    let guild_id = self.state.channel(message.channel_id).and_then(|c| c.guild_id)?;
+                    let guild = self.state.guilds.get(&guild_id)?;
+                    guild.roles.iter().find(|r| r.id == id).map(|r| format!("@{}", r.name))
+                } else {
+                    Some(format!("@{}", self.state.user_name(id)))
+                }
+            }
+            '#' => {
+                let id: u64 = inner.parse().ok()?;
+                Some(format!("#{}", self.state.channel_name(id)))
+            }
+            _ => None,
+        });
+        // Custom emoji <:name:id> -> :name:
+        content = replace_emoji(&content);
+        let content = strip_markdown(&content);
+        display_text(&content)
+    }
+
+    fn plan_message(&self, message: &Message, previous: Option<&Message>, width: f32) -> MsgPlan {
+        let compact = previous
+            .map(|prev| {
+                prev.author.id == message.author.id
+                    && prev.message_reference.is_none()
+                    && message.message_reference.is_none()
+                    && !message.pending
+                    && match (minutes_of_day(&prev.timestamp), minutes_of_day(&message.timestamp)) {
+                        (Some(a), Some(b)) => b.saturating_sub(a) <= 5 && a / 60 == b / 60,
+                        _ => false,
+                    }
+                    && message_date(&prev.timestamp) == message_date(&message.timestamp)
+            })
+            .unwrap_or(false);
+
+        let content = self
+            .message_overrides
+            .get(&(message.channel_id, message.id))
+            .cloned()
+            .unwrap_or_else(|| self.render_content(message));
+        let mut lines = wrap_text(&content, width, MSG_FONT, false);
+        if lines.len() > 24 {
+            lines.truncate(24);
+            lines.push("... (message truncated)".into());
+        }
+
+        let reply = message.referenced_message.as_ref().map(|referenced| {
+            let text = truncate_width(
+                &self.render_content(referenced),
+                width - 30.0,
+                SMALL_FONT,
+                false,
+            );
+            format!("> {}: {}", referenced.author.display_name(), text)
+        }).or_else(|| {
+            message.message_reference.as_ref().map(|_| "> replying to a message".to_string())
+        });
+
+        let mut attachments: Vec<String> = Vec::new();
+        let mut images: Vec<ImagePlan> = Vec::new();
+        for attachment in message.attachments.iter().take(4) {
+            if images.len() < 2
+                && crate::media::image_attachment(&attachment.url, attachment.content_type.as_deref())
+            {
+                images.push(ImagePlan {
+                    id: crate::media::url_id(&attachment.url),
+                    url: attachment.url.clone(),
+                    filename: attachment.filename.clone(),
+                });
+            } else {
+                attachments.push(format!("[file] {} ({})", attachment.filename, human_size(attachment.size)));
+            }
+        }
+        let embeds: Vec<(String, Vec<String>)> = message
+            .embeds
+            .iter()
+            .take(2)
+            .map(|embed| {
+                let title = embed.title.clone().unwrap_or_default();
+                let description = embed.description.clone().unwrap_or_default();
+                let mut lines = wrap_text(&display_text(&description), width - 8.0, SMALL_FONT, false);
+                lines.truncate(3);
+                (display_text(&title), lines)
+            })
+            .collect();
+
+        let mentioned = message
+            .mentions
+            .iter()
+            .any(|u| self.state.me.as_ref().map(|me| me.id == u.id).unwrap_or(false));
+        let reaction_rows = layout_reactions(&message.reactions, width);
+        let author = message.author.display_name().to_string();
+        let date = message_date(&message.timestamp);
+        let date_changed = previous.map(|p| message_date(&p.timestamp) != date).unwrap_or(true);
+        let time = if date_changed {
+            let short = if date.len() >= 10 { &date[5..] } else { date.as_str() };
+            format!("{short} {}", message_time(&message.timestamp))
+        } else {
+            message_time(&message.timestamp)
+        };
+        let mut height = 6.0 + 4.0;
+        height += if compact { 2.0 } else { 20.0 };
+        if reply.is_some() {
+            height += 17.0;
+        }
+        height += lines.len().max(1) as f32 * MSG_LINE_H;
+        height += attachments.len() as f32 * 17.0;
+        height += images.len() as f32 * 184.0;
+        height += reaction_rows.len() as f32 * 24.0;
+        for (title, desc) in &embeds {
+            height += 17.0 * (1.0 + desc.len() as f32);
+            if title.is_empty() {
+                height -= 17.0;
+            }
+        }
+        if !compact {
+            height = height.max(46.0);
+        }
+        let author_color = {
+            let guild_id = self.state.channel(message.channel_id).and_then(|c| c.guild_id);
+            match guild_id {
+                Some(guild_id) => {
+                    let raw = self.state.role_color_for(guild_id, message.author.id);
+                    if raw != 0 {
+                        role_color(raw)
+                    } else {
+                        self.theme.text_bright
+                    }
+                }
+                None => self.theme.text_bright,
+            }
+        };
+        MsgPlan {
+            id: message.id,
+            author_id: message.author.id,
+            author,
+            initials: message.author.initials(),
+            avatar: avatar_color(message.author.id),
+            avatar_url: crate::media::avatar_url(&message.author, crate::media::AVATAR_SIZE),
+            author_color,
+            time,
+            compact,
+            pending: message.pending,
+            mentioned,
+            content: lines,
+            reply,
+            attachments,
+            images,
+            reaction_rows,
+            embeds,
+            highlight: self.message_highlights.get(&(message.channel_id, message.id)).copied(),
+            height,
+            y: 0.0,
+        }
+    }
+}
+
+/// Walk `<@id>`, `<#id>`, `<@&id>` tokens and let the resolver rewrite them.
+fn replace_angle_tokens(text: &str, mut resolve: impl FnMut(char, &str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let inner = &after[..end];
+        let replaced = if let Some(inner) = inner.strip_prefix('@') {
+            resolve('@', inner)
+        } else if let Some(inner) = inner.strip_prefix('#') {
+            resolve('#', inner)
+        } else {
+            None
+        };
+        match replaced {
+            Some(value) => out.push_str(&value),
+            None => {
+                out.push('<');
+                out.push_str(inner);
+                out.push('>');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_emoji(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let inner = &after[..end];
+        let emoji = inner.strip_prefix(':').or_else(|| inner.strip_prefix("a:"));
+        if let Some(emoji) = emoji {
+            let mut parts = emoji.split(':');
+            if let (Some(name), Some(_id)) = (parts.next(), parts.next()) {
+                out.push(':');
+                out.push_str(name);
+                out.push(':');
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        out.push_str(inner);
+        out.push('>');
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Remove Discord markdown syntax while keeping the readable text.
+pub fn strip_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if i + 1 < chars.len() => {
+                out.push(chars[i + 1]);
+                i += 2;
+            }
+            '*' | '_' | '~' | '|' | '`' => {
+                // Collapse runs of the same marker (**, __, ~~, ||, ```).
+                let marker = chars[i];
+                // Underscores inside identifiers (snake_case) are not markup.
+                if marker == '_' {
+                    let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                    let next = chars.get(i + 1).copied();
+                    if prev.map(|c| c.is_alphanumeric()).unwrap_or(false)
+                        && next.map(|c| c.is_alphanumeric()).unwrap_or(false)
+                    {
+                        out.push(marker);
+                        i += 1;
+                        continue;
+                    }
+                }
+                let mut j = i;
+                while j < chars.len() && chars[j] == marker {
+                    j += 1;
+                }
+                i = j;
+            }
+            '[' => {
+                // [text](url) -> text
+                if let Some(close) = chars[i..].iter().position(|c| *c == ']') {
+                    let close = i + close;
+                    if chars.get(close + 1) == Some(&'(') {
+                        if let Some(paren) = chars[close + 1..].iter().position(|c| *c == ')') {
+                            let text: String = chars[i + 1..close].iter().collect();
+                            out.push_str(&text);
+                            i = close + 1 + paren + 1;
+                            continue;
+                        }
+                    }
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            '>' if i == 0 || chars[i - 1] == '\n' => {
+                // Quote marker: keep the text, drop the '>'.
+                i += 1;
+                if chars.get(i) == Some(&' ') {
+                    i += 1;
+                }
+            }
+            '#' if i == 0 || chars[i - 1] == '\n' => {
+                // Heading markers at line start.
+                while i < chars.len() && chars[i] == '#' {
+                    i += 1;
+                }
+                if chars.get(i) == Some(&' ') {
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------------- draw
+
+impl WcordApp {
+    pub fn draw(&mut self, canvas: &mut UiCanvas) {
+        self.hit = Hitboxes::default();
+        let screen = Rect::new(0.0, 0.0, canvas.screen_size.x, canvas.screen_size.y);
+        let mut paint = Paint::new(canvas);
+        match self.screen {
+            Screen::Login => self.draw_login(&mut paint, screen),
+            Screen::Main => {
+                if self.search_open {
+                    // yhandi draws all text after all primitives; suppress the
+                    // background text so it cannot bleed over the overlay.
+                    paint.text_enabled = false;
+                    self.draw_main(&mut paint, screen);
+                    paint.text_enabled = true;
+                    self.draw_search(&mut paint, screen);
+                } else {
+                    self.draw_main(&mut paint, screen);
+                }
+            }
+            Screen::Settings => {
+                // Text is drawn in a separate pass by yhandi; suppress the
+                // background screen's text so it cannot bleed over the panel.
+                paint.text_enabled = false;
+                self.draw_main(&mut paint, screen);
+                paint.text_enabled = true;
+                self.draw_settings(&mut paint, screen);
+            }
+        }
+        self.draw_toast(&mut paint, screen);
+        self.draw_viewer(&mut paint, screen);
+        self.draw_drop_overlay(&mut paint, screen);
+    }
+
+    /// Full-window image viewer (click an image attachment to open it).
+    fn draw_viewer(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(viewer) = self.viewer.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.82]);
+        let loaded = self.media.get(viewer.id).map(|img| (img.width, img.height, img.rgba.clone()));
+        match loaded {
+            Some((w, h, rgba)) => {
+                let area = screen.inset(48.0);
+                let scale = (area.w / w as f32).min(area.h / h as f32).max(0.05);
+                let draw = Rect::new(
+                    area.x + (area.w - w as f32 * scale) / 2.0,
+                    area.y + (area.h - h as f32 * scale) / 2.0,
+                    w as f32 * scale,
+                    h as f32 * scale,
+                );
+                paint.image(viewer.id, draw, w, h, rgba, [1.0; 4], 4.0);
+            }
+            None => {
+                self.media.request(viewer.id, viewer.url.clone(), 1024);
+                paint.centered_text(
+                    screen.x + screen.w / 2.0,
+                    screen.y + screen.h / 2.0,
+                    "loading image...",
+                    14.0,
+                    [1.0; 4],
+                    false,
+                );
+            }
+        }
+        paint.centered_text(
+            screen.x + screen.w / 2.0,
+            screen.y + screen.h - 32.0,
+            &format!("{} - click or Esc to close", viewer.filename),
+            12.0,
+            [0.85, 0.85, 0.9, 1.0],
+            false,
+        );
+    }
+
+    /// Highlight the whole window while files are dragged over it.
+    fn draw_drop_overlay(&mut self, paint: &mut Paint, screen: Rect) {
+        if !self.drag_hover {
+            return;
+        }
+        paint.rect(screen, with_alpha(self.theme.accent, 0.18));
+        paint.bordered(screen.inset(8.0), 10.0, [0.0; 4], 2.0, self.theme.accent);
+        paint.centered_text(
+            screen.x + screen.w / 2.0,
+            screen.y + screen.h / 2.0 - 12.0,
+            "Drop files to attach",
+            22.0,
+            self.theme.text_bright,
+            false,
+        );
+        paint.centered_text(
+            screen.x + screen.w / 2.0,
+            screen.y + screen.h / 2.0 + 18.0,
+            "images and files, up to 5 per message",
+            13.0,
+            self.theme.text_muted,
+            false,
+        );
+    }
+
+    // ---------------------------------------------------------------- login
+
+    fn draw_login(&mut self, paint: &mut Paint, screen: Rect) {
+        paint.rect(screen, self.theme.background_rail);
+        paint.rect(Rect::new(screen.x, screen.y, screen.w, 3.0), self.theme.accent);
+
+        let account_count = self.config.accounts.len().min(4);
+        let accounts_h = if account_count > 0 { 30.0 + account_count as f32 * 42.0 } else { 0.0 };
+        let card_w = 480.0f32.min(screen.w - 40.0);
+        let card_h = (660.0 + accounts_h).min(screen.h - 40.0);
+        let card = Rect::new(
+            screen.x + (screen.w - card_w) / 2.0,
+            screen.y + (screen.h - card_h) / 2.0,
+            card_w,
+            card_h,
+        );
+        paint.rounded(card, 14.0, self.theme.background_primary);
+        paint.bordered(card, 14.0, [0.0; 4], 1.0, with_alpha(self.theme.text_muted, 0.25));
+
+        paint.text_top(card.x + 28.0, card.y + 22.0, "wcord", 30.0, self.theme.text_bright, false);
+        paint.text_top(card.x + 28.0, card.y + 60.0, "Sign in to Discord", 13.0, self.theme.text_muted, false);
+
+        // Login method tabs.
+        let mut tab_x = card.x + 28.0;
+        for (mode, label) in [(LoginMode::Password, "Log in"), (LoginMode::Qr, "QR code")] {
+            let tab = Rect::new(tab_x, card.y + 86.0, 96.0, 30.0);
+            let selected = self.login_mode == mode;
+            let color = if selected {
+                self.theme.accent
+            } else if hovered(self.mouse, tab) {
+                self.theme.background_hover
+            } else {
+                self.theme.background_input
+            };
+            paint.rounded(tab, 6.0, color);
+            paint.centered_text(
+                tab.x + tab.w / 2.0,
+                tab.y + 8.0,
+                label,
+                12.0,
+                if selected { [1.0; 4] } else { self.theme.text_normal },
+                false,
+            );
+            self.hit.login_mode_tabs.push((mode, tab));
+            tab_x += 104.0;
+        }
+
+        let content_y = card.y + 132.0;
+        let panel_y = match self.login_mode {
+            LoginMode::Password => self.draw_password_form(paint, card, content_y),
+            LoginMode::Qr => self.draw_qr_panel(paint, card, content_y),
+        };
+
+        if account_count > 0 {
+            let mut y = panel_y + 8.0;
+            paint.text_top(card.x + 28.0, y, "Saved sessions", 11.0, self.theme.text_muted, false);
+            y += 20.0;
+            let accounts: Vec<(usize, String, Option<u64>)> = self
+                .config
+                .accounts
+                .iter()
+                .enumerate()
+                .take(4)
+                .map(|(index, account)| (index, account.label(), account.id))
+                .collect();
+            for (index, label, id) in accounts {
+                let row = Rect::new(card.x + 20.0, y, card.w - 40.0, 38.0);
+                if hovered(self.mouse, row) {
+                    paint.rounded(row, 6.0, self.theme.background_hover);
+                }
+                let active = self.config.active_account == Some(index);
+                paint.circle(Vec2::new(row.x + 19.0, row.y + 19.0), 13.0, avatar_color(id.unwrap_or(index as u64 + 1)));
+                let initials: String = label.chars().take(2).collect::<String>().to_uppercase();
+                paint.centered_text(row.x + 19.0, row.y + 14.0, &initials, 10.0, [1.0; 4], false);
+                paint.text_in(Rect::new(row.x + 40.0, row.y, row.w - 90.0, row.h), &label, 13.0, self.theme.text_normal, false, row.w - 90.0);
+                if active {
+                    paint.text_top(row.right() - 50.0, row.y + 11.0, "active", 10.0, self.theme.accent, false);
+                }
+                self.hit.login_accounts.push((index, row));
+                y += 42.0;
+            }
+        }
+    }
+
+    /// Email/password (and optional MFA) form. Returns the y after the form.
+    fn draw_password_form(&mut self, paint: &mut Paint, card: Rect, y: f32) -> f32 {
+        let field_w = card.w - 56.0;
+        let mut y = y;
+
+        self.draw_login_field(
+            paint,
+            Rect::new(card.x + 28.0, y + 16.0, field_w, 38.0),
+            LoginField::Email,
+            "Email or phone",
+            false,
+            "you@example.com",
+        );
+        y += 76.0;
+        self.draw_login_field(
+            paint,
+            Rect::new(card.x + 28.0, y + 16.0, field_w, 38.0),
+            LoginField::Password,
+            "Password",
+            true,
+            "your password",
+        );
+        y += 76.0;
+        if self.login_mfa_ticket.is_some() {
+            let label = if self.login_mfa_methods.iter().any(|m| m == "totp") {
+                "Authenticator code"
+            } else {
+                "Two-factor code"
+            };
+            self.draw_login_field(
+                paint,
+                Rect::new(card.x + 28.0, y + 16.0, field_w, 38.0),
+                LoginField::Mfa,
+                label,
+                false,
+                "6-digit code",
+            );
+            y += 76.0;
+        }
+
+        let submit = Rect::new(card.x + 28.0, y + 8.0, field_w, 38.0);
+        let label = if self.login_busy {
+            "Signing in..."
+        } else if self.login_mfa_ticket.is_some() {
+            "Verify"
+        } else {
+            "Log in"
+        };
+        let color = if hovered(self.mouse, submit) {
+            lighten(self.theme.accent, 0.1)
+        } else {
+            self.theme.accent
+        };
+        paint.rounded(submit, 6.0, color);
+        paint.centered_text(submit.x + submit.w / 2.0, submit.y + 11.0, label, 13.0, [1.0; 4], false);
+        self.hit.login_submit = submit;
+        y += 54.0;
+
+        if let Some(error) = self.login_error.clone() {
+            for line in wrap_text(&error, field_w, 11.0, false).into_iter().take(3) {
+                paint.text_top(card.x + 28.0, y, &line, 11.0, self.theme.danger, false);
+                y += 15.0;
+            }
+        }
+        y
+    }
+
+    /// QR code panel. Returns the y after the panel.
+    fn draw_qr_panel(&mut self, paint: &mut Paint, card: Rect, y: f32) -> f32 {
+        let qr_size = 240.0f32.min(card.w - 80.0);
+        let qr_area = Rect::new(card.x + (card.w - qr_size) / 2.0, y, qr_size, qr_size);
+        paint.rounded(qr_area.inset(-8.0), 10.0, [1.0, 1.0, 1.0, 1.0]);
+        let qr_url = self.qr_url.clone();
+        match &qr_url {
+            Some(url) => self.draw_qr(paint, url, qr_area),
+            None => {
+                let dots = ".".repeat(((now_millis() / 400) % 4) as usize);
+                paint.centered_text(
+                    qr_area.x + qr_area.w / 2.0,
+                    qr_area.y + qr_area.h / 2.0,
+                    &format!("waiting for Discord{dots}"),
+                    13.0,
+                    [0.35, 0.35, 0.4, 1.0],
+                    false,
+                );
+            }
+        }
+
+        let mut text_y = qr_area.bottom() + 18.0;
+        if let Some(user) = &self.qr_user {
+            paint.text_top(card.x + 28.0, text_y, &format!("Approving as {user}"), 13.0, self.theme.accent, false);
+        } else {
+            paint.text_top(card.x + 28.0, text_y, "Scan with the Discord mobile app", 13.0, self.theme.text_normal, false);
+        }
+        text_y += 20.0;
+        paint.text_top(card.x + 28.0, text_y, &self.qr_status, 11.0, self.theme.text_muted, false);
+        text_y += 18.0;
+        if let Some(url) = &self.qr_url {
+            paint.text_top(card.x + 28.0, text_y, &url.replace("https://", ""), 10.0, with_alpha(self.theme.text_muted, 0.8), true);
+            text_y += 15.0;
+        }
+        if let Some(error) = self.login_error.clone() {
+            for line in wrap_text(&error, card.w - 56.0, 11.0, false).into_iter().take(3) {
+                paint.text_top(card.x + 28.0, text_y, &line, 11.0, self.theme.danger, false);
+                text_y += 15.0;
+            }
+        }
+
+        let retry = Rect::new(card.x + 28.0, text_y + 8.0, 130.0, 30.0);
+        let retry_color = if hovered(self.mouse, retry) { lighten(self.theme.accent, 0.1) } else { self.theme.accent };
+        paint.rounded(retry, 6.0, retry_color);
+        paint.centered_text(retry.x + retry.w / 2.0, retry.y + 8.0, "New QR code", 12.0, [1.0; 4], false);
+        self.hit.login_retry = retry;
+
+        let cancel = Rect::new(retry.right() + 10.0, retry.y, 90.0, 30.0);
+        if hovered(self.mouse, cancel) {
+            paint.rounded(cancel, 6.0, self.theme.background_hover);
+        }
+        paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 8.0, "Cancel", 12.0, self.theme.text_muted, false);
+        self.hit.login_cancel = cancel;
+        retry.bottom()
+    }
+
+    /// One labeled input box on the login card.
+    fn draw_login_field(
+        &mut self,
+        paint: &mut Paint,
+        rect: Rect,
+        field: LoginField,
+        label: &str,
+        masked: bool,
+        placeholder: &str,
+    ) {
+        paint.text_top(rect.x, rect.y - 16.0, label, 11.0, self.theme.text_muted, false);
+        let focused = self.login_focus == field;
+        paint.rounded(rect, 6.0, self.theme.background_input);
+        if focused {
+            paint.bordered(rect, 6.0, [0.0; 4], 1.0, self.theme.accent);
+        }
+        let input = match field {
+            LoginField::Email => &self.login_email,
+            LoginField::Password => &self.login_password,
+            LoginField::Mfa => &self.login_mfa,
+        };
+        let shown = if masked {
+            "•".repeat(input.text.chars().count())
+        } else {
+            input.text.clone()
+        };
+        if shown.is_empty() {
+            paint.text_top(rect.x + 10.0, rect.y + 10.0, placeholder, 14.0, with_alpha(self.theme.text_muted, 0.7), false);
+        } else {
+            paint.text_in(Rect::new(rect.x + 10.0, rect.y, rect.w - 20.0, rect.h), &shown, 14.0, self.theme.text_normal, false, rect.w - 20.0);
+        }
+        if focused {
+            let prefix: String = if masked {
+                "•".repeat(input.cursor.min(input.text.chars().count()))
+            } else {
+                input.text.chars().take(input.cursor).collect()
+            };
+            let col = text_width(&prefix, 14.0, false);
+            paint.rect(Rect::new(rect.x + 10.0 + col + 1.0, rect.y + 10.0, 1.5, 18.0), self.theme.accent);
+        }
+        self.hit.login_fields.push((field, rect));
+    }
+
+    fn draw_qr(&mut self, paint: &mut Paint, url: &str, area: Rect) {
+        use qrcode::types::Color as QrColor;
+        let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else { return };
+        let width = code.width();
+        let colors = code.to_colors();
+        let layout = qr_layout(width, area.x, area.y, area.w, area.h);
+        // White quiet zone behind the modules.
+        let left = layout.origin_x - layout.module * 4.0;
+        let top = layout.origin_y - layout.module * 4.0;
+        paint.rounded(Rect::new(left, top, layout.total, layout.total), 4.0, [1.0, 1.0, 1.0, 1.0]);
+        for row in 0..width {
+            for col in 0..width {
+                if colors[row * width + col] == QrColor::Dark {
+                    paint.rect(
+                        Rect::new(
+                            layout.origin_x + col as f32 * layout.module,
+                            layout.origin_y + row as f32 * layout.module,
+                            layout.module,
+                            layout.module,
+                        ),
+                        [0.03, 0.03, 0.04, 1.0],
+                    );
+                }
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- main
+
+    fn draw_main(&mut self, paint: &mut Paint, screen: Rect) {
+        let content_h = screen.h - STATUS_H;
+        let rail = Rect::new(0.0, 0.0, RAIL_W, content_h);
+        let sidebar = Rect::new(RAIL_W, 0.0, SIDEBAR_W, content_h);
+        let members_visible = self.config.show_member_list
+            && self.active_guild.is_some()
+            && screen.w > 860.0;
+        let members = if members_visible {
+            Some(Rect::new(screen.w - MEMBER_W, 0.0, MEMBER_W, content_h))
+        } else {
+            None
+        };
+        let right = members.map(|m| m.x).unwrap_or(screen.w);
+        let chat = Rect::new(sidebar.right(), 0.0, right - sidebar.right(), content_h);
+
+        paint.rect(screen, self.theme.background_primary);
+        paint.rect(rail, self.theme.background_rail);
+        paint.rect(sidebar, self.theme.background_secondary);
+        if let Some(members) = members {
+            paint.rect(members, self.theme.background_secondary);
+        }
+
+        self.hit.rail_area = rail;
+        self.hit.sidebar_area = sidebar;
+        self.draw_guild_rail(paint, rail);
+        self.draw_sidebar(paint, sidebar);
+        self.draw_chat(paint, chat);
+
+        if let Some(members) = members {
+            self.hit.members_area = members;
+            self.draw_members(paint, members);
+        }
+        self.draw_status_bar(paint, Rect::new(0.0, content_h, screen.w, STATUS_H));
+    }
+
+    fn draw_guild_rail(&mut self, paint: &mut Paint, rail: Rect) {
+        let old_clip = paint.clip;
+        paint.clip = Some(rail);
+        let mouse = self.mouse;
+        let size = 48.0;
+        let step = size + 8.0;
+        let x = rail.x + (rail.w - size) / 2.0;
+        let guild_count = self.state.guild_order.len();
+        let total = 12.0 + (guild_count as f32 + 1.0) * step + 12.0;
+        self.max_guild_scroll = (total - rail.h).max(0.0);
+        self.guild_scroll = self.guild_scroll.clamp(0.0, self.max_guild_scroll);
+        let mut y = 12.0 - self.guild_scroll;
+
+        // Direct messages button.
+        let dm_rect = Rect::new(x, y, size, size);
+        if dm_rect.y >= rail.y && dm_rect.bottom() <= rail.bottom() {
+            let selected = self.active_guild.is_none();
+            let hover = hovered(mouse, dm_rect);
+            let bg = if selected || hover {
+                self.theme.accent
+            } else {
+                self.theme.background_secondary
+            };
+            paint.circle(Vec2::new(dm_rect.x + size / 2.0, dm_rect.y + size / 2.0), size / 2.0, bg);
+            paint.centered_text(dm_rect.x + size / 2.0, dm_rect.y + 17.0, "DM", 15.0, [1.0; 4], false);
+            if selected {
+                paint.rounded(Rect::new(rail.x, dm_rect.y + 12.0, 4.0, 24.0), 2.0, self.theme.text_bright);
+            }
+            self.hit.guild_buttons.push((None, dm_rect));
+        }
+        y += step;
+
+        let guild_ids = self.state.guild_order.clone();
+        for guild_id in guild_ids {
+            let rect = Rect::new(x, y, size, size);
+            y += step;
+            if rect.y < rail.y || rect.bottom() > rail.bottom() {
+                continue;
+            }
+            let Some((initials, icon_url)) = self
+                .state
+                .guilds
+                .get(&guild_id)
+                .map(|guild| (guild.initials(), crate::media::guild_icon_url(guild, crate::media::AVATAR_SIZE)))
+            else {
+                continue;
+            };
+            let (unread, mentions) = self.guild_unread(guild_id);
+            let selected = self.active_guild == Some(guild_id);
+            let hover = hovered(mouse, rect);
+            let bg = if selected {
+                self.theme.accent
+            } else if hover {
+                mix(self.theme.background_secondary, self.theme.accent, 0.35)
+            } else {
+                self.theme.background_secondary
+            };
+            paint.circle(Vec2::new(rect.x + size / 2.0, rect.y + size / 2.0), size / 2.0, bg);
+            let inner = Rect::new(rect.x + 2.0, rect.y + 2.0, size - 4.0, size - 4.0);
+            if !self.try_draw_avatar_image(paint, inner, icon_url, inner.w / 2.0) {
+                paint.centered_text(rect.x + size / 2.0, rect.y + 17.0, &initials, 15.0, [1.0; 4], false);
+            }
+            if selected {
+                paint.rounded(Rect::new(rail.x, rect.y + 12.0, 4.0, 24.0), 2.0, self.theme.text_bright);
+            } else if unread > 0 {
+                paint.rounded(Rect::new(rail.x + 1.0, rect.y + 18.0, 3.0, 12.0), 1.5, self.theme.text_bright);
+            }
+            if mentions > 0 {
+                let badge = Rect::new(rect.right() - 14.0, rect.y - 2.0, 18.0, 16.0);
+                paint.rounded(badge, 8.0, self.theme.danger);
+                paint.centered_text(badge.x + badge.w / 2.0, badge.y + 3.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
+            }
+            self.hit.guild_buttons.push((Some(guild_id), rect));
+        }
+        paint.clip = old_clip;
+    }
+
+    fn guild_unread(&self, guild_id: Snowflake) -> (u32, u32) {
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return (0, 0) };
+        let mut unread = 0;
+        let mut mentions = 0;
+        for channel in &guild.channels {
+            unread += self.state.unread(channel.id);
+            mentions += self.state.mentions(channel.id);
+        }
+        (unread, mentions)
+    }
+
+    fn draw_sidebar(&mut self, paint: &mut Paint, sidebar: Rect) {
+        let old_clip = paint.clip;
+        paint.clip = Some(sidebar);
+        let mouse = self.mouse;
+        let title = match self.active_guild {
+            Some(guild_id) => self
+                .state
+                .guilds
+                .get(&guild_id)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| "Server".into()),
+            None => "Direct Messages".into(),
+        };
+        paint.rect(sidebar, self.theme.background_secondary);
+        paint.rect(
+            Rect::new(sidebar.x, sidebar.y, sidebar.w, HEADER_H),
+            self.theme.background_secondary,
+        );
+        paint.rect(
+            Rect::new(sidebar.x, sidebar.bottom() - 1.0, sidebar.w, 1.0),
+            with_alpha(self.theme.border, 0.8),
+        );
+        paint.text_top(sidebar.x + 16.0, 15.0, &title, 15.0, self.theme.text_bright, false);
+
+        // Bottom user panel (avatar, name, status, settings).
+        let panel_h = 54.0;
+        let content_bottom = sidebar.bottom() - panel_h;
+        let mut y = HEADER_H + 8.0 - self.channel_scroll;
+        let row_width = sidebar.w - 16.0;
+        let mut max_y = HEADER_H;
+        match self.active_guild {
+            Some(guild_id) => {
+                let rows = self.state.guild_sidebar(guild_id);
+                if rows.is_empty() {
+                    paint.text_top(sidebar.x + 16.0, y + 4.0, "No text channels", SMALL_FONT, self.theme.text_muted, false);
+                }
+                for row in rows {
+                    match row {
+                        wcord_core::SidebarRow::Category { name, .. } => {
+                            if y < HEADER_H || y + 24.0 > content_bottom {
+                                y += 24.0;
+                                max_y = max_y.max(y);
+                                continue;
+                            }
+                            paint.text_top(
+                                sidebar.x + 16.0,
+                                y + 8.0,
+                                &name.to_uppercase(),
+                                11.0,
+                                self.theme.text_muted,
+                                false,
+                            );
+                            y += 24.0;
+                        }
+                        wcord_core::SidebarRow::Channel { id } => {
+                            let is_thread = self
+                                .state
+                                .channel(id)
+                                .map(|c| c.is_thread())
+                                .unwrap_or(false);
+                            let indent = if is_thread { 14.0 } else { 0.0 };
+                            let rect = Rect::new(sidebar.x + 8.0, y, row_width, ROW_H);
+                            if rect.y < HEADER_H || rect.bottom() > content_bottom {
+                                y += ROW_H;
+                                max_y = max_y.max(rect.bottom());
+                                continue;
+                            }
+                            let selected = self.active_channel == Some(id);
+                            let hover = hovered(mouse, rect);
+                            if selected {
+                                paint.rounded(rect, 5.0, self.theme.background_selected);
+                            } else if hover {
+                                paint.rounded(rect, 5.0, self.theme.background_hover);
+                            }
+                            let unread = self.state.unread(id);
+                            let mentions = self.state.mentions(id);
+                            let name = self.state.channel_name(id);
+                            let is_dm = self.state.channel(id).map(|c| c.is_dm()).unwrap_or(false);
+                            let color = if unread > 0 || selected {
+                                self.theme.text_bright
+                            } else {
+                                self.theme.text_muted
+                            };
+                            if is_thread {
+                                // Small branch mark so nested threads are
+                                // distinguishable from real channels.
+                                paint.text_top(sidebar.x + 12.0, y + 8.0, ">", 12.0, with_alpha(color, 0.7), false);
+                            }
+                            paint.text_top(sidebar.x + 18.0 + indent, y + 8.0, if is_dm { "@" } else { "#" }, 14.0, color, false);
+                            paint.text_in(
+                                Rect::new(sidebar.x + 32.0 + indent, y, row_width - 60.0 - indent, ROW_H),
+                                &name,
+                                14.0,
+                                color,
+                                false,
+                                row_width - 60.0 - indent,
+                            );
+                            if mentions > 0 {
+                                let badge = Rect::new(rect.right() - 28.0, y + 7.0, 20.0, 16.0);
+                                paint.rounded(badge, 8.0, self.theme.danger);
+                                paint.centered_text(badge.x + badge.w / 2.0, badge.y + 2.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
+                            } else if unread > 0 {
+                                paint.circle(Vec2::new(rect.right() - 16.0, y + ROW_H / 2.0), 4.0, self.theme.text_bright);
+                            }
+                            self.hit.channel_rows.push((id, rect));
+                            max_y = max_y.max(rect.bottom());
+                            y += ROW_H;
+                        }
+                    }
+                }
+            }
+            None => {
+                let dms = self.state.dm_channels();
+                if dms.is_empty() {
+                    paint.text_top(sidebar.x + 16.0, y + 4.0, "No direct messages", SMALL_FONT, self.theme.text_muted, false);
+                }
+                for id in dms {
+                    let rect = Rect::new(sidebar.x + 8.0, y, row_width, 40.0);
+                    if rect.y < HEADER_H || rect.bottom() > content_bottom {
+                        y += 42.0;
+                        max_y = max_y.max(rect.bottom());
+                        continue;
+                    }
+                    let selected = self.active_channel == Some(id);
+                    let hover = hovered(mouse, rect);
+                    if selected {
+                        paint.rounded(rect, 5.0, self.theme.background_selected);
+                    } else if hover {
+                        paint.rounded(rect, 5.0, self.theme.background_hover);
+                    }
+                    let name = self.state.channel_name(id);
+                    let unread = self.state.unread(id);
+                    let color = if unread > 0 || selected { self.theme.text_bright } else { self.theme.text_normal };
+                    let initials = self
+                        .state
+                        .channel(id)
+                        .and_then(|c| c.recipients.first())
+                        .map(|u| u.initials())
+                        .unwrap_or_else(|| "?".into());
+                    let avatar_url = self
+                        .state
+                        .channel(id)
+                        .and_then(|c| c.recipients.first())
+                        .and_then(|u| crate::media::avatar_url(u, crate::media::AVATAR_SIZE));
+                    let avatar_rect = Rect::new(rect.x + 10.0, rect.y + 6.0, 28.0, 28.0);
+                    if !self.try_draw_avatar_image(paint, avatar_rect, avatar_url, 14.0) {
+                        paint.circle(Vec2::new(rect.x + 24.0, rect.y + 20.0), 14.0, avatar_color(id));
+                        paint.centered_text(rect.x + 24.0, rect.y + 15.0, &initials, 11.0, [1.0; 4], false);
+                    }
+                    paint.text_in(Rect::new(rect.x + 46.0, rect.y, row_width - 60.0, rect.h), &name, 14.0, color, false, row_width - 60.0);
+                    if unread > 0 && !selected {
+                        paint.circle(Vec2::new(rect.right() - 14.0, rect.y + 20.0), 4.0, self.theme.text_bright);
+                    }
+                    self.hit.channel_rows.push((id, rect));
+                    max_y = max_y.max(rect.bottom());
+                    y += 42.0;
+                }
+            }
+        }
+        self.max_channel_scroll = (max_y + self.channel_scroll - content_bottom + 12.0).max(0.0);
+        self.channel_scroll = self.channel_scroll.clamp(0.0, self.max_channel_scroll);
+
+        // Bottom user panel, like Discord's: avatar, name, status, settings.
+        let panel = Rect::new(sidebar.x, content_bottom, sidebar.w, panel_h);
+        paint.rect(panel, self.theme.background_rail);
+        paint.rect(Rect::new(panel.x, panel.y, panel.w, 1.0), with_alpha(self.theme.border, 0.8));
+        let me = self.state.me.clone();
+        let (name, id, avatar_url, initials) = match &me {
+            Some(user) => (
+                user.display_name().to_string(),
+                user.id,
+                crate::media::avatar_url(user, crate::media::AVATAR_SIZE),
+                user.initials(),
+            ),
+            None => ("Not signed in".into(), 0, None, "?".into()),
+        };
+        let avatar_rect = Rect::new(panel.x + 10.0, panel.y + 10.0, 34.0, 34.0);
+        if !self.try_draw_avatar_image(paint, avatar_rect, avatar_url, 17.0) {
+            paint.circle(Vec2::new(panel.x + 27.0, panel.y + 27.0), 17.0, avatar_color(id));
+            paint.centered_text(panel.x + 27.0, panel.y + 21.0, &initials, 12.0, [1.0; 4], false);
+        }
+        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - 100.0, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - 100.0);
+        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 27.0, panel.w - 100.0, 18.0), &self.config.status, 11.0, self.theme.text_muted, false, panel.w - 100.0);
+
+        let gear = Rect::new(panel.right() - 42.0, panel.y + 14.0, 32.0, 26.0);
+        if hovered(mouse, gear) {
+            paint.rounded(gear, 5.0, self.theme.background_hover);
+        }
+        paint.centered_text(gear.x + gear.w / 2.0, gear.y + 6.0, "cfg", 11.0, self.theme.text_muted, true);
+        self.hit.settings_buttons.push(gear);
+
+        paint.clip = old_clip;
+    }
+
+    fn draw_chat(&mut self, paint: &mut Paint, chat: Rect) {
+        paint.rect(chat, self.theme.background_primary);
+        paint.rect(
+            Rect::new(chat.x, chat.y, chat.w, HEADER_H),
+            self.theme.background_primary,
+        );
+        paint.rect(
+            Rect::new(chat.x, chat.y + HEADER_H - 1.0, chat.w, 1.0),
+            with_alpha(self.theme.border, 0.9),
+        );
+
+        let title = self.channel_title();
+        paint.text_clipped(chat.x + 16.0, chat.y + 21.0, &title, 16.0, self.theme.text_bright, false, chat.w - 140.0);
+        if let Some(topic) = self.channel_topic() {
+            paint.text_clipped(chat.x + 16.0, chat.y + 39.0, &topic, 11.0, self.theme.text_muted, false, chat.w - 140.0);
+        }
+
+        let toggle = Rect::new(chat.right() - 86.0, 12.0, 72.0, 24.0);
+        let hover = hovered(self.mouse, toggle);
+        paint.rounded(
+            toggle,
+            5.0,
+            if hover { self.theme.background_hover } else { with_alpha(self.theme.background_hover, 0.5) },
+        );
+        let label = if self.config.show_member_list { "members" } else { "members" };
+        paint.centered_text(toggle.x + toggle.w / 2.0, toggle.y + 6.0, label, 11.0, self.theme.text_muted, false);
+        self.hit.member_toggle = toggle;
+
+        if self.active_channel.is_none() {
+            let area = Rect::new(chat.x, chat.y + HEADER_H, chat.w, chat.h - HEADER_H);
+            paint.text_top(
+                area.x + 24.0,
+                area.y + 24.0,
+                "Select a channel on the left to start.",
+                15.0,
+                self.theme.text_muted,
+                false,
+            );
+            paint.text_top(
+                area.x + 24.0,
+                area.y + 48.0,
+                "Ctrl+, opens settings - themes and plugins live there.",
+                12.0,
+                with_alpha(self.theme.text_muted, 0.8),
+                false,
+            );
+            return;
+        }
+
+        // Composer size depends on wrapped lines.
+        let inner_width = chat.w - 24.0 - 24.0;
+        let display_composer = display_text(&self.composer.text);
+        let composer_lines = wrap_text(&display_composer, inner_width, MSG_FONT, false)
+            .len()
+            .clamp(1, 5) as f32;
+        let banners = (if self.reply_to.is_some() { 18.0 } else { 0.0 }
+            + if self.editing.is_some() { 18.0 } else { 0.0 }
+            + self.attachments.len() as f32 * 18.0) as f32;
+        let composer_h = (12.0 + banners + composer_lines * MSG_LINE_H + 10.0).max(46.0);
+        let composer = Rect::new(chat.x + 16.0, chat.bottom() - 8.0 - composer_h, chat.w - 32.0, composer_h);
+        let typing = self.state.typing_names(self.active_channel.unwrap());
+        let typing_h = if typing.is_empty() { 0.0 } else { 18.0 };
+        let messages = Rect::new(
+            chat.x,
+            chat.y + HEADER_H,
+            chat.w,
+            composer.y - typing_h - (chat.y + HEADER_H),
+        );
+        self.hit.messages_area = messages;
+        self.hit.composer = composer;
+        self.draw_messages(paint, messages);
+        self.draw_composer(paint, composer, inner_width, banners);
+        if !typing.is_empty() {
+            let dots = ".".repeat(((now_millis() / 500) % 4) as usize);
+            let names = typing.join(", ");
+            paint.text_clipped(
+                composer.x + 4.0,
+                composer.y - 16.0 + 12.0 * 0.8,
+                &format!("{names} is typing{dots}"),
+                12.0,
+                self.theme.text_muted,
+                false,
+                chat.w - 32.0,
+            );
+        }
+    }
+
+    fn draw_messages(&mut self, paint: &mut Paint, area: Rect) {
+        let Some(channel_id) = self.active_channel else { return };
+        let old_clip = paint.clip;
+        paint.clip = Some(area);
+        let mouse = self.mouse;
+        let width = (area.w - 32.0 - AVATAR - 12.0 - 12.0).max(80.0);
+        let mut plans: Vec<MsgPlan> = Vec::with_capacity(64);
+        let mut total = 0.0f32;
+        let mut previous: Option<&Message> = None;
+        for message in self.state.messages(channel_id) {
+            let plan = self.plan_message(message, previous, width);
+            total += plan.height;
+            plans.push(plan);
+            previous = Some(message);
+        }
+        let max_scroll = (total - area.h).max(0.0);
+        // A search result asks us to reveal a specific message.
+        if let Some((channel, message_id)) = self.pending_jump {
+            if channel == channel_id {
+                if let Some(index) = plans.iter().position(|plan| plan.id == message_id) {
+                    let before: f32 = plans[..index].iter().map(|plan| plan.height).sum();
+                    let top_offset = (before - 12.0).clamp(0.0, max_scroll);
+                    self.scroll.insert(channel_id, (max_scroll - top_offset).max(0.0));
+                }
+                self.pending_jump = None;
+            }
+        }
+        self.max_scroll.insert(channel_id, max_scroll);
+        let scroll = self.scroll.get(&channel_id).copied().unwrap_or(0.0).clamp(0.0, max_scroll);
+        self.scroll.insert(channel_id, scroll);
+        let top_offset = (total - area.h).max(0.0) - scroll;
+
+        if plans.is_empty() {
+            let text = if self.state.channel(channel_id).is_some() {
+                "No messages yet - say hi!"
+            } else {
+                "Loading messages..."
+            };
+            paint.text_top(area.x + 24.0, area.y + 20.0, text, 14.0, self.theme.text_muted, false);
+        }
+
+        let mut cumulative = 0.0f32;
+        let me_id = self.state.me.as_ref().map(|m| m.id).unwrap_or(0);
+        for mut plan in plans.into_iter() {
+            plan.y = area.y + cumulative - top_offset;
+            cumulative += plan.height;
+            if plan.y + plan.height < area.y {
+                continue;
+            }
+            if plan.y > area.bottom() {
+                break;
+            }
+            let row = Rect::new(area.x, plan.y, area.w, plan.height);
+            let visible_row = Rect::new(
+                row.x,
+                row.y.max(area.y),
+                row.w,
+                (row.bottom().min(area.bottom()) - row.y.max(area.y)).max(0.0),
+            );
+            let hover = hovered(mouse, visible_row);
+            if hover {
+                paint.rounded(visible_row, 4.0, with_alpha(self.theme.background_message_hover, 0.7));
+            }
+            if plan.mentioned {
+                paint.rounded(visible_row, 4.0, with_alpha(self.theme.mention_bg, 0.55));
+            }
+            if let Some(highlight) = plan.highlight {
+                paint.rounded(visible_row, 4.0, highlight);
+            }
+
+            let mut line_y = plan.y + 6.0;
+            let avatar_x = area.x + 16.0;
+            if !plan.compact {
+                if line_y >= area.y && line_y + 36.0 <= area.bottom() {
+                    let avatar_rect = Rect::new(avatar_x, line_y - 4.0, AVATAR, AVATAR);
+                    let center = Vec2::new(avatar_rect.x + AVATAR / 2.0, avatar_rect.y + AVATAR / 2.0);
+                    if !self.try_draw_avatar_image(paint, avatar_rect, plan.avatar_url.clone(), AVATAR / 2.0) {
+                        paint.circle(center, AVATAR / 2.0, plan.avatar);
+                        paint.centered_text(center.x, center.y + 4.0, &plan.initials, 13.0, [1.0; 4], false);
+                    }
+                    let author_x = avatar_x + AVATAR + 12.0;
+                    let time_color = if plan.pending {
+                        with_alpha(self.theme.text_muted, 0.6)
+                    } else {
+                        self.theme.text_muted
+                    };
+                    paint.text_top(author_x, line_y, &plan.author, 15.0, plan.author_color, false);
+                    let author_w = text_width(&plan.author, 15.0, false);
+                    paint.text_top(author_x + author_w + 8.0, line_y + 2.0, &plan.time, 11.0, time_color, false);
+                    if plan.pending {
+                        paint.text_top(author_x + author_w + 48.0, line_y + 2.0, "sending...", 11.0, time_color, false);
+                    }
+                    // Hover actions: threads for every message, edit/delete
+                    // only for the account's own messages.
+                    if hover {
+                        let thread = Rect::new(area.right() - 134.0, line_y, 40.0, 16.0);
+                        paint.rounded(thread, 4.0, self.theme.background_selected);
+                        paint.centered_text(thread.x + thread.w / 2.0, thread.y + 2.0, "thread", 10.0, self.theme.text_normal, false);
+                        self.hit.thread_buttons.push((channel_id, plan.id, thread));
+                        if plan.author_id == me_id {
+                            let edit = Rect::new(area.right() - 88.0, line_y, 34.0, 16.0);
+                            let delete = Rect::new(area.right() - 46.0, line_y, 34.0, 16.0);
+                            paint.rounded(edit, 4.0, self.theme.background_selected);
+                            paint.rounded(delete, 4.0, self.theme.background_selected);
+                            paint.centered_text(edit.x + edit.w / 2.0, edit.y + 2.0, "edit", 10.0, self.theme.text_normal, false);
+                            paint.centered_text(delete.x + delete.w / 2.0, delete.y + 2.0, "del", 10.0, self.theme.danger, false);
+                            self.hit.edit_buttons.push((channel_id, plan.id, edit));
+                            self.hit.delete_buttons.push((channel_id, plan.id, delete));
+                        }
+                    }
+                }
+                line_y += 20.0;
+            } else {
+                line_y += 2.0;
+            }
+            if let Some(reply) = &plan.reply {
+                if line_y >= area.y && line_y + 17.0 <= area.bottom() {
+                    paint.text_clipped(avatar_x + AVATAR + 12.0, line_y + 11.0, reply, 11.0, self.theme.text_muted, false, width);
+                }
+                line_y += 17.0;
+            }
+            let text_x = avatar_x + AVATAR + 12.0;
+            let content_color = if plan.pending {
+                with_alpha(self.theme.text_normal, 0.55)
+            } else {
+                self.theme.text_normal
+            };
+            for line in &plan.content {
+                if line_y >= area.y && line_y + MSG_LINE_H <= area.bottom() {
+                    self.draw_emoji_text(paint, text_x, line_y + 13.0, line, MSG_FONT, content_color, false, width);
+                }
+                line_y += MSG_LINE_H;
+            }
+            for attachment in &plan.attachments {
+                if line_y >= area.y && line_y + 17.0 <= area.bottom() {
+                    paint.text_clipped(text_x, line_y + 12.0, attachment, SMALL_FONT, self.theme.text_link, false, width);
+                }
+                line_y += 17.0;
+            }
+            for image in &plan.images {
+                if line_y >= area.y && line_y + 180.0 <= area.bottom() {
+                    let rect = Rect::new(text_x, line_y, width.min(360.0), 180.0);
+                    let loaded = self.media.get(image.id).map(|img| (img.width, img.height, img.rgba.clone()));
+                    match loaded {
+                        Some((w, h, rgba)) => {
+                            let scale = (rect.w / w as f32).min(rect.h / h as f32);
+                            let draw = Rect::new(rect.x, rect.y, w as f32 * scale, h as f32 * scale);
+                            paint.image(image.id, draw, w, h, rgba, [1.0; 4], 6.0);
+                            self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw));
+                        }
+                        None => {
+                            self.media.request(image.id, image.url.clone(), 512);
+                            paint.rounded(Rect::new(rect.x, rect.y, 240.0, 60.0), 6.0, self.theme.background_tertiary);
+                            paint.text_top(rect.x + 10.0, rect.y + 10.0, &format!("loading {}", image.filename), 12.0, self.theme.text_muted, false);
+                        }
+                    }
+                }
+                line_y += 184.0;
+            }
+            for (title, description) in &plan.embeds {
+                if !title.is_empty() {
+                    if line_y >= area.y && line_y + 17.0 <= area.bottom() {
+                        paint.text_clipped(text_x, line_y + 12.0, title, SMALL_FONT, self.theme.text_bright, false, width);
+                    }
+                    line_y += 17.0;
+                }
+                for line in description {
+                    if line_y >= area.y && line_y + 17.0 <= area.bottom() {
+                        paint.text_clipped(text_x, line_y + 12.0, line, SMALL_FONT, self.theme.text_muted, false, width);
+                    }
+                    line_y += 17.0;
+                }
+            }
+            for row in &plan.reaction_rows {
+                let mut x = text_x;
+                for reaction in row {
+                    let pill_w = reaction_pill_width(reaction);
+                    let pill = Rect::new(x, line_y + 2.0, pill_w, 20.0);
+                    if line_y + 24.0 >= area.y && line_y + 24.0 <= area.bottom() {
+                        paint.rounded(
+                            pill,
+                            10.0,
+                            if reaction.me {
+                                with_alpha(self.theme.accent, 0.30)
+                            } else {
+                                self.theme.background_hover
+                            },
+                        );
+                        let emoji_rect = Rect::new(pill.x + 5.0, pill.y + 3.0, 14.0, 14.0);
+                        let url = crate::media::emoji_url(&reaction.emoji);
+                        if !self.try_draw_avatar_image(paint, emoji_rect, url, 0.0) {
+                            let name = reaction.emoji.name.clone().unwrap_or_default();
+                            let fallback = if name.is_empty() { "?".to_string() } else { name };
+                            paint.text_top(pill.x + 5.0, pill.y + 3.0, &fallback, 11.0, self.theme.text_normal, false);
+                        }
+                        paint.text_top(
+                            pill.x + 23.0,
+                            pill.y + 4.0,
+                            &reaction.count.to_string(),
+                            11.0,
+                            if reaction.me { self.theme.text_bright } else { self.theme.text_muted },
+                            false,
+                        );
+                        self.hit.reaction_buttons.push((
+                            channel_id,
+                            plan.id,
+                            reaction.emoji.api_name(),
+                            reaction.me,
+                            pill,
+                        ));
+                    }
+                    x += pill_w + 4.0;
+                }
+                line_y += 24.0;
+            }
+            self.hit.message_rows.push((channel_id, plan.id, visible_row));
+        }
+
+        if scroll > 1.0 {
+            let button = Rect::new(area.right() - 118.0, area.bottom() - 30.0, 104.0, 22.0);
+            paint.rounded(button, 6.0, self.theme.accent);
+            paint.centered_text(button.x + button.w / 2.0, button.y + 5.0, "jump to bottom", 11.0, [1.0; 4], false);
+            self.hit.jump_bottom = button;
+        }
+
+        if self.state.connection != Connection::Online && self.state.gateway_ready {
+            let note = if self.state.connection_note.is_empty() {
+                self.state.connection.label().to_string()
+            } else {
+                self.state.connection_note.clone()
+            };
+            paint.text_top(area.x + 24.0, area.y + 8.0, &format!("[{}] {note}", self.state.connection.label()), 11.0, self.theme.warning, false);
+        }
+        paint.clip = old_clip;
+    }
+
+    /// Draw a line of text, painting emoji codepoints as Twemoji images (the
+    /// font atlas has no colour emoji glyphs).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_emoji_text(
+        &mut self,
+        paint: &mut Paint,
+        x: f32,
+        baseline: f32,
+        text: &str,
+        size: f32,
+        color: Color,
+        mono: bool,
+        max_width: f32,
+    ) {
+        let mut cursor = x;
+        let mut run = String::new();
+        let mut run_x = x;
+        for c in text.chars() {
+            if matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}') {
+                continue;
+            }
+            if cursor - x > max_width {
+                break;
+            }
+            let advance = text_width(&c.to_string(), size, mono);
+            if crate::widgets::is_emoji(c) {
+                if !run.is_empty() {
+                    paint.text(run_x, baseline, &run, size, color, mono);
+                    run.clear();
+                }
+                if let Some(url) = crate::media::twemoji_url(&c.to_string()) {
+                    let id = crate::media::url_id(&url);
+                    self.media.request(id, url, 72);
+                    if let Some(image) = self.media.get(id) {
+                        let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
+                        paint.image(
+                            id,
+                            Rect::new(cursor, baseline - size * 0.92, size, size),
+                            w,
+                            h,
+                            rgba,
+                            [1.0; 4],
+                            0.0,
+                        );
+                    }
+                }
+                cursor += advance;
+                run_x = cursor;
+            } else {
+                if run.is_empty() {
+                    run_x = cursor;
+                }
+                run.push(c);
+                cursor += advance;
+            }
+        }
+        if !run.is_empty() {
+            paint.text(run_x, baseline, &run, size, color, mono);
+        }
+    }
+
+    fn draw_composer(&mut self, paint: &mut Paint, composer: Rect, inner_width: f32, banners: f32) {
+        paint.rounded(composer, 8.0, self.theme.background_input);
+        let mut y = composer.y + 6.0;
+        if banners > 0.0 {
+            if let Some(reply) = &self.reply_to {
+                paint.text_clipped(
+                    composer.x + 12.0,
+                    y + 11.0,
+                    &format!("Replying to {} - Esc to cancel", reply.author),
+                    11.0,
+                    self.theme.text_muted,
+                    false,
+                    inner_width,
+                );
+                y += 18.0;
+            }
+            if self.editing.is_some() {
+                paint.text_clipped(
+                    composer.x + 12.0,
+                    y + 11.0,
+                    "Editing message - Enter saves, Esc cancels",
+                    11.0,
+                    self.theme.warning,
+                    false,
+                    inner_width,
+                );
+                y += 18.0;
+            }
+            if !self.attachments.is_empty() {
+                let files: Vec<(usize, String, u64)> = self
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        (
+                            index,
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string(),
+                            std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                for (index, name, size) in files {
+                    paint.text_clipped(
+                        composer.x + 12.0,
+                        y + 11.0,
+                        &format!("[file] {name} ({})", human_size(size)),
+                        11.0,
+                        self.theme.text_link,
+                        false,
+                        inner_width - 30.0,
+                    );
+                    let remove = Rect::new(composer.right() - 30.0, y, 18.0, 16.0);
+                    paint.centered_text(remove.x + 9.0, remove.y + 2.0, "x", 11.0, self.theme.danger, false);
+                    self.hit.attachment_remove.push((index, remove));
+                    y += 18.0;
+                }
+            }
+            paint.rect(
+                Rect::new(composer.x + 12.0, y - 3.0, composer.w - 24.0, 1.0),
+                with_alpha(self.theme.text_muted, 0.2),
+            );
+            y += 4.0;
+        }
+        let text_y = y + 2.0;
+        let display = display_text(&self.composer.text);
+        if display.is_empty() {
+            let placeholder = match self.active_channel {
+                Some(id) => format!("Message {}", self.state.channel_name(id)),
+                None => "Message".into(),
+            };
+            paint.text_top(composer.x + 12.0, text_y, &placeholder, MSG_FONT, with_alpha(self.theme.text_muted, 0.8), false);
+        } else {
+            let lines = wrap_text(&display, inner_width, MSG_FONT, false);
+            for (i, line) in lines.iter().take(5).enumerate() {
+                self.draw_emoji_text(
+                    paint,
+                    composer.x + 12.0,
+                    text_y + i as f32 * MSG_LINE_H + MSG_FONT * ASCENT,
+                    line,
+                    MSG_FONT,
+                    self.theme.text_normal,
+                    false,
+                    inner_width,
+                );
+            }
+        }
+        if self.composer_focused {
+            let prefix = display_text(&self.composer.prefix());
+            let prefix_lines = wrap_text(&prefix, inner_width, MSG_FONT, false);
+            let line = (prefix_lines.len().saturating_sub(1)).min(4);
+            let col = prefix_lines.last().map(|l| text_width(l, MSG_FONT, false)).unwrap_or(0.0);
+            paint.rect(
+                Rect::new(
+                    composer.x + 12.0 + col + 1.0,
+                    text_y + line as f32 * MSG_LINE_H + 1.0,
+                    1.5,
+                    MSG_LINE_H - 4.0,
+                ),
+                self.theme.accent,
+            );
+        }
+    }
+
+    fn draw_members(&mut self, paint: &mut Paint, area: Rect) {
+        let Some(guild_id) = self.active_guild else { return };
+        let old_clip = paint.clip;
+        paint.clip = Some(area);
+        let rows = self.state.member_rows(guild_id);
+        let online = rows.iter().filter(|r| r.status != "offline").count();
+        paint.rect(
+            Rect::new(area.x, area.y, area.w, HEADER_H),
+            self.theme.background_secondary,
+        );
+        paint.text_top(area.x + 16.0, 15.0, "Members", 15.0, self.theme.text_bright, false);
+        paint.text_top(
+            area.x + 16.0,
+            34.0,
+            &format!("{online} online - {}", rows.len()),
+            11.0,
+            self.theme.text_muted,
+            false,
+        );
+        paint.rect(
+            Rect::new(area.x, area.y + HEADER_H - 1.0, area.w, 1.0),
+            with_alpha(self.theme.border, 0.8),
+        );
+        let mouse = self.mouse;
+        let mut y = HEADER_H + 8.0 - self.member_scroll;
+        let mut max_y = HEADER_H;
+        for row in &rows {
+            let rect = Rect::new(area.x + 8.0, y, area.w - 16.0, 30.0);
+            y += 30.0;
+            max_y = max_y.max(rect.bottom());
+            if rect.y < HEADER_H || rect.bottom() > area.bottom() {
+                continue;
+            }
+            if hovered(mouse, rect) {
+                paint.rounded(rect, 4.0, self.theme.background_hover);
+            }
+            let color = if row.status == "offline" {
+                with_alpha(self.theme.text_muted, 0.8)
+            } else if row.color != 0 {
+                role_color(row.color)
+            } else {
+                self.theme.text_normal
+            };
+            let avatar_url = self
+                .state
+                .user(row.user_id)
+                .and_then(|u| crate::media::avatar_url(u, 64));
+            let avatar_rect = Rect::new(rect.x + 4.0, rect.y + 5.0, 20.0, 20.0);
+            if !self.try_draw_avatar_image(paint, avatar_rect, avatar_url, 10.0) {
+                paint.circle(Vec2::new(rect.x + 14.0, rect.y + 15.0), 10.0, avatar_color(row.user_id));
+            }
+            paint.circle(Vec2::new(rect.x + 22.0, rect.y + 22.0), 6.0, self.theme.background_secondary);
+            paint.circle(Vec2::new(rect.x + 22.0, rect.y + 22.0), 4.5, dot_color(&self.theme, &row.status));
+            paint.text_in(Rect::new(rect.x + 32.0, rect.y, rect.w - 40.0, rect.h), &row.name, 13.0, color, false, rect.w - 40.0);
+            self.hit.member_rows.push((row.user_id, rect));
+        }
+        self.max_member_scroll = (max_y + self.member_scroll - area.bottom() + 12.0).max(0.0);
+        self.member_scroll = self.member_scroll.clamp(0.0, self.max_member_scroll);
+        paint.clip = old_clip;
+    }
+
+    fn draw_status_bar(&mut self, paint: &mut Paint, area: Rect) {
+        let old_clip = paint.clip;
+        paint.clip = Some(area);
+        paint.rect(area, self.theme.background_tertiary);
+        paint.rect(
+            Rect::new(area.x, area.y, area.w, 1.0),
+            with_alpha(self.theme.border, 0.9),
+        );
+        let (color, label) = match self.state.connection {
+            Connection::Online => (self.theme.success, "online"),
+            Connection::Connecting => (self.theme.warning, "connecting"),
+            Connection::Reconnecting => (self.theme.warning, "reconnecting"),
+            Connection::Fatal => (self.theme.danger, "error"),
+            Connection::Offline => (self.theme.status_offline, "offline"),
+        };
+        paint.circle(Vec2::new(area.x + 10.0, area.y + 11.0), 4.0, color);
+        paint.text_top(area.x + 20.0, area.y + 4.0, label, 11.0, self.theme.text_muted, false);
+        let note = if self.status_line.is_empty() {
+            self.state.connection_note.clone()
+        } else {
+            self.status_line.clone()
+        };
+        if !note.is_empty() {
+            paint.text_clipped(area.x + 80.0, area.y + 4.0 + 11.0 * 0.8, &note, 11.0, self.theme.text_muted, false, area.w * 0.4);
+        }
+        let right = format!(
+            "{}  |  plugins {}  |  {}  |  settings",
+            self.active_channel_name(),
+            self.plugin_count(),
+            self.me_tag()
+        );
+        paint.text_clipped(area.right() - 16.0 - text_width(&right, 11.0, false), area.y + 4.0 + 11.0 * 0.8, &right, 11.0, self.theme.text_muted, false, area.w * 0.5);
+        self.hit.settings_buttons.push(Rect::new(area.right() - 70.0, area.y, 60.0, area.h));
+        paint.clip = old_clip;
+    }
+
+    // -------------------------------------------------------------- search
+
+    fn draw_search(&mut self, paint: &mut Paint, screen: Rect) {
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.5]);
+        let panel_w = (screen.w - 40.0).min(560.0);
+        let panel_h = (screen.h - 120.0).max(220.0);
+        let panel = Rect::new(
+            screen.x + (screen.w - panel_w) / 2.0,
+            screen.y + 60.0,
+            panel_w,
+            panel_h,
+        );
+        paint.rounded(panel, 10.0, self.theme.background_primary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.text_muted, 0.35));
+        self.hit.search_panel = panel;
+
+        let input = Rect::new(panel.x + 16.0, panel.y + 16.0, panel.w - 32.0, 36.0);
+        paint.rounded(input, 6.0, self.theme.background_input);
+        paint.bordered(input, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.accent, 0.7));
+        self.hit.search_input = input;
+        let display = display_text(&self.search.text);
+        if display.is_empty() {
+            paint.text_top(input.x + 12.0, input.y + 9.0, "Search cached messages", 14.0, with_alpha(self.theme.text_muted, 0.8), false);
+        } else {
+            paint.text_top(input.x + 12.0, input.y + 9.0, &display, 14.0, self.theme.text_normal, false);
+        }
+        let prefix = display_text(&self.search.prefix());
+        paint.rect(
+            Rect::new(input.x + 12.0 + text_width(&prefix, 14.0, false) + 1.0, input.y + 8.0, 1.5, 19.0),
+            self.theme.accent,
+        );
+
+        paint.text_top(
+            panel.x + 20.0,
+            panel.y + 60.0,
+            &format!("{} result(s)", self.search_results.len()),
+            11.0,
+            self.theme.text_muted,
+            false,
+        );
+
+        let mut y = panel.y + 80.0;
+        for (index, hit) in self.search_results.iter().enumerate() {
+            let row = Rect::new(panel.x + 8.0, y, panel.w - 16.0, 40.0);
+            if row.bottom() > panel.bottom() - 30.0 {
+                break;
+            }
+            let selected = index == self.search_selected;
+            if selected {
+                paint.rounded(row, 5.0, with_alpha(self.theme.accent, 0.25));
+            } else if hovered(self.mouse, row) {
+                paint.rounded(row, 5.0, self.theme.background_hover);
+            }
+            paint.text_clipped(
+                row.x + 10.0,
+                row.y + 12.0,
+                &format!("#{} - {}", hit.channel, hit.author),
+                12.0,
+                self.theme.text_bright,
+                false,
+                row.w - 70.0,
+            );
+            paint.text_clipped(
+                row.x + 10.0,
+                row.y + 27.0,
+                &hit.snippet,
+                11.0,
+                self.theme.text_muted,
+                false,
+                row.w - 70.0,
+            );
+            paint.text_top(row.right() - 52.0, row.y + 10.0, &hit.timestamp, 10.0, self.theme.text_muted, false);
+            self.hit.search_rows.push((index, row));
+            y += 44.0;
+        }
+        paint.text_top(
+            panel.x + 20.0,
+            panel.bottom() - 20.0,
+            "Enter jump - Up/Down select - Esc close",
+            10.0,
+            with_alpha(self.theme.text_muted, 0.8),
+            false,
+        );
+    }
+
+    // -------------------------------------------------------------- settings
+
+    fn draw_settings(&mut self, paint: &mut Paint, screen: Rect) {
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
+        let panel_w = (screen.w - 80.0).min(780.0).max(320.0);
+        let panel_h = (screen.h - 80.0).min(540.0).max(280.0);
+        let panel = Rect::new(
+            screen.x + (screen.w - panel_w) / 2.0,
+            screen.y + (screen.h - panel_h) / 2.0,
+            panel_w,
+            panel_h,
+        );
+        paint.rounded(panel, 12.0, self.theme.background_primary);
+        paint.bordered(panel, 12.0, [0.0; 4], 1.0, with_alpha(self.theme.text_muted, 0.35));
+        self.hit.settings_panel = panel;
+
+        paint.text_top(panel.x + 20.0, panel.y + 16.0, "Settings", 20.0, self.theme.text_bright, false);
+        let close = Rect::new(panel.right() - 40.0, panel.y + 14.0, 26.0, 26.0);
+        if hovered(self.mouse, close) {
+            paint.rounded(close, 6.0, self.theme.background_hover);
+        }
+        paint.centered_text(close.x + close.w / 2.0, close.y + 7.0, "x", 14.0, self.theme.text_normal, false);
+        self.hit.settings_close = close;
+
+        let tabs = [
+            (SettingsTab::Themes, "Themes"),
+            (SettingsTab::Plugins, "Plugins"),
+            (SettingsTab::Account, "Account"),
+        ];
+        let mut tab_x = panel.x + 20.0;
+        for (tab, label) in tabs {
+            let rect = Rect::new(tab_x, panel.y + 50.0, 100.0, 28.0);
+            let active = self.settings_tab == tab;
+            if active {
+                paint.rounded(rect, 6.0, self.theme.accent);
+            } else if hovered(self.mouse, rect) {
+                paint.rounded(rect, 6.0, self.theme.background_hover);
+            }
+            paint.centered_text(
+                rect.x + rect.w / 2.0,
+                rect.y + 8.0,
+                label,
+                13.0,
+                if active { [1.0; 4] } else { self.theme.text_normal },
+                false,
+            );
+            self.hit.settings_tabs.push((tab, rect));
+            tab_x += 108.0;
+        }
+        paint.rect(
+            Rect::new(panel.x + 20.0, panel.y + 86.0, panel.w - 40.0, 1.0),
+            with_alpha(self.theme.border, 0.9),
+        );
+
+        let content = Rect::new(panel.x + 20.0, panel.y + 98.0, panel.w - 40.0, panel.h - 118.0);
+        self.settings_entries.clear();
+        let mut y = content.y - self.settings_scroll;
+        let mut max_y = content.y;
+        let mut row_index = 0usize;
+        let old_clip = paint.clip;
+        paint.clip = Some(content);
+
+        match self.settings_tab {
+            SettingsTab::Themes => {
+                paint.text_top(content.x + 4.0, y + 2.0, "Theme", 13.0, self.theme.text_muted, false);
+                y += 22.0;
+                let builtins = Theme::builtins();
+                for builtin in builtins {
+                    let key = builtin.name.clone();
+                    let active = self.config.theme == key;
+                    self.settings_row(
+                        paint,
+                        content,
+                        &mut y,
+                        &mut max_y,
+                        &mut row_index,
+                        SettingsEntry::Theme { key: key.clone() },
+                        &builtin.name,
+                        "built-in",
+                        active,
+                    );
+                }
+                if !self.themes.is_empty() {
+                    paint.text_top(content.x + 4.0, y + 2.0, "from themes/", 13.0, self.theme.text_muted, false);
+                    y += 22.0;
+                }
+                let theme_files = self.themes.clone();
+                for file in theme_files {
+                    let active = self.config.theme == file.key;
+                    let subtitle = file.path.display().to_string();
+                    self.settings_row(
+                        paint,
+                        content,
+                        &mut y,
+                        &mut max_y,
+                        &mut row_index,
+                        SettingsEntry::Theme { key: file.key.clone() },
+                        &file.name,
+                        &subtitle,
+                        active,
+                    );
+                }
+                paint.text_top(
+                    content.x + 4.0,
+                    y + 4.0,
+                    "Vencord / BetterDiscord .css themes can be dropped into the themes folder.",
+                    11.0,
+                    self.theme.text_muted,
+                    false,
+                );
+                y += 20.0;
+                paint.text_top(
+                    content.x + 4.0,
+                    y + 4.0,
+                    &wcord_core::config::themes_dir().display().to_string(),
+                    11.0,
+                    with_alpha(self.theme.text_muted, 0.7),
+                    false,
+                );
+                y += 20.0;
+            }
+            SettingsTab::Plugins => {
+                let reload = Rect::new(content.x, y, 140.0, 30.0);
+                if hovered(self.mouse, reload) {
+                    paint.rounded(reload, 6.0, self.theme.background_hover);
+                }
+                paint.rounded(reload, 6.0, self.theme.background_input);
+                paint.centered_text(reload.x + reload.w / 2.0, reload.y + 7.0, "Reload plugins", 12.0, self.theme.text_normal, false);
+                self.hit.settings_rows.push((row_index, reload));
+                self.settings_entries.push(SettingsEntry::ReloadPlugins);
+                row_index += 1;
+                y += 40.0;
+                max_y = max_y.max(reload.bottom());
+
+                let plugins: Vec<(String, String, String, String, bool)> = self
+                    .plugins
+                    .list()
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.manifest.id.clone(),
+                            p.manifest.name.clone(),
+                            p.manifest.version.clone(),
+                            p.manifest.description.clone(),
+                            p.enabled,
+                        )
+                    })
+                    .collect();
+                if plugins.is_empty() {
+                    paint.text_top(content.x + 4.0, y + 4.0, "No native plugins loaded.", 12.0, self.theme.text_muted, false);
+                    y += 24.0;
+                }
+                for (id, name, version, description, enabled) in plugins {
+                    let rect = Rect::new(content.x, y, content.w, 44.0);
+                    if rect.y < content.bottom() && rect.bottom() > content.y {
+                        if hovered(self.mouse, rect) {
+                            paint.rounded(rect, 6.0, self.theme.background_hover);
+                        }
+                        paint.text_in(Rect::new(rect.x + 12.0, rect.y + 2.0, rect.w - 110.0, 22.0), &format!("{name}  v{version}"), 14.0, self.theme.text_bright, false, rect.w - 110.0);
+                        paint.text_in(Rect::new(rect.x + 12.0, rect.y + 23.0, rect.w - 110.0, 18.0), &description, 11.0, self.theme.text_muted, false, rect.w - 110.0);
+                        let pill = Rect::new(rect.right() - 70.0, rect.y + 12.0, 54.0, 20.0);
+                        paint.rounded(pill, 10.0, if enabled { self.theme.success } else { self.theme.background_selected });
+                        paint.centered_text(pill.x + pill.w / 2.0, pill.y + 4.0, if enabled { "on" } else { "off" }, 11.0, [1.0; 4], false);
+                        self.hit.settings_rows.push((row_index, rect));
+                        self.settings_entries.push(SettingsEntry::TogglePlugin { id });
+                        row_index += 1;
+                    }
+                    max_y = max_y.max(rect.bottom());
+                    y += 48.0;
+                }
+
+                y += 8.0;
+                paint.text_top(content.x + 4.0, y, "Vencord compatibility", 13.0, self.theme.text_muted, false);
+                y += 20.0;
+                paint.text_top(
+                    content.x + 4.0,
+                    y,
+                    "CSS themes: fully supported. JS plugins: listed when a Vencord dir is configured.",
+                    11.0,
+                    with_alpha(self.theme.text_muted, 0.8),
+                    false,
+                );
+                y += 18.0;
+                let vencord: Vec<(String, String, Option<&'static str>)> = self
+                    .vencord_plugins
+                    .iter()
+                    .map(|p| (p.name.clone(), p.id.clone(), p.native))
+                    .collect();
+                let vencord_empty = vencord.is_empty();
+                for (name, id, native) in vencord {
+                    let status = native.unwrap_or("no native equivalent");
+                    paint.text_clipped(content.x + 4.0, y + 11.0, &format!("{name} ({id}) - {status}"), 11.0, if native.is_some() { self.theme.success } else { self.theme.text_muted }, false, content.w - 8.0);
+                    y += 18.0;
+                    max_y = max_y.max(y);
+                }
+                if vencord_empty {
+                    paint.text_top(content.x + 4.0, y, "Set vencord_dir in config.json to scan a Vencord checkout.", 11.0, with_alpha(self.theme.text_muted, 0.8), false);
+                    y += 18.0;
+                }
+            }
+            SettingsTab::Account => {
+                let me = self.state.me.clone();
+                if let Some(me) = me {
+                    paint.text_top(content.x + 4.0, y, &format!("{} ({})", me.display_name(), me.tag()), 15.0, self.theme.text_bright, false);
+                    y += 22.0;
+                    paint.text_top(content.x + 4.0, y, &format!("id {}", me.id), 11.0, self.theme.text_muted, false);
+                    y += 24.0;
+                }
+                paint.text_top(content.x + 4.0, y, "Accounts", 13.0, self.theme.text_muted, false);
+                y += 22.0;
+                let accounts: Vec<(usize, String, Option<u64>, bool)> = self
+                    .config
+                    .accounts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, account)| (index, account.label(), account.id, self.config.active_account == Some(index)))
+                    .collect();
+                for (index, label, id, active) in accounts {
+                    let rect = Rect::new(content.x, y, content.w, 40.0);
+                    if rect.y >= content.y && rect.bottom() <= content.bottom() {
+                        if hovered(self.mouse, rect) {
+                            paint.rounded(rect, 6.0, self.theme.background_hover);
+                        } else if active {
+                            paint.rounded(rect, 6.0, with_alpha(self.theme.accent, 0.18));
+                        }
+                        paint.circle(Vec2::new(rect.x + 20.0, rect.y + 20.0), 13.0, avatar_color(id.unwrap_or(index as u64 + 1)));
+                        let initials: String = label.chars().take(2).collect::<String>().to_uppercase();
+                        paint.centered_text(rect.x + 20.0, rect.y + 15.0, &initials, 10.0, [1.0; 4], false);
+                        paint.text_in(Rect::new(rect.x + 42.0, rect.y, rect.w - 120.0, rect.h), &label, 13.0, self.theme.text_normal, false, rect.w - 120.0);
+                        if active {
+                            paint.text_top(rect.right() - 56.0, rect.y + 12.0, "active", 10.0, self.theme.accent, false);
+                        }
+                        self.hit.settings_rows.push((row_index, rect));
+                        self.settings_entries.push(SettingsEntry::SwitchAccount { index });
+                        row_index += 1;
+                    }
+                    max_y = max_y.max(rect.bottom());
+                    y += 44.0;
+                }
+                let add = Rect::new(content.x, y, 200.0, 30.0);
+                if add.y >= content.y && add.bottom() <= content.bottom() {
+                    if hovered(self.mouse, add) {
+                        paint.rounded(add, 6.0, self.theme.background_hover);
+                    }
+                    paint.rounded(add, 6.0, self.theme.background_input);
+                    paint.centered_text(add.x + add.w / 2.0, add.y + 7.0, "Add account (QR)", 12.0, self.theme.text_normal, false);
+                    self.hit.settings_rows.push((row_index, add));
+                    self.settings_entries.push(SettingsEntry::AddAccount);
+                    row_index += 1;
+                }
+                max_y = max_y.max(add.bottom());
+                y += 42.0;
+
+                paint.text_top(content.x + 4.0, y, "Presence", 13.0, self.theme.text_muted, false);
+                y += 20.0;
+                let statuses = [("online", "Online"), ("idle", "Idle"), ("dnd", "Do not disturb"), ("invisible", "Invisible")];
+                let mut x = content.x;
+                for (value, label) in statuses {
+                    let rect = Rect::new(x, y, 120.0, 28.0);
+                    let active = self.config.status == value;
+                    if active {
+                        paint.rounded(rect, 6.0, self.theme.accent);
+                    } else if hovered(self.mouse, rect) {
+                        paint.rounded(rect, 6.0, self.theme.background_hover);
+                    }
+                    paint.centered_text(rect.x + rect.w / 2.0, rect.y + 7.0, label, 11.0, if active { [1.0; 4] } else { self.theme.text_normal }, false);
+                    self.hit.settings_rows.push((row_index, rect));
+                    self.settings_entries.push(SettingsEntry::SetStatus { status: value.to_string() });
+                    row_index += 1;
+                    x += 126.0;
+                }
+                y += 40.0;
+                max_y = max_y.max(y);
+                let scale_row = Rect::new(content.x, y, content.w, 32.0);
+                if scale_row.y >= content.y && scale_row.bottom() <= content.bottom() {
+                    if hovered(self.mouse, scale_row) {
+                        paint.rounded(scale_row, 6.0, self.theme.background_hover);
+                    }
+                    paint.text_in(Rect::new(scale_row.x + 8.0, scale_row.y, scale_row.w - 120.0, scale_row.h), "UI scale", 13.0, self.theme.text_normal, false, scale_row.w - 120.0);
+                    let pill = Rect::new(scale_row.right() - 70.0, scale_row.y + 6.0, 54.0, 20.0);
+                    paint.rounded(pill, 10.0, self.theme.background_selected);
+                    paint.centered_text(pill.x + pill.w / 2.0, pill.y + 4.0, &format!("{:.2}x", self.config.ui_scale), 11.0, [1.0; 4], false);
+                    self.hit.settings_rows.push((row_index, scale_row));
+                    self.settings_entries.push(SettingsEntry::CycleUiScale);
+                    row_index += 1;
+                }
+                max_y = max_y.max(scale_row.bottom());
+                y += 38.0;
+                let notif = Rect::new(content.x, y, content.w, 32.0);
+                if notif.y >= content.y && notif.bottom() <= content.bottom() {
+                    if hovered(self.mouse, notif) {
+                        paint.rounded(notif, 6.0, self.theme.background_hover);
+                    }
+                    paint.text_in(Rect::new(notif.x + 8.0, notif.y, notif.w - 120.0, notif.h), "Desktop notifications", 13.0, self.theme.text_normal, false, notif.w - 120.0);
+                    let pill = Rect::new(notif.right() - 70.0, notif.y + 6.0, 54.0, 20.0);
+                    paint.rounded(pill, 10.0, if self.config.notifications { self.theme.success } else { self.theme.background_selected });
+                    paint.centered_text(pill.x + pill.w / 2.0, pill.y + 4.0, if self.config.notifications { "on" } else { "off" }, 11.0, [1.0; 4], false);
+                    self.hit.settings_rows.push((row_index, notif));
+                    self.settings_entries.push(SettingsEntry::ToggleNotifications);
+                    row_index += 1;
+                }
+                max_y = max_y.max(notif.bottom());
+                y += 38.0;
+                let logout = Rect::new(content.x, y, 140.0, 30.0);
+                if hovered(self.mouse, logout) {
+                    paint.rounded(logout, 6.0, self.theme.background_hover);
+                }
+                paint.rounded(logout, 6.0, with_alpha(self.theme.danger, 0.25));
+                paint.centered_text(logout.x + logout.w / 2.0, logout.y + 7.0, "Log out", 12.0, self.theme.danger, false);
+                self.hit.settings_rows.push((row_index, logout));
+                self.settings_entries.push(SettingsEntry::Logout);
+                row_index += 1;
+                y += 42.0;
+                max_y = max_y.max(logout.bottom());
+                paint.text_top(content.x + 4.0, y, &format!("wcord {APP_VERSION} - yhandi + winit + rustls"), 11.0, self.theme.text_muted, false);
+                y += 18.0;
+                paint.text_top(content.x + 4.0, y, &format!("config: {}", self.command_dir().display()), 11.0, with_alpha(self.theme.text_muted, 0.7), false);
+                y += 18.0;
+            }
+        }
+        let _ = row_index;
+
+        paint.clip = old_clip;
+        max_y = max_y.max(y);
+        self.max_settings_scroll = (max_y + self.settings_scroll - content.bottom() + 8.0).max(0.0);
+        self.settings_scroll = self.settings_scroll.clamp(0.0, self.max_settings_scroll);
+    }
+
+    fn settings_row(
+        &mut self,
+        paint: &mut Paint,
+        content: Rect,
+        y: &mut f32,
+        max_y: &mut f32,
+        row_index: &mut usize,
+        entry: SettingsEntry,
+        title: &str,
+        subtitle: &str,
+        active: bool,
+    ) {
+        let rect = Rect::new(content.x, *y, content.w, 44.0);
+        if rect.y >= content.y && rect.bottom() <= content.bottom() {
+            if hovered(self.mouse, rect) {
+                paint.rounded(rect, 6.0, self.theme.background_hover);
+            } else if active {
+                paint.rounded(rect, 6.0, with_alpha(self.theme.accent, 0.18));
+            }
+            paint.text_in(Rect::new(rect.x + 12.0, rect.y + 2.0, rect.w - 90.0, 22.0), title, 14.0, self.theme.text_bright, false, rect.w - 90.0);
+            paint.text_in(Rect::new(rect.x + 12.0, rect.y + 23.0, rect.w - 90.0, 18.0), subtitle, 11.0, self.theme.text_muted, false, rect.w - 90.0);
+            if active {
+                paint.text_in(Rect::new(rect.right() - 66.0, rect.y + 12.0, 52.0, 20.0), "active", 11.0, self.theme.accent, false, 52.0);
+            }
+            self.hit.settings_rows.push((*row_index, rect));
+            self.settings_entries.push(entry);
+            *row_index += 1;
+        }
+        *max_y = (*max_y).max(rect.bottom());
+        *y += 48.0;
+    }
+
+    fn draw_toast(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(toast) = &self.toast else { return };
+        let width = (screen.w * 0.5).min(520.0);
+        let lines = wrap_text(&toast.text, width - 24.0, 12.0, false);
+        let height = 12.0 + lines.len().min(3) as f32 * 16.0;
+        let rect = Rect::new(screen.w - width - 16.0, screen.h - STATUS_H - height - 12.0, width, height);
+        paint.rounded(rect, 8.0, self.theme.background_tertiary);
+        paint.bordered(rect, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.warning, 0.6));
+        for (i, line) in lines.iter().take(3).enumerate() {
+            paint.text_top(rect.x + 12.0, rect.y + 6.0 + i as f32 * 16.0, line, 12.0, self.theme.text_normal, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_is_stripped() {
+        assert_eq!(strip_markdown("**bold** and *italic*"), "bold and italic");
+        assert_eq!(strip_markdown("`code` __under__ ~~strike~~ ||spoiler||"), "code under strike spoiler");
+        assert_eq!(strip_markdown("[link](https://example.com)"), "link");
+        assert_eq!(strip_markdown("> quoted\ntext"), "quoted\ntext");
+        assert_eq!(strip_markdown("# heading"), "heading");
+        assert_eq!(strip_markdown("snake_case stays"), "snake_case stays");
+        assert_eq!(strip_markdown(r"\*literal\*"), "*literal*");
+    }
+
+    #[test]
+    fn angle_tokens_are_replaced_or_kept() {
+        let out = replace_angle_tokens("hi <@42> and <@&7> and <#9> and <t:1>", |kind, inner| {
+            match (kind, inner) {
+                ('@', "42") => Some("@alice".into()),
+                ('@', "&7") => Some("@role".into()),
+                ('#', "9") => Some("#general".into()),
+                _ => None,
+            }
+        });
+        assert_eq!(out, "hi @alice and @role and #general and <t:1>");
+    }
+
+    #[test]
+    fn custom_emoji_become_names() {
+        assert_eq!(replace_emoji("a <:cat:123> b <a:spin:456> c"), "a :cat: b :spin: c");
+        assert_eq!(replace_emoji("keep <b> tags"), "keep <b> tags");
+    }
+}

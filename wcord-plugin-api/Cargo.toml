@@ -1,0 +1,8 @@
+[package]
+name = "wcord-plugin-api"
+description = "Stable plugin ABI for wcord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
