@@ -15,6 +15,7 @@ use wcord_core::discord::login::LoginEvent;
 use wcord_core::discord::model::*;
 use wcord_core::discord::qr_login::QrEvent;
 use wcord_core::discord::rest::{RestOutcome, RestRequest};
+use wcord_core::discord::voice::VoiceEvent;
 use wcord_core::state::ClientState;
 use wcord_core::{Config, NetMsg, Network, Waker};
 use wcord_plugin_api::{ChannelView, MessageView, PluginEffect, PluginEvent};
@@ -221,6 +222,8 @@ pub struct Hitboxes {
     pub gif_close: Rect,
     pub gif_panel: Rect,
     pub composer_file: Rect,
+    pub voice_mute: Rect,
+    pub voice_deaf: Rect,
     pub file_rows: Vec<(usize, Rect)>,
     pub file_close: Rect,
     pub file_panel: Rect,
@@ -286,6 +289,15 @@ pub struct WcordApp {
     pub emoji_picker: Option<EmojiPicker>,
     pub gif_picker: Option<GifPicker>,
     pub file_picker: Option<FilePicker>,
+    /// Voice channel we are connected to (None when not in voice).
+    pub voice_channel: Option<Snowflake>,
+    pub voice_guild: Option<Snowflake>,
+    voice_session_id: Option<String>,
+    voice_server: Option<(String, String)>,
+    voice_started: bool,
+    pub voice_connected: bool,
+    pub self_mute: bool,
+    pub self_deaf: bool,
     pub search_open: bool,
     pub search: TextInput,
     pub search_results: Vec<SearchHit>,
@@ -382,6 +394,14 @@ impl WcordApp {
             emoji_picker: None,
             gif_picker: None,
             file_picker: None,
+            voice_channel: None,
+            voice_guild: None,
+            voice_session_id: None,
+            voice_server: None,
+            voice_started: false,
+            voice_connected: false,
+            self_mute: false,
+            self_deaf: false,
             search_open: false,
             search: TextInput::default(),
             search_results: Vec::new(),
@@ -680,6 +700,12 @@ impl WcordApp {
         self.composer.clear();
         self.attachments.clear();
         self.viewer = None;
+        self.voice_channel = None;
+        self.voice_guild = None;
+        self.voice_session_id = None;
+        self.voice_server = None;
+        self.voice_started = false;
+        self.voice_connected = false;
         self.drag_hover = false;
         self.reply_to = None;
         self.editing = None;
@@ -742,6 +768,7 @@ impl WcordApp {
                 NetMsg::Rest { id, outcome } => self.handle_rest(id, outcome),
                 NetMsg::Qr(event) => self.handle_qr(event),
                 NetMsg::Auth(event) => self.handle_login(event),
+                NetMsg::Voice(event) => self.handle_voice(event),
                 NetMsg::RateLimited { retry_after } => {
                     self.status_line = format!("rate limited, retrying in {retry_after:.1}s");
                 }
@@ -830,6 +857,21 @@ impl WcordApp {
                 }
                 if self.active_guild.is_none() && self.active_channel.is_none() {
                     self.auto_select();
+                }
+            }
+            GatewayEvent::VoiceState(voice) => {
+                let me = self.state.me.as_ref().map(|me| me.id);
+                if me == Some(voice.user_id) && voice.channel_id == self.voice_channel {
+                    self.voice_session_id = Some(voice.session_id.clone());
+                    self.try_start_voice();
+                }
+            }
+            GatewayEvent::VoiceServerUpdate { guild_id, token, endpoint } => {
+                if *guild_id == self.voice_guild {
+                    if let Some(endpoint) = endpoint {
+                        self.voice_server = Some((endpoint.clone(), token.clone()));
+                        self.try_start_voice();
+                    }
                 }
             }
             GatewayEvent::GuildCreate(_) => {
@@ -977,7 +1019,11 @@ impl WcordApp {
                 .guild_sidebar(guild_id)
                 .iter()
                 .find_map(|row| match row {
-                    wcord_core::SidebarRow::Channel { id } => Some(*id),
+                    wcord_core::SidebarRow::Channel { id }
+                        if self.state.channel(*id).map(|c| c.kind) != Some(wcord_core::discord::model::CHANNEL_VOICE) =>
+                    {
+                        Some(*id)
+                    }
                     _ => None,
                 })
             {
@@ -1042,7 +1088,11 @@ impl WcordApp {
                     .guild_sidebar(guild_id)
                     .iter()
                     .find_map(|row| match row {
-                        wcord_core::SidebarRow::Channel { id } => Some(*id),
+                        wcord_core::SidebarRow::Channel { id }
+                            if self.state.channel(*id).map(|c| c.kind) != Some(wcord_core::discord::model::CHANNEL_VOICE) =>
+                        {
+                            Some(*id)
+                        }
                         _ => None,
                     })
                 {
@@ -1283,6 +1333,106 @@ impl WcordApp {
             self.toast_text("at most 5 attachments per message");
         }
         self.file_picker = None;
+        self.dirty = true;
+    }
+
+    // --------------------------------------------------------------- voice
+
+    /// Join a voice channel, or leave it if we are already connected there.
+    pub fn join_voice(&mut self, channel_id: Snowflake) {
+        if self.voice_channel == Some(channel_id) {
+            self.leave_voice();
+            return;
+        }
+        let Some(guild_id) = self.state.channel(channel_id).and_then(|c| c.guild_id) else { return };
+        if let Some(previous) = self.voice_guild {
+            self.network.voice_state(Some(previous), None, self.self_mute, self.self_deaf);
+        }
+        self.voice_channel = Some(channel_id);
+        self.voice_guild = Some(guild_id);
+        self.voice_session_id = None;
+        self.voice_server = None;
+        self.voice_started = false;
+        self.network.voice_state(Some(guild_id), Some(channel_id), self.self_mute, self.self_deaf);
+        self.status_line = "joining voice...".into();
+        self.dirty = true;
+    }
+
+    pub fn leave_voice(&mut self) {
+        if let Some(guild) = self.voice_guild {
+            self.network.voice_state(Some(guild), None, self.self_mute, self.self_deaf);
+        }
+        self.voice_channel = None;
+        self.voice_guild = None;
+        self.voice_session_id = None;
+        self.voice_server = None;
+        self.voice_started = false;
+        self.voice_connected = false;
+        self.network.voice_disconnect();
+        self.dirty = true;
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.self_mute = !self.self_mute;
+        if self.self_mute {
+            self.self_deaf = false;
+        }
+        self.sync_voice_flags();
+    }
+
+    pub fn toggle_deafen(&mut self) {
+        self.self_deaf = !self.self_deaf;
+        // Deafening implies being muted, like in Discord.
+        if self.self_deaf {
+            self.self_mute = true;
+        }
+        self.sync_voice_flags();
+    }
+
+    fn sync_voice_flags(&mut self) {
+        if let Some(channel) = self.voice_channel {
+            self.network.voice_state(self.voice_guild, Some(channel), self.self_mute, self.self_deaf);
+        }
+        self.dirty = true;
+    }
+
+    /// Start the voice worker once the session id and server token are known.
+    fn try_start_voice(&mut self) {
+        if self.voice_started {
+            return;
+        }
+        let (Some(session), Some((endpoint, token)), Some(guild), Some(me)) = (
+            self.voice_session_id.clone(),
+            self.voice_server.clone(),
+            self.voice_guild,
+            self.state.me.clone(),
+        ) else {
+            return;
+        };
+        if endpoint.is_empty() {
+            return;
+        }
+        self.voice_started = true;
+        self.network.voice_connect(Some(guild), me.id, &session, &endpoint, &token);
+    }
+
+    fn handle_voice(&mut self, event: VoiceEvent) {
+        match event {
+            VoiceEvent::Connecting => self.status_line = "voice: connecting...".into(),
+            VoiceEvent::Connected { .. } => {
+                self.voice_connected = true;
+                self.status_line = "voice connected".into();
+            }
+            VoiceEvent::Receiving { .. } => self.voice_connected = true,
+            VoiceEvent::Disconnected => {
+                self.voice_connected = false;
+                self.status_line = "voice disconnected".into();
+            }
+            VoiceEvent::Error(error) => {
+                self.voice_connected = false;
+                self.toast_text(format!("voice: {error}"));
+            }
+        }
         self.dirty = true;
     }
 

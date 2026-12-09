@@ -64,6 +64,8 @@ pub enum GatewayCommand {
     Start { token: String, status: String },
     /// Change the presence of the current session.
     Presence { status: String },
+    /// Join (or leave, with channel_id None) a voice channel.
+    VoiceState { guild_id: Option<Snowflake>, channel_id: Option<Snowflake>, self_mute: bool, self_deaf: bool },
     /// Disconnect and stay idle.
     Stop,
 }
@@ -96,6 +98,8 @@ pub enum GatewayEvent {
     GuildMemberRemove { guild_id: Snowflake, user: User },
     GuildMemberUpdate { guild_id: Snowflake, member: Member },
     ReadySupplemental { guilds: Vec<SupplementalGuild> },
+    VoiceState(Box<VoiceState>),
+    VoiceServerUpdate { guild_id: Option<Snowflake>, token: String, endpoint: Option<String> },
     InvalidSession { resumable: bool },
     Closed { code: Option<u16>, reason: String },
     Fatal { code: Option<u16>, reason: String },
@@ -170,6 +174,7 @@ pub fn run_gateway(
                     attempt = 0;
                 }
                 Ok(GatewayCommand::Presence { .. }) => continue,
+                Ok(GatewayCommand::VoiceState { .. }) => continue,
                 Ok(GatewayCommand::Stop) => continue,
                 Err(_) => return,
             }
@@ -286,6 +291,7 @@ fn sleep_interruptible(
                     sess.status = status;
                 }
             }
+            Ok(GatewayCommand::VoiceState { .. }) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 *session = None;
@@ -441,6 +447,15 @@ fn run_socket(
                 Ok(GatewayCommand::Presence { status }) => {
                     session.status = status.clone();
                     let _ = send_json(socket, &presence_payload(&status));
+                }
+                Ok(GatewayCommand::VoiceState { guild_id, channel_id, self_mute, self_deaf }) => {
+                    let d = json!({
+                        "guild_id": guild_id.map(|id| id.to_string()),
+                        "channel_id": channel_id.map(|id| id.to_string()),
+                        "self_mute": self_mute,
+                        "self_deaf": self_deaf,
+                    });
+                    let _ = send_json(socket, &json!({ "op": 4, "d": d }));
                 }
                 Ok(GatewayCommand::Start { token, status }) => {
                     // Token changed: drop this session and identify again.
@@ -625,6 +640,19 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
             if let (Some(channel_id), Some(user_id)) = (channel_id, user_id) {
                 emit(GatewayEvent::TypingStart { channel_id, user_id });
             }
+            return;
+        }
+        "VOICE_STATE_UPDATE" => {
+            if let Ok(voice) = serde_json::from_value::<VoiceState>(d.clone()) {
+                emit(GatewayEvent::VoiceState(Box::new(voice)));
+            }
+            return;
+        }
+        "VOICE_SERVER_UPDATE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let token = d.get("token").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let endpoint = d.get("endpoint").and_then(|v| v.as_str()).map(str::to_string);
+            emit(GatewayEvent::VoiceServerUpdate { guild_id, token, endpoint });
             return;
         }
         "PRESENCE_UPDATE" => {

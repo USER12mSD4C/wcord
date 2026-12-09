@@ -6,6 +6,7 @@ use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
 use crate::discord::login::{self, LoginCommand, LoginEvent};
 use crate::discord::qr_login::{self, QrCommand, QrEvent};
 use crate::discord::rest::{self, RestCommand, RestEvent, RestOutcome, RestRequest};
+use crate::discord::voice::{self, VoiceCommand, VoiceEvent};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -19,6 +20,7 @@ pub enum NetMsg {
     Rest { id: u64, outcome: RestOutcome },
     Qr(QrEvent),
     Auth(LoginEvent),
+    Voice(VoiceEvent),
     RateLimited { retry_after: f64 },
     Log(String),
 }
@@ -28,10 +30,12 @@ pub struct Network {
     rest_tx: Sender<RestCommand>,
     qr_tx: Sender<QrCommand>,
     auth_tx: Sender<LoginCommand>,
+    voice_tx: Sender<VoiceCommand>,
     gateway_rx: Receiver<GatewayEvent>,
     rest_rx: Receiver<RestEvent>,
     qr_rx: Receiver<QrEvent>,
     auth_rx: Receiver<LoginEvent>,
+    voice_rx: Receiver<VoiceEvent>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -45,6 +49,8 @@ impl Network {
         let (qr_events, qr_rx) = mpsc::channel();
         let (auth_tx, auth_cmds) = mpsc::channel();
         let (auth_events, auth_rx) = mpsc::channel();
+        let (voice_tx, voice_cmds) = mpsc::channel();
+        let (voice_events, voice_rx) = mpsc::channel();
 
         let waker_gw = waker.clone();
         let gateway_handle = std::thread::Builder::new()
@@ -72,16 +78,24 @@ impl Network {
             .spawn(move || login::run_login(auth_cmds, auth_events, waker_auth, api_base))
             .expect("spawn login thread");
 
+        let waker_voice = waker.clone();
+        let voice_handle = std::thread::Builder::new()
+            .name("wcord-voice".into())
+            .spawn(move || voice::run_voice(voice_cmds, voice_events, waker_voice))
+            .expect("spawn voice thread");
+
         Self {
             gateway_tx,
             rest_tx,
             qr_tx,
             auth_tx,
+            voice_tx,
             gateway_rx,
             rest_rx,
             qr_rx,
             auth_rx,
-            handles: vec![gateway_handle, rest_handle, qr_handle, auth_handle],
+            voice_rx,
+            handles: vec![gateway_handle, rest_handle, qr_handle, auth_handle, voice_handle],
         }
     }
 
@@ -128,6 +142,31 @@ impl Network {
     }
 
     /// Answer an MFA challenge from a previous login attempt.
+    /// Start a voice connection (after VOICE_SERVER_UPDATE + VOICE_STATE_UPDATE).
+    pub fn voice_connect(&self, guild_id: Option<u64>, user_id: u64, session_id: &str, endpoint: &str, token: &str) {
+        let _ = self.voice_tx.send(VoiceCommand::Connect {
+            guild_id,
+            user_id,
+            session_id: session_id.to_string(),
+            endpoint: endpoint.to_string(),
+            token: token.to_string(),
+        });
+    }
+
+    /// Join/leave a voice channel (gateway op 4).
+    pub fn voice_state(&self, guild_id: Option<u64>, channel_id: Option<u64>, self_mute: bool, self_deaf: bool) {
+        let _ = self.gateway_tx.send(crate::discord::gateway::GatewayCommand::VoiceState {
+            guild_id,
+            channel_id,
+            self_mute,
+            self_deaf,
+        });
+    }
+
+    pub fn voice_disconnect(&self) {
+        let _ = self.voice_tx.send(VoiceCommand::Disconnect);
+    }
+
     pub fn submit_mfa(&self, code: &str, ticket: &str) {
         let _ = self.auth_tx.send(LoginCommand::Mfa {
             code: code.to_string(),
@@ -154,6 +193,9 @@ impl Network {
         while let Ok(event) = self.auth_rx.try_recv() {
             out.push(NetMsg::Auth(event));
         }
+        while let Ok(event) = self.voice_rx.try_recv() {
+            out.push(NetMsg::Voice(event));
+        }
         out
     }
 
@@ -162,6 +204,7 @@ impl Network {
         let _ = self.rest_tx.send(RestCommand::Stop);
         let _ = self.qr_tx.send(QrCommand::Stop);
         let _ = self.auth_tx.send(LoginCommand::Stop);
+        let _ = self.voice_tx.send(VoiceCommand::Stop);
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }

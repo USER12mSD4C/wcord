@@ -148,7 +148,7 @@ impl ClientState {
         let mut orphans: Vec<&Channel> = guild
             .channels
             .iter()
-            .filter(|c| c.is_text_like() && c.kind != CHANNEL_DM && c.kind != CHANNEL_GROUP_DM)
+            .filter(|c| (c.is_text_like() || c.kind == CHANNEL_VOICE) && c.kind != CHANNEL_DM && c.kind != CHANNEL_GROUP_DM)
             .filter(|c| c.parent_id.is_none_or(|p| !self.channels.contains_key(&p)))
             .collect();
         orphans.sort_by_key(|c| (c.position.unwrap_or(0), c.id));
@@ -166,7 +166,7 @@ impl ClientState {
             let mut children: Vec<&Channel> = guild
                 .channels
                 .iter()
-                .filter(|c| c.parent_id == Some(category.id) && c.is_text_like() && !c.is_thread())
+                .filter(|c| c.parent_id == Some(category.id) && (c.is_text_like() || c.kind == CHANNEL_VOICE) && !c.is_thread())
                 .collect();
             children.sort_by_key(|c| (c.position.unwrap_or(0), c.id));
             for channel in children {
@@ -614,6 +614,8 @@ impl ClientState {
                     self.presences.remove(&(*guild_id, user.id));
                 }
             }
+            // Voice state is tracked by the UI, not the message state.
+            GatewayEvent::VoiceState(_) | GatewayEvent::VoiceServerUpdate { .. } => {}
             GatewayEvent::ReadySupplemental { guilds } => {
                 for guild in guilds {
                     for presence in &guild.presences {
@@ -832,7 +834,8 @@ mod tests {
                 SidebarRow::Channel { id } => format!("chan:{id}"),
             })
             .collect();
-        assert_eq!(ids, vec!["cat:11", "chan:13", "chan:12"]);
+        // Voice channels are listed too (they can be joined).
+        assert_eq!(ids, vec!["cat:11", "chan:13", "chan:12", "chan:14"]);
     }
 
     #[test]

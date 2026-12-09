@@ -182,6 +182,29 @@ fn emoji_picker_draws_cells() {
 }
 
 #[test]
+fn voice_channel_is_listed_and_mute_toggles() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let voice: Channel = serde_json::from_value(serde_json::json!({
+        "id": "12", "type": 2, "name": "General VC", "guild_id": "10", "position": 1
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::ChannelCreate(Box::new(voice)));
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(all_text(&canvas).contains("General VC"));
+    assert!(app.hit.channel_rows.iter().any(|(id, _)| *id == 12), "voice channel has a row");
+    assert!(app.hit.voice_mute.w > 0.0, "mic button drawn");
+
+    assert!(!app.self_mute && !app.self_deaf);
+    app.toggle_mute();
+    assert!(app.self_mute);
+    app.toggle_deafen();
+    assert!(app.self_deaf && app.self_mute, "deafen implies mute");
+}
+
+#[test]
 fn gif_picker_draws_results() {
     let mut app = test_app();
     app.screen = Screen::Main;

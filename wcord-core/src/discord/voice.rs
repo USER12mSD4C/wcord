@@ -1,0 +1,657 @@
+//! Voice connections: the voice gateway handshake, UDP discovery and RTP
+//! audio playback.
+//!
+//! Flow (same as the official client):
+//! 1. The main gateway receives `VOICE_SERVER_UPDATE` (endpoint + token) and
+//!    `VOICE_STATE_UPDATE` (our session id) after we send op 4.
+//! 2. We open a voice websocket, identify, receive `ready` (ssrc/ip/port).
+//! 3. UDP IP discovery, then `select protocol`; the server answers with the
+//!    encryption mode and secret key.
+//! 4. RTP audio packets arrive on the UDP socket; they are decrypted with
+//!    AES-256-GCM, decoded with libopus and played through PulseAudio.
+//!
+//! Opus and PulseAudio are called through small handwritten FFI bindings:
+//! both libraries are part of a normal Linux desktop, so no extra crates are
+//! needed.
+
+use crate::discord::model::Snowflake;
+use crate::network::Waker;
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce, Tag};
+use log::debug;
+use serde_json::{json, Value};
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message as WsMessage, WebSocket};
+
+/// Voice gateway version used by the official client.
+pub const VOICE_GATEWAY_VERSION: u8 = 4;
+
+#[derive(Debug, Clone)]
+pub enum VoiceCommand {
+    /// Join a voice connection.
+    Connect {
+        guild_id: Option<Snowflake>,
+        user_id: Snowflake,
+        session_id: String,
+        /// Voice server host from `VOICE_SERVER_UPDATE`.
+        endpoint: String,
+        /// Voice token from `VOICE_SERVER_UPDATE`.
+        token: String,
+    },
+    /// Leave the current connection.
+    Disconnect,
+    /// Stop the worker.
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+pub enum VoiceEvent {
+    Connecting,
+    /// Voice websocket is up and audio can arrive.
+    Connected { ssrc: u32 },
+    /// First decrypted audio frame arrived.
+    Receiving { ssrc: u32 },
+    Disconnected,
+    Error(String),
+}
+
+enum SessionEnd {
+    Disconnected,
+    Stopped,
+    Error(String),
+}
+
+type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
+
+/// Worker loop. Runs until the command channel closes.
+pub fn run_voice(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, waker: Waker) {
+    while let Ok(command) = commands.recv() {
+        let VoiceCommand::Connect { guild_id, user_id, session_id, endpoint, token } = command else {
+            if matches!(command, VoiceCommand::Stop) {
+                return;
+            }
+            continue;
+        };
+        let emit = |event: VoiceEvent| {
+            let _ = events.send(event);
+            waker();
+        };
+        emit(VoiceEvent::Connecting);
+        match voice_session(&commands, &emit, guild_id, user_id, &session_id, &endpoint, &token) {
+            SessionEnd::Disconnected => emit(VoiceEvent::Disconnected),
+            SessionEnd::Error(error) => emit(VoiceEvent::Error(error)),
+            SessionEnd::Stopped => return,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn voice_session(
+    commands: &Receiver<VoiceCommand>,
+    emit: &dyn Fn(VoiceEvent),
+    guild_id: Option<Snowflake>,
+    user_id: Snowflake,
+    session_id: &str,
+    endpoint: &str,
+    token: &str,
+) -> SessionEnd {
+    let url = voice_ws_url(endpoint);
+    let mut socket = match connect_socket(&url) {
+        Ok(socket) => socket,
+        Err(error) => return SessionEnd::Error(error),
+    };
+
+    let mut heartbeat_interval: Option<Duration> = None;
+    let mut next_heartbeat = Instant::now();
+    let mut heartbeat_nonce: u64 = 0;
+    let mut udp: Option<UdpSocket> = None;
+    let mut secret_key: Option<[u8; 32]> = None;
+    let mut ssrc = 0u32;
+    let mut sink: Option<AudioSink> = None;
+    let mut receiving = false;
+
+    loop {
+        // Commands.
+        loop {
+            match commands.try_recv() {
+                Ok(VoiceCommand::Disconnect) => {
+                    let _ = socket.close(None);
+                    return SessionEnd::Disconnected;
+                }
+                Ok(VoiceCommand::Stop) => {
+                    let _ = socket.close(None);
+                    return SessionEnd::Stopped;
+                }
+                Ok(VoiceCommand::Connect { .. }) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return SessionEnd::Stopped,
+            }
+        }
+
+        if let Some(interval) = heartbeat_interval {
+            if Instant::now() >= next_heartbeat {
+                heartbeat_nonce += 1;
+                let payload = json!({ "op": 3, "d": heartbeat_nonce });
+                if let Err(error) = send_json(&mut socket, &payload) {
+                    return SessionEnd::Error(error);
+                }
+                next_heartbeat = Instant::now() + interval;
+            }
+        }
+
+        // Incoming websocket messages (short read timeout keeps audio flowing).
+        match socket.read() {
+            Ok(WsMessage::Text(text)) => {
+                let payload: Value = match serde_json::from_str(&text) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        debug!("voice: bad payload {error}");
+                        continue;
+                    }
+                };
+                let op = payload.get("op").and_then(|v| v.as_u64()).unwrap_or(0);
+                let d = payload.get("d").cloned().unwrap_or(Value::Null);
+                match op {
+                    8 => {
+                        // Hello: start heartbeating and identify.
+                        let interval = d.get("heartbeat_interval").and_then(|v| v.as_u64()).unwrap_or(41_250).max(1_000);
+                        heartbeat_interval = Some(Duration::from_millis(interval));
+                        next_heartbeat = Instant::now() + Duration::from_millis(interval);
+                        let identify = json!({
+                            "op": 0,
+                            "d": {
+                                "server_id": guild_id.map(|id| id.to_string()),
+                                "user_id": user_id.to_string(),
+                                "session_id": session_id,
+                                "token": token,
+                            }
+                        });
+                        if let Err(error) = send_json(&mut socket, &identify) {
+                            return SessionEnd::Error(error);
+                        }
+                    }
+                    2 => {
+                        // Ready: UDP discovery, then select protocol.
+                        ssrc = d.get("ssrc").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let ip = d.get("ip").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        let port = d.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                        let modes: Vec<String> = d
+                            .get("modes")
+                            .and_then(|v| v.as_array())
+                            .map(|list| list.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        if !modes.iter().any(|m| m == "aead_aes256_gcm_rtpsize") {
+                            return SessionEnd::Error(format!(
+                                "voice server offers no supported encryption mode: {modes:?}"
+                            ));
+                        }
+                        let server = match format!("{ip}:{port}").parse::<SocketAddr>() {
+                            Ok(server) => server,
+                            Err(error) => return SessionEnd::Error(format!("voice server address: {error}")),
+                        };
+                        let bound = match UdpSocket::bind("0.0.0.0:0") {
+                            Ok(bound) => bound,
+                            Err(error) => return SessionEnd::Error(format!("voice udp bind: {error}")),
+                        };
+                        if let Err(error) = bound.set_read_timeout(Some(Duration::from_secs(5))) {
+                            return SessionEnd::Error(format!("voice udp timeout: {error}"));
+                        }
+                        let (address, external_port) = match ip_discovery(&bound, server, ssrc) {
+                            Ok(found) => found,
+                            Err(error) => return SessionEnd::Error(error),
+                        };
+                        let _ = bound.set_nonblocking(true);
+                        udp = Some(bound);
+                        let select = json!({
+                            "op": 1,
+                            "d": {
+                                "protocol": "udp",
+                                "data": { "address": address, "port": external_port, "mode": "aead_aes256_gcm_rtpsize" }
+                            }
+                        });
+                        if let Err(error) = send_json(&mut socket, &select) {
+                            return SessionEnd::Error(error);
+                        }
+                    }
+                    4 => {
+                        // Session description: encryption mode + secret key.
+                        let mode = d.get("mode").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        if mode != "aead_aes256_gcm_rtpsize" {
+                            return SessionEnd::Error(format!("unsupported voice encryption mode: {mode}"));
+                        }
+                        let key: Vec<u8> = d
+                            .get("secret_key")
+                            .and_then(|v| v.as_array())
+                            .map(|list| list.iter().filter_map(|b| b.as_u64().map(|b| b as u8)).collect())
+                            .unwrap_or_default();
+                        if key.len() != 32 {
+                            return SessionEnd::Error("voice secret key has the wrong length".into());
+                        }
+                        let mut key_bytes = [0u8; 32];
+                        key_bytes.copy_from_slice(&key);
+                        secret_key = Some(key_bytes);
+                        sink = AudioSink::new();
+                        emit(VoiceEvent::Connected { ssrc });
+                    }
+                    6 => {} // heartbeat ack
+                    _ => debug!("voice: unhandled op {op}"),
+                }
+            }
+            Ok(WsMessage::Ping(data)) => {
+                let _ = socket.send(WsMessage::Pong(data));
+            }
+            Ok(WsMessage::Close(frame)) => {
+                let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                return SessionEnd::Error(format!("voice socket closed: {reason}"));
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(error) => return SessionEnd::Error(error.to_string()),
+        }
+
+        // Audio packets.
+        let (Some(socket_udp), Some(key)) = (udp.as_ref(), secret_key) else { continue };
+        let mut buffer = [0u8; 1500];
+        loop {
+            let (len, _) = match socket_udp.recv_from(&mut buffer) {
+                Ok(received) => received,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => return SessionEnd::Error(format!("voice udp: {error}")),
+            };
+            let Some(opus) = decrypt_packet(&key, &buffer[..len]) else { continue };
+            if !receiving {
+                receiving = true;
+                emit(VoiceEvent::Receiving { ssrc });
+            }
+            if let Some(sink) = sink.as_mut() {
+                sink.play(&opus);
+            }
+        }
+    }
+}
+
+/// `wss://{endpoint}/?v=4`, accepting endpoints that already carry a scheme.
+pub fn voice_ws_url(endpoint: &str) -> String {
+    let base = if endpoint.starts_with("wss://") || endpoint.starts_with("ws://") {
+        endpoint.trim_end_matches('/').to_string()
+    } else {
+        format!("wss://{}", endpoint.trim_end_matches('/'))
+    };
+    if base.contains('?') {
+        base
+    } else {
+        format!("{base}/?v={VOICE_GATEWAY_VERSION}")
+    }
+}
+
+fn connect_socket(url: &str) -> Result<Socket, String> {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().map_err(|e| format!("voice request: {e}"))?;
+    request
+        .headers_mut()
+        .insert("Origin", "https://discord.com".parse().map_err(|_| "bad origin")?);
+    request.headers_mut().insert(
+        "User-Agent",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            .parse()
+            .map_err(|_| "bad user agent")?,
+    );
+    let (socket, _response) = tungstenite::connect(request).map_err(|e| format!("voice connect: {e}"))?;
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(tcp) => {
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+        }
+        MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(250)));
+        }
+        _ => {}
+    }
+    Ok(socket)
+}
+
+fn send_json(socket: &mut Socket, value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    socket.send(WsMessage::Text(text.into())).map_err(|e| e.to_string())
+}
+
+/// UDP IP discovery: learn the external address the voice server sees.
+fn ip_discovery(socket: &UdpSocket, server: SocketAddr, ssrc: u32) -> Result<(String, u16), String> {
+    let mut packet = [0u8; 74];
+    packet[0..2].copy_from_slice(&1u16.to_be_bytes());
+    packet[2..4].copy_from_slice(&70u16.to_be_bytes());
+    packet[4..8].copy_from_slice(&ssrc.to_be_bytes());
+    socket
+        .send_to(&packet, server)
+        .map_err(|e| format!("voice discovery send: {e}"))?;
+    let mut reply = [0u8; 74];
+    let (len, _) = socket
+        .recv_from(&mut reply)
+        .map_err(|e| format!("voice discovery receive: {e}"))?;
+    if len < 74 {
+        return Err("voice discovery reply too short".into());
+    }
+    let address = String::from_utf8_lossy(&reply[8..72])
+        .trim_end_matches('\0')
+        .to_string();
+    let port = u16::from_le_bytes([reply[72], reply[73]]);
+    Ok((address, port))
+}
+
+/// Decrypt one RTP packet (AES-256-GCM, `rtpsize` nonce layout): the 12-byte
+/// RTP header stays in the clear, the 4-byte nonce is appended at the end and
+/// replaces the SSRC in the GCM nonce.
+pub fn decrypt_packet(key: &[u8; 32], packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < 12 + 4 + 16 {
+        return None;
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    let counter = &packet[packet.len() - 4..];
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes[..8].copy_from_slice(&packet[..8]);
+    nonce_bytes[8..].copy_from_slice(counter);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let body = &packet[12..packet.len() - 4];
+    let (ciphertext, tag) = body.split_at(body.len() - 16);
+    let mut buffer = ciphertext.to_vec();
+    let tag = Tag::from_slice(tag);
+    cipher.decrypt_in_place_detached(nonce, b"", &mut buffer, tag).ok()?;
+    // The first bytes may be an RTP header extension; the opus payload starts
+    // after the fixed header.
+    Some(buffer)
+}
+
+// ---------------------------------------------------------------- audio
+
+#[repr(C)]
+struct OpusDecoder {
+    _private: [u8; 0],
+}
+
+#[link(name = "opus")]
+extern "C" {
+    fn opus_decoder_create(fs: i32, channels: i32, error: *mut i32) -> *mut OpusDecoder;
+    fn opus_decode(
+        decoder: *mut OpusDecoder,
+        data: *const u8,
+        len: i32,
+        pcm: *mut i16,
+        frame_size: i32,
+        decode_fec: i32,
+    ) -> i32;
+    fn opus_decoder_destroy(decoder: *mut OpusDecoder);
+}
+
+#[repr(C)]
+struct PaSimple {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PaSampleSpec {
+    format: u32,
+    rate: u32,
+    channels: u8,
+}
+
+#[repr(C)]
+struct PaChannelMap {
+    channels: u8,
+    map: [u32; 32],
+}
+
+#[repr(C)]
+struct PaBufferAttr {
+    maxlength: u32,
+    tlength: u32,
+    prebuf: u32,
+    minreq: u32,
+    fragsize: u32,
+}
+
+#[link(name = "pulse-simple")]
+extern "C" {
+    fn pa_simple_new(
+        server: *const i8,
+        name: *const i8,
+        dir: i32,
+        dev: *const i8,
+        stream_name: *const i8,
+        spec: *const PaSampleSpec,
+        map: *const PaChannelMap,
+        attr: *const PaBufferAttr,
+        error: *mut i32,
+    ) -> *mut PaSimple;
+    fn pa_simple_write(stream: *mut PaSimple, data: *const u8, bytes: usize, error: *mut i32) -> i32;
+    fn pa_simple_free(stream: *mut PaSimple);
+}
+
+/// Playback of decoded voice audio (48 kHz stereo, 20 ms opus frames).
+struct AudioSink {
+    decoder: *mut OpusDecoder,
+    stream: *mut PaSimple,
+}
+
+// The pointers are only touched from the voice worker thread.
+unsafe impl Send for AudioSink {}
+
+impl AudioSink {
+    fn new() -> Option<Self> {
+        unsafe {
+            let mut error = 0i32;
+            let decoder = opus_decoder_create(48_000, 2, &mut error);
+            if decoder.is_null() || error != 0 {
+                return None;
+            }
+            let spec = PaSampleSpec { format: 3 /* S16LE */, rate: 48_000, channels: 2 };
+            let mut map = PaChannelMap { channels: 2, map: [0; 32] };
+            map.map[0] = 1; // front left
+            map.map[1] = 2; // front right
+            let stream = pa_simple_new(
+                std::ptr::null(),
+                b"wcord\0".as_ptr() as *const i8,
+                1, // playback
+                std::ptr::null(),
+                b"voice\0".as_ptr() as *const i8,
+                &spec,
+                &map,
+                std::ptr::null(),
+                &mut error,
+            );
+            if stream.is_null() {
+                opus_decoder_destroy(decoder);
+                return None;
+            }
+            Some(Self { decoder, stream })
+        }
+    }
+
+    fn play(&mut self, opus: &[u8]) {
+        // 120 ms at 48 kHz stereo is the largest opus frame.
+        let mut pcm = [0i16; 5_760 * 2];
+        unsafe {
+            let samples = opus_decode(
+                self.decoder,
+                opus.as_ptr(),
+                opus.len() as i32,
+                pcm.as_mut_ptr(),
+                5_760,
+                0,
+            );
+            if samples <= 0 {
+                return;
+            }
+            let bytes = samples as usize * 2 * 2;
+            let mut error = 0i32;
+            let _ = pa_simple_write(self.stream, pcm.as_ptr() as *const u8, bytes, &mut error);
+        }
+    }
+}
+
+impl Drop for AudioSink {
+    fn drop(&mut self) {
+        unsafe {
+            opus_decoder_destroy(self.decoder);
+            pa_simple_free(self.stream);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    #[test]
+    fn voice_url_handles_schemes_and_queries() {
+        assert_eq!(voice_ws_url("sfo3-voice-1.discord.gg"), "wss://sfo3-voice-1.discord.gg/?v=4");
+        assert_eq!(voice_ws_url("sfo3-voice-1.discord.gg/"), "wss://sfo3-voice-1.discord.gg/?v=4");
+        assert_eq!(voice_ws_url("wss://gw.example.com/voice"), "wss://gw.example.com/voice/?v=4");
+        assert_eq!(voice_ws_url("wss://gw.example.com/?v=8"), "wss://gw.example.com/?v=8");
+    }
+
+    #[test]
+    fn rtp_packet_roundtrip() {
+        let key = [7u8; 32];
+        let opus = b"fake opus payload";
+        let packet = encrypt_test_packet(&key, 1234, 0xdead_beef, opus);
+        let decrypted = decrypt_packet(&key, &packet).expect("decrypts");
+        assert_eq!(decrypted, opus);
+        // Wrong key fails authentication.
+        assert!(decrypt_packet(&[8u8; 32], &packet).is_none());
+    }
+
+    /// Mirror of the client-side encryption, for tests only.
+    fn encrypt_test_packet(key: &[u8; 32], counter: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
+        let cipher = Aes256Gcm::new_from_slice(key).unwrap();
+        let header = [0x80u8, 0x78, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, ssrc.to_be_bytes()[0], ssrc.to_be_bytes()[1], ssrc.to_be_bytes()[2], ssrc.to_be_bytes()[3]];
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[..8].copy_from_slice(&header[..8]);
+        nonce_bytes[8..].copy_from_slice(&counter.to_le_bytes());
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let mut buffer = payload.to_vec();
+        let tag = cipher.encrypt_in_place_detached(nonce, b"", &mut buffer).unwrap();
+        let mut packet = header.to_vec();
+        packet.extend_from_slice(&buffer);
+        packet.extend_from_slice(&tag);
+        packet.extend_from_slice(&counter.to_le_bytes());
+        packet
+    }
+
+    /// Full handshake against a mock voice gateway and UDP socket.
+    #[test]
+    fn voice_handshake_against_mock_server() {
+        // UDP: discovery reply, then one audio packet.
+        let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_server.local_addr().unwrap().port();
+        let secret = [3u8; 32];
+        let udp_thread = std::thread::spawn(move || {
+            let mut buffer = [0u8; 1500];
+            let (len, from) = udp_server.recv_from(&mut buffer).unwrap();
+            assert_eq!(len, 74);
+            assert_eq!(&buffer[0..2], &1u16.to_be_bytes());
+            // Reply with the client's own address.
+            let mut reply = [0u8; 74];
+            reply[0..2].copy_from_slice(&2u16.to_be_bytes());
+            reply[2..4].copy_from_slice(&70u16.to_be_bytes());
+            let address = from.ip().to_string();
+            reply[8..8 + address.len()].copy_from_slice(address.as_bytes());
+            reply[72..74].copy_from_slice(&from.port().to_le_bytes());
+            udp_server.send_to(&reply, from).unwrap();
+            // One encrypted RTP packet with an opus frame.
+            let packet = encrypt_test_packet(&secret, 1, 42, b"opus");
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = udp_server.send_to(&packet, from);
+            // Keep the socket alive until the client is done.
+            std::thread::sleep(Duration::from_secs(3));
+        });
+
+        // Voice websocket.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_port = listener.local_addr().unwrap().port();
+        let ws_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let send = |ws: &mut WebSocket<std::net::TcpStream>, value: Value| {
+                ws.send(WsMessage::Text(value.to_string().into())).unwrap()
+            };
+            let read = |ws: &mut WebSocket<std::net::TcpStream>| loop {
+                match ws.read().unwrap() {
+                    WsMessage::Text(text) => return serde_json::from_str::<Value>(&text).unwrap(),
+                    _ => {}
+                }
+            };
+            send(&mut ws, json!({ "op": 8, "d": { "heartbeat_interval": 60_000 } }));
+            let identify = read(&mut ws);
+            assert_eq!(identify["op"], 0);
+            assert_eq!(identify["d"]["server_id"], "10");
+            assert_eq!(identify["d"]["session_id"], "sess");
+            assert_eq!(identify["d"]["token"], "vtoken");
+            send(
+                &mut ws,
+                json!({ "op": 2, "d": { "ssrc": 42, "ip": "127.0.0.1", "port": udp_port, "modes": ["aead_aes256_gcm_rtpsize"] } }),
+            );
+            let select = read(&mut ws);
+            assert_eq!(select["op"], 1);
+            assert_eq!(select["d"]["data"]["mode"], "aead_aes256_gcm_rtpsize");
+            send(
+                &mut ws,
+                json!({ "op": 4, "d": { "mode": "aead_aes256_gcm_rtpsize", "secret_key": secret.to_vec() } }),
+            );
+            // Sit until the client disconnects.
+            loop {
+                match ws.read() {
+                    Ok(WsMessage::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let (command_tx, commands) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        let waker: Waker = std::sync::Arc::new(|| {});
+        let events_for_client = event_tx.clone();
+        let client = std::thread::spawn(move || {
+            let emit = move |event: VoiceEvent| {
+                let _ = events_for_client.send(event);
+            };
+            voice_session(
+                &commands,
+                &emit,
+                Some(10),
+                1,
+                "sess",
+                &format!("ws://127.0.0.1:{ws_port}"),
+                "vtoken",
+            )
+        });
+
+        // Wait for the receiving event (audio packet decrypted).
+        let mut received = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(500)) {
+                Ok(VoiceEvent::Receiving { ssrc }) => {
+                    assert_eq!(ssrc, 42);
+                    received = true;
+                    break;
+                }
+                Ok(VoiceEvent::Error(error)) => panic!("voice error: {error}"),
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(received, "client never decrypted an audio packet");
+        let _ = command_tx.send(VoiceCommand::Disconnect);
+        let end = client.join().unwrap();
+        assert!(matches!(end, SessionEnd::Disconnected), "unexpected end");
+        let _ = ws_thread.join();
+        let _ = udp_thread.join();
+    }
+}

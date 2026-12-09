@@ -1411,6 +1411,8 @@ impl WcordApp {
                             let mentions = self.state.mentions(id);
                             let name = self.state.channel_name(id);
                             let is_dm = self.state.channel(id).map(|c| c.is_dm()).unwrap_or(false);
+                            let is_voice = self.state.channel(id).map(|c| c.kind == wcord_core::discord::model::CHANNEL_VOICE).unwrap_or(false);
+                            let in_voice = is_voice && self.voice_channel == Some(id);
                             let color = if unread > 0 || selected {
                                 self.theme.text_bright
                             } else {
@@ -1421,7 +1423,8 @@ impl WcordApp {
                                 // distinguishable from real channels.
                                 paint.text_top(sidebar.x + 12.0, y + 8.0, ">", 12.0, with_alpha(color, 0.7), false);
                             }
-                            paint.text_top(sidebar.x + 18.0 + indent, y + 8.0, if is_dm { "@" } else { "#" }, 14.0, color, false);
+                            let marker = if is_dm { "@" } else if is_voice { "♪" } else { "#" };
+                            paint.text_top(sidebar.x + 18.0 + indent, y + 8.0, marker, 14.0, if in_voice { self.theme.success } else { color }, false);
                             paint.text_in(
                                 Rect::new(sidebar.x + 32.0 + indent, y, row_width - 60.0 - indent, ROW_H),
                                 &name,
@@ -1526,14 +1529,22 @@ impl WcordApp {
             paint.circle(Vec2::new(panel.x + 27.0, panel.y + 27.0), 17.0, avatar_color(id));
             paint.centered_text(panel.x + 27.0, panel.y + 21.0, &initials, 12.0, [1.0; 4], false);
         }
-        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - 100.0, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - 100.0);
-        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 27.0, panel.w - 100.0, 18.0), &self.config.status, 11.0, self.theme.text_muted, false, panel.w - 100.0);
+        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - 160.0, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - 160.0);
+        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 27.0, panel.w - 160.0, 18.0), &self.config.status, 11.0, self.theme.text_muted, false, panel.w - 160.0);
 
+        // Mic / deafen / settings, like Discord's user panel.
+        let mic = Rect::new(panel.right() - 114.0, panel.y + 14.0, 32.0, 26.0);
+        let deaf = Rect::new(panel.right() - 78.0, panel.y + 14.0, 32.0, 26.0);
         let gear = Rect::new(panel.right() - 42.0, panel.y + 14.0, 32.0, 26.0);
-        if hovered(mouse, gear) {
-            paint.rounded(gear, 5.0, self.theme.background_hover);
+        for (rect, label, active) in [(mic, "mic", self.self_mute), (deaf, "deaf", self.self_deaf), (gear, "cfg", false)] {
+            if hovered(mouse, rect) {
+                paint.rounded(rect, 5.0, self.theme.background_hover);
+            }
+            let color = if active { self.theme.danger } else { self.theme.text_muted };
+            paint.centered_text(rect.x + rect.w / 2.0, rect.y + 6.0, label, 11.0, color, true);
         }
-        paint.centered_text(gear.x + gear.w / 2.0, gear.y + 6.0, "cfg", 11.0, self.theme.text_muted, true);
+        self.hit.voice_mute = mic;
+        self.hit.voice_deaf = deaf;
         self.hit.settings_buttons.push(gear);
 
         paint.clip = old_clip;

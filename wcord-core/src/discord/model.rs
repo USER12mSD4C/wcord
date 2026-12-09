@@ -377,6 +377,27 @@ impl ReactionEmoji {
     }
 }
 
+/// VOICE_STATE_UPDATE payload (only the fields a client needs).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VoiceState {
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub channel_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake")]
+    pub user_id: Snowflake,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub self_mute: bool,
+    #[serde(default)]
+    pub self_deaf: bool,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub deaf: bool,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Reaction {
     #[serde(default)]

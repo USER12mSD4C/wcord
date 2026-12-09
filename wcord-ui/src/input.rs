@@ -552,7 +552,19 @@ impl WcordApp {
         }
         if let Some((channel, _)) = self.hit.channel_rows.iter().find(|(_, rect)| rect.contains(position)) {
             let channel = *channel;
-            self.select_channel(channel);
+            if self.state.channel(channel).map(|c| c.kind) == Some(wcord_core::discord::model::CHANNEL_VOICE) {
+                self.join_voice(channel);
+            } else {
+                self.select_channel(channel);
+            }
+            return;
+        }
+        if self.hit.voice_mute.contains(position) {
+            self.toggle_mute();
+            return;
+        }
+        if self.hit.voice_deaf.contains(position) {
+            self.toggle_deafen();
             return;
         }
         if self.hit.member_toggle.contains(position) {
