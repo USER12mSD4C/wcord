@@ -74,13 +74,18 @@ Notes:
 - Guild rail with icons, channel/category sidebar, DM list, unread and
   mention badges.
 - Messages: grouping, replies, markdown stripping, mention/emoji resolution,
-  role colors, inline image attachments, file attachments, embeds, reaction
-  pills (click to add/remove; custom and unicode emoji rendered as images).
+  role colors, inline image attachments (GIFs show their first frame), file
+  attachments, embeds, reaction pills (click to add/remove; custom and unicode
+  emoji rendered as images). Unicode emoji in message text are drawn as
+  Twemoji images.
 - Avatars and guild icons are real images fetched from Discord's CDN, decoded
-  on a worker thread and cached on disk.
-- Composer with wrapping, cursor editing, clipboard, reply and edit modes,
-  optimistic sends with nonce de-duplication, and drag-and-drop file uploads
-  with a full-window drop overlay (multipart REST, up to 5 files per message).
+  on a worker thread and cached on disk with a bounded memory budget.
+- Composer with wrapping, cursor editing, clipboard (text and images),
+  reply and edit modes, optimistic sends with nonce de-duplication, and
+  drag-and-drop file uploads with a full-window drop overlay (multipart REST,
+  up to 5 files per message).
+- Emoji picker: insert into the composer, or react to any message (images
+  included) from the hover action bar.
 - Inline image attachments open in a full-window viewer (click to open,
   click or Esc to close).
 - Member list with avatars and presence; click a member to open a DM.
@@ -88,7 +93,8 @@ Notes:
 - Threads: nested under their parent channel, auto-joined when opened, and
   created from any message with the hover "thread" button.
 - Message search over the cached history (`Ctrl+F`) with jump-to-message.
-- Settings: themes, plugins, accounts, presence, notifications, logout.
+- Settings: themes, plugins, accounts, presence, notifications, UI scale,
+  logout.
 - Desktop notifications for mentions and DMs (`notify-send`).
 - Vulkan or OpenGL backend (`WCORD_BACKEND=opengl`).
 - Idle CPU near zero: winit `Wait` + an `EventLoopProxy` waker, redraws only

@@ -673,8 +673,53 @@ impl WcordApp {
             }
         }
         self.draw_toast(&mut paint, screen);
+        self.draw_emoji_picker(&mut paint, screen);
         self.draw_viewer(&mut paint, screen);
         self.draw_drop_overlay(&mut paint, screen);
+    }
+
+    /// Emoji grid for reactions or composer inserts.
+    fn draw_emoji_picker(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(picker) = self.emoji_picker.clone() else { return };
+        let cols = 8usize;
+        let cell = 34.0;
+        let rows = crate::app::QUICK_EMOJI.len().div_ceil(cols) as f32;
+        let pad = 10.0;
+        let w = cols as f32 * cell + pad * 2.0;
+        let h = rows * cell + pad * 2.0;
+        let x = picker.anchor.x.clamp(8.0, (screen.right() - w - 8.0).max(8.0));
+        let mut y = picker.anchor.y - h - 6.0;
+        if y < 8.0 {
+            y = (picker.anchor.bottom() + 6.0).min(screen.bottom() - h - 8.0);
+        }
+        let panel = Rect::new(x, y, w, h);
+        paint.rounded(panel, 8.0, self.theme.background_tertiary);
+        paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        for (index, emoji) in crate::app::QUICK_EMOJI.iter().enumerate() {
+            let rect = Rect::new(
+                panel.x + pad + (index % cols) as f32 * cell,
+                panel.y + pad + (index / cols) as f32 * cell,
+                cell,
+                cell,
+            );
+            if hovered(self.mouse, rect) {
+                paint.rounded(rect, 5.0, self.theme.background_hover);
+            }
+            let mut drawn = false;
+            if let Some(url) = crate::media::twemoji_url(emoji) {
+                let id = crate::media::url_id(&url);
+                self.media.request(id, url, 36);
+                if let Some(image) = self.media.get(id) {
+                    let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
+                    paint.image(id, Rect::new(rect.x + 5.0, rect.y + 5.0, 24.0, 24.0), w, h, rgba, [1.0; 4], 0.0);
+                    drawn = true;
+                }
+            }
+            if !drawn {
+                paint.centered_text(rect.x + cell / 2.0, rect.y + 8.0, emoji, 14.0, self.theme.text_normal, false);
+            }
+            self.hit.emoji_cells.push(((*emoji).to_string(), rect));
+        }
     }
 
     /// Full-window image viewer (click an image attachment to open it).
@@ -1276,17 +1321,29 @@ impl WcordApp {
                     let name = self.state.channel_name(id);
                     let unread = self.state.unread(id);
                     let color = if unread > 0 || selected { self.theme.text_bright } else { self.theme.text_normal };
-                    let initials = self
+                    let is_group = self
                         .state
                         .channel(id)
-                        .and_then(|c| c.recipients.first())
-                        .map(|u| u.initials())
-                        .unwrap_or_else(|| "?".into());
-                    let avatar_url = self
-                        .state
-                        .channel(id)
-                        .and_then(|c| c.recipients.first())
-                        .and_then(|u| crate::media::avatar_url(u, crate::media::AVATAR_SIZE));
+                        .map(|c| c.kind == wcord_core::discord::model::CHANNEL_GROUP_DM)
+                        .unwrap_or(false);
+                    let initials = if is_group {
+                        name.chars().filter(|c| !c.is_whitespace()).take(2).collect::<String>().to_uppercase()
+                    } else {
+                        self.state
+                            .channel(id)
+                            .and_then(|c| c.recipients.first())
+                            .map(|u| u.initials())
+                            .unwrap_or_else(|| "?".into())
+                    };
+                    let avatar_url = self.state.channel(id).and_then(|c| {
+                        if c.kind == wcord_core::discord::model::CHANNEL_GROUP_DM {
+                            crate::media::group_dm_icon_url(c, crate::media::AVATAR_SIZE)
+                        } else {
+                            c.recipients
+                                .first()
+                                .and_then(|u| crate::media::avatar_url(u, crate::media::AVATAR_SIZE))
+                        }
+                    });
                     let avatar_rect = Rect::new(rect.x + 10.0, rect.y + 6.0, 28.0, 28.0);
                     if !self.try_draw_avatar_image(paint, avatar_rect, avatar_url, 14.0) {
                         paint.circle(Vec2::new(rect.x + 24.0, rect.y + 20.0), 14.0, avatar_color(id));
@@ -1519,6 +1576,10 @@ impl WcordApp {
                     // Hover actions: threads for every message, edit/delete
                     // only for the account's own messages.
                     if hover {
+                        let react = Rect::new(area.right() - 180.0, line_y, 40.0, 16.0);
+                        paint.rounded(react, 4.0, self.theme.background_selected);
+                        paint.centered_text(react.x + react.w / 2.0, react.y + 2.0, "react", 10.0, self.theme.text_normal, false);
+                        self.hit.react_buttons.push((channel_id, plan.id, react));
                         let thread = Rect::new(area.right() - 134.0, line_y, 40.0, 16.0);
                         paint.rounded(thread, 4.0, self.theme.background_selected);
                         paint.centered_text(thread.x + thread.w / 2.0, thread.y + 2.0, "thread", 10.0, self.theme.text_normal, false);
@@ -1575,7 +1636,7 @@ impl WcordApp {
                             self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw));
                         }
                         None => {
-                            self.media.request(image.id, image.url.clone(), 512);
+                            self.media.request(image.id, image.url.clone(), 384);
                             paint.rounded(Rect::new(rect.x, rect.y, 240.0, 60.0), 6.0, self.theme.background_tertiary);
                             paint.text_top(rect.x + 10.0, rect.y + 10.0, &format!("loading {}", image.filename), 12.0, self.theme.text_muted, false);
                         }
@@ -1692,7 +1753,7 @@ impl WcordApp {
                 }
                 if let Some(url) = crate::media::twemoji_url(&c.to_string()) {
                     let id = crate::media::url_id(&url);
-                    self.media.request(id, url, 72);
+                    self.media.request(id, url, 36);
                     if let Some(image) = self.media.get(id) {
                         let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
                         paint.image(
@@ -1822,6 +1883,12 @@ impl WcordApp {
                 self.theme.accent,
             );
         }
+        let emoji_button = Rect::new(composer.right() - 36.0, composer.bottom() - 26.0, 28.0, 20.0);
+        if hovered(self.mouse, emoji_button) {
+            paint.rounded(emoji_button, 5.0, self.theme.background_hover);
+        }
+        paint.centered_text(emoji_button.x + emoji_button.w / 2.0, emoji_button.y + 3.0, "emoji", 10.0, self.theme.text_muted, false);
+        self.hit.composer_emoji = emoji_button;
     }
 
     fn draw_members(&mut self, paint: &mut Paint, area: Rect) {

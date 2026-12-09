@@ -87,6 +87,22 @@ pub struct ViewerImage {
     pub filename: String,
 }
 
+/// Small emoji grid, either reacting to a message or inserting into the
+/// composer.
+#[derive(Debug, Clone)]
+pub struct EmojiPicker {
+    /// Message to react to; `None` inserts into the composer.
+    pub target: Option<(Snowflake, Snowflake)>,
+    pub anchor: Rect,
+}
+
+/// Emoji offered by the picker (unicode, rendered as Twemoji images).
+pub const QUICK_EMOJI: &[&str] = &[
+    "😀", "😂", "🤣", "😊", "😍", "🤔", "😎", "😭", "😡", "👍", "👎", "❤️", "🔥", "✨", "🎉", "💯",
+    "🤝", "🙏", "👀", "💀", "🤡", "🥲", "😴", "🤯", "🥳", "😤", "🫡", "🤗", "😅", "🙃", "😉", "😇",
+    "🤓", "😜", "🤪", "😬", "🫠", "😱", "😳", "🥺", "😢", "😮", "🤐", "😷", "🤒", "😵", "🤢", "🤮",
+];
+
 pub struct Toast {
     pub text: String,
     pub until: Instant,
@@ -150,6 +166,9 @@ pub struct Hitboxes {
     pub thread_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub attachment_remove: Vec<(usize, Rect)>,
     pub image_buttons: Vec<(u32, String, String, Rect)>,
+    pub react_buttons: Vec<(Snowflake, Snowflake, Rect)>,
+    pub emoji_cells: Vec<(String, Rect)>,
+    pub composer_emoji: Rect,
     pub composer: Rect,
     pub login_retry: Rect,
     pub login_cancel: Rect,
@@ -209,6 +228,7 @@ pub struct WcordApp {
     pub attachments: Vec<std::path::PathBuf>,
     pub drag_hover: bool,
     pub viewer: Option<ViewerImage>,
+    pub emoji_picker: Option<EmojiPicker>,
     pub search_open: bool,
     pub search: TextInput,
     pub search_results: Vec<SearchHit>,
@@ -302,6 +322,7 @@ impl WcordApp {
             attachments: Vec::new(),
             drag_hover: false,
             viewer: None,
+            emoji_picker: None,
             search_open: false,
             search: TextInput::default(),
             search_results: Vec::new(),
@@ -1167,6 +1188,22 @@ impl WcordApp {
 
     pub fn open_dm(&mut self, user_id: Snowflake) {
         self.request(Pending::CreateDm { recipient_id: user_id }, RestRequest::CreateDm { recipient_id: user_id });
+    }
+
+    /// Add or remove the account's reaction with `emoji` on a message.
+    pub fn react_to(&mut self, channel_id: Snowflake, message_id: Snowflake, emoji: String) {
+        let me = self
+            .state
+            .messages(channel_id)
+            .find(|m| m.id == message_id)
+            .map(|m| m.reactions.iter().any(|r| r.emoji.api_name() == emoji && r.me))
+            .unwrap_or(false);
+        let request = if me {
+            RestRequest::RemoveReaction { channel_id, message_id, emoji }
+        } else {
+            RestRequest::AddReaction { channel_id, message_id, emoji }
+        };
+        self.request(Pending::Reaction, request);
     }
 
     /// Start a thread on a message. Discord requires a name, so the first line

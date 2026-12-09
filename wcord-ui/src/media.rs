@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
-use wcord_core::discord::model::{Guild, ReactionEmoji, User};
+use wcord_core::discord::model::{Channel, Guild, ReactionEmoji, User};
 use wcord_core::Waker;
 
-pub const AVATAR_SIZE: u16 = 96;
+pub const AVATAR_SIZE: u16 = 64;
 
 #[derive(Clone)]
 pub struct DecodedImage {
@@ -423,6 +423,15 @@ pub fn guild_icon_url(guild: &Guild, size: u16) -> Option<String> {
     Some(format!(
         "https://cdn.discordapp.com/icons/{}/{}.png?size={size}",
         guild.id, hash
+    ))
+}
+
+/// Group DM icon (Discord serves these from the channel-icons CDN).
+pub fn group_dm_icon_url(channel: &Channel, size: u16) -> Option<String> {
+    let hash = channel.icon.as_ref()?;
+    Some(format!(
+        "https://cdn.discordapp.com/channel-icons/{}/{}.png?size={size}",
+        channel.id, hash
     ))
 }
 

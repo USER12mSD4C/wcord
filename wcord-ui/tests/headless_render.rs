@@ -163,6 +163,24 @@ fn login_screen_shows_password_form_then_mfa() {
 }
 
 #[test]
+fn emoji_picker_draws_cells() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    app.emoji_picker = Some(wcord_ui::app::EmojiPicker {
+        target: None,
+        anchor: wcord_ui::app::Rect::new(200.0, 300.0, 100.0, 20.0),
+    });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert_eq!(app.hit.emoji_cells.len(), wcord_ui::app::QUICK_EMOJI.len());
+    // The grid stays inside the screen.
+    for (_, rect) in &app.hit.emoji_cells {
+        assert!(rect.x >= 0.0 && rect.right() <= 1280.0, "{rect:?}");
+        assert!(rect.y >= 0.0 && rect.bottom() <= 720.0, "{rect:?}");
+    }
+}
+
+#[test]
 fn image_viewer_and_drop_overlay_draw() {
     let mut app = test_app();
     app.screen = Screen::Main;

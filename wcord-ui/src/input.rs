@@ -121,6 +121,13 @@ impl WcordApp {
             }
             return;
         }
+        if self.emoji_picker.is_some() {
+            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
+                self.emoji_picker = None;
+                self.dirty = true;
+            }
+            return;
+        }
 
         if ctrl {
             if let Key::Character(character) = &key.logical_key {
@@ -380,6 +387,34 @@ impl WcordApp {
             if !self.hit.settings_panel.contains(position) {
                 self.screen = Screen::Main;
             }
+            return;
+        }
+        if let Some(picker) = self.emoji_picker.clone() {
+            if let Some((emoji, _)) = self.hit.emoji_cells.iter().find(|(_, rect)| rect.contains(position)) {
+                let emoji = emoji.clone();
+                self.emoji_picker = None;
+                match picker.target {
+                    Some((channel, message)) => self.react_to(channel, message, emoji),
+                    None => {
+                        self.composer.insert(&emoji);
+                        self.composer_focused = true;
+                    }
+                }
+            } else {
+                self.emoji_picker = None;
+            }
+            self.dirty = true;
+            return;
+        }
+        if self.hit.composer_emoji.contains(position) {
+            self.emoji_picker = Some(crate::app::EmojiPicker { target: None, anchor: self.hit.composer });
+            self.dirty = true;
+            return;
+        }
+        if let Some((channel, message, rect)) = self.hit.react_buttons.iter().find(|(_, _, rect)| rect.contains(position)) {
+            let (channel, message) = (*channel, *message);
+            self.emoji_picker = Some(crate::app::EmojiPicker { target: Some((channel, message)), anchor: *rect });
+            self.dirty = true;
             return;
         }
         if let Some((id, url, filename, _)) = self.hit.image_buttons.iter().find(|(_, _, _, rect)| rect.contains(position)) {

@@ -252,6 +252,9 @@ pub struct Channel {
     pub message_count: Option<u32>,
     #[serde(default, with = "snowflake::option")]
     pub owner_id: Option<Snowflake>,
+    /// Group DM icon hash.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 pub const CHANNEL_TEXT: u8 = 0;
