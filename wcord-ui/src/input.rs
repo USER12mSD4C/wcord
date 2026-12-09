@@ -128,6 +128,46 @@ impl WcordApp {
             }
             return;
         }
+        if self.file_picker.is_some() {
+            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
+                self.file_picker = None;
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.gif_picker.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.gif_picker = None,
+                Key::Named(NamedKey::Enter) => self.search_gifs(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(picker) = &mut self.gif_picker { picker.query.backspace(); }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(picker) = &mut self.gif_picker { picker.query.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(picker) = &mut self.gif_picker { picker.query.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(picker) = &mut self.gif_picker { picker.query.right(); }
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    if let Some(picker) = &mut self.gif_picker { picker.scroll = (picker.scroll - 160.0).max(0.0); }
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    if let Some(picker) = &mut self.gif_picker { picker.scroll += 160.0; }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some(picker) = &mut self.gif_picker { picker.query.insert(text); }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
 
         if ctrl {
             if let Key::Character(character) = &key.logical_key {
@@ -406,6 +446,47 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
+        if self.file_picker.is_some() {
+            if self.hit.file_close.contains(position) {
+                self.file_picker = None;
+            } else if let Some((index, _)) = self.hit.file_rows.iter().find(|(_, rect)| rect.contains(position)) {
+                let index = *index;
+                let dir = self.file_picker.as_ref().map(|picker| picker.dir.clone()).unwrap_or_default();
+                if index == usize::MAX {
+                    if let Some(parent) = dir.parent() {
+                        self.browse_dir(parent.to_path_buf());
+                    }
+                } else if let Some(entry) = self.file_picker.as_ref().and_then(|picker| picker.entries.get(index)).cloned() {
+                    if entry.is_dir {
+                        self.browse_dir(entry.path);
+                    } else {
+                        self.attach_file(entry.path);
+                    }
+                }
+            } else if !self.hit.file_panel.contains(position) {
+                self.file_picker = None;
+            }
+            self.dirty = true;
+            return;
+        }
+        if self.gif_picker.is_some() {
+            if let Some((url, _)) = self.hit.gif_cells.iter().find(|(_, rect)| rect.contains(position)) {
+                let url = url.clone();
+                self.send_gif(url);
+            } else if !self.hit.gif_panel.contains(position) {
+                self.gif_picker = None;
+            }
+            self.dirty = true;
+            return;
+        }
+        if self.hit.composer_gif.contains(position) {
+            self.open_gif_picker();
+            return;
+        }
+        if self.hit.composer_file.contains(position) {
+            self.open_file_picker();
+            return;
+        }
         if self.hit.composer_emoji.contains(position) {
             self.emoji_picker = Some(crate::app::EmojiPicker { target: None, anchor: self.hit.composer });
             self.dirty = true;
@@ -585,6 +666,16 @@ impl WcordApp {
     }
 
     fn on_scroll(&mut self, amount: f32) {
+        if let Some(picker) = &mut self.file_picker {
+            picker.scroll = (picker.scroll - amount).max(0.0);
+            self.dirty = true;
+            return;
+        }
+        if let Some(picker) = &mut self.gif_picker {
+            picker.scroll = (picker.scroll - amount).max(0.0);
+            self.dirty = true;
+            return;
+        }
         let over = |rect: Rect| self.mouse.map(|p| rect.contains(p)).unwrap_or(false);
         if self.screen == Screen::Settings {
             self.settings_scroll = (self.settings_scroll - amount).clamp(0.0, self.max_settings_scroll);

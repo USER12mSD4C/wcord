@@ -87,6 +87,51 @@ pub struct ViewerImage {
     pub filename: String,
 }
 
+/// One row of the in-app file browser.
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// In-app file browser for attaching files (no native dialog needed).
+#[derive(Debug, Clone)]
+pub struct FilePicker {
+    pub dir: PathBuf,
+    pub entries: Vec<FileEntry>,
+    pub scroll: f32,
+}
+
+/// Directory contents, folders first, hidden files skipped.
+pub fn read_dir_entries(dir: &std::path::Path) -> Vec<FileEntry> {
+    let mut entries = Vec::new();
+    let Ok(read) = std::fs::read_dir(dir) else { return entries };
+    for entry in read.flatten().take(1000) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        entries.push(FileEntry { path, name, is_dir, size });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    entries
+}
+
+/// GIF search popover, backed by Discord's GIF proxy.
+#[derive(Debug, Clone, Default)]
+pub struct GifPicker {
+    pub query: TextInput,
+    pub results: Vec<GifResult>,
+    pub loading: bool,
+    pub scroll: f32,
+}
+
 /// Small emoji grid, either reacting to a message or inserting into the
 /// composer.
 #[derive(Debug, Clone)]
@@ -117,6 +162,7 @@ pub enum Pending {
     Typing,
     CreateDm { recipient_id: Snowflake },
     CreateThread { channel_id: Snowflake, message_id: Snowflake },
+    Gifs,
     JoinThread { thread_id: Snowflake },
     Ack,
     Reaction,
@@ -169,6 +215,15 @@ pub struct Hitboxes {
     pub react_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub emoji_cells: Vec<(String, Rect)>,
     pub composer_emoji: Rect,
+    pub composer_gif: Rect,
+    pub gif_cells: Vec<(String, Rect)>,
+    pub gif_search: Rect,
+    pub gif_close: Rect,
+    pub gif_panel: Rect,
+    pub composer_file: Rect,
+    pub file_rows: Vec<(usize, Rect)>,
+    pub file_close: Rect,
+    pub file_panel: Rect,
     pub composer: Rect,
     pub login_retry: Rect,
     pub login_cancel: Rect,
@@ -229,6 +284,8 @@ pub struct WcordApp {
     pub drag_hover: bool,
     pub viewer: Option<ViewerImage>,
     pub emoji_picker: Option<EmojiPicker>,
+    pub gif_picker: Option<GifPicker>,
+    pub file_picker: Option<FilePicker>,
     pub search_open: bool,
     pub search: TextInput,
     pub search_results: Vec<SearchHit>,
@@ -323,6 +380,8 @@ impl WcordApp {
             drag_hover: false,
             viewer: None,
             emoji_picker: None,
+            gif_picker: None,
+            file_picker: None,
             search_open: false,
             search: TextInput::default(),
             search_results: Vec::new(),
@@ -845,6 +904,13 @@ impl WcordApp {
                 self.state.remove_message(channel_id, message_id);
             }
             RestOutcome::Typing | RestOutcome::Acked | RestOutcome::Done => {}
+            RestOutcome::Gifs(gifs) => {
+                if let Some(picker) = &mut self.gif_picker {
+                    picker.results = gifs;
+                    picker.loading = false;
+                    picker.scroll = 0.0;
+                }
+            }
             RestOutcome::DmCreated(channel) => {
                 let id = channel.id;
                 self.state.insert_private_channel(channel);
@@ -1188,6 +1254,62 @@ impl WcordApp {
 
     pub fn open_dm(&mut self, user_id: Snowflake) {
         self.request(Pending::CreateDm { recipient_id: user_id }, RestRequest::CreateDm { recipient_id: user_id });
+    }
+
+    /// Open the in-app file browser.
+    pub fn open_file_picker(&mut self) {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let pictures = home.join("Pictures");
+        let dir = if pictures.is_dir() { pictures } else { home };
+        self.file_picker = Some(FilePicker { entries: read_dir_entries(&dir), dir, scroll: 0.0 });
+        self.dirty = true;
+    }
+
+    /// Browse into a directory (or its parent with `..`).
+    pub fn browse_dir(&mut self, dir: PathBuf) {
+        if let Some(picker) = &mut self.file_picker {
+            picker.entries = read_dir_entries(&dir);
+            picker.dir = dir;
+            picker.scroll = 0.0;
+        }
+        self.dirty = true;
+    }
+
+    /// Attach a file chosen in the browser.
+    pub fn attach_file(&mut self, path: PathBuf) {
+        if self.attachments.len() < 5 {
+            self.attachments.push(path);
+        } else {
+            self.toast_text("at most 5 attachments per message");
+        }
+        self.file_picker = None;
+        self.dirty = true;
+    }
+
+    /// Open the GIF picker and load trending GIFs.
+    pub fn open_gif_picker(&mut self) {
+        self.gif_picker = Some(GifPicker { loading: true, ..Default::default() });
+        self.request(Pending::Gifs, RestRequest::SearchGifs { query: String::new() });
+        self.dirty = true;
+    }
+
+    /// Re-run the GIF search with the current query.
+    pub fn search_gifs(&mut self) {
+        let Some(query) = self.gif_picker.as_ref().map(|picker| picker.query.text.clone()) else { return };
+        if let Some(picker) = &mut self.gif_picker {
+            picker.loading = true;
+        }
+        self.request(Pending::Gifs, RestRequest::SearchGifs { query });
+        self.dirty = true;
+    }
+
+    /// Send a GIF URL as a message.
+    pub fn send_gif(&mut self, url: String) {
+        if let Some(channel) = self.active_channel {
+            self.send_plain(channel, url);
+        }
+        self.gif_picker = None;
+        self.dirty = true;
     }
 
     /// Add or remove the account's reaction with `emoji` on a message.

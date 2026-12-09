@@ -674,6 +674,8 @@ impl WcordApp {
         }
         self.draw_toast(&mut paint, screen);
         self.draw_emoji_picker(&mut paint, screen);
+        self.draw_gif_picker(&mut paint, screen);
+        self.draw_file_picker(&mut paint, screen);
         self.draw_viewer(&mut paint, screen);
         self.draw_drop_overlay(&mut paint, screen);
     }
@@ -720,6 +722,149 @@ impl WcordApp {
             }
             self.hit.emoji_cells.push(((*emoji).to_string(), rect));
         }
+    }
+
+    /// GIF search popover above the composer.
+    fn draw_gif_picker(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(picker) = self.gif_picker.clone() else { return };
+        let width = 420.0f32.min(screen.w - 24.0);
+        let height = 340.0f32.min(screen.h - 160.0);
+        let anchor = self.hit.composer;
+        let x = (anchor.x + 8.0).clamp(8.0, (screen.right() - width - 8.0).max(8.0));
+        let mut y = anchor.y - height - 8.0;
+        if y < 8.0 {
+            y = 8.0;
+        }
+        let panel = Rect::new(x, y, width, height);
+        paint.rounded(panel, 10.0, self.theme.background_tertiary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.gif_panel = panel;
+
+        let search = Rect::new(panel.x + 10.0, panel.y + 10.0, panel.w - 52.0, 30.0);
+        paint.rounded(search, 6.0, self.theme.background_input);
+        if picker.query.text.is_empty() {
+            paint.text_in(search, "search GIFs, Enter to search", 12.0, with_alpha(self.theme.text_muted, 0.8), false, search.w - 16.0);
+        } else {
+            paint.text_in(search, &picker.query.text, 13.0, self.theme.text_normal, false, search.w - 16.0);
+        }
+        self.hit.gif_search = search;
+
+        let close = Rect::new(panel.right() - 34.0, panel.y + 12.0, 24.0, 24.0);
+        if hovered(self.mouse, close) {
+            paint.rounded(close, 5.0, self.theme.background_hover);
+        }
+        paint.centered_text(close.x + close.w / 2.0, close.y + 4.0, "x", 13.0, self.theme.text_normal, false);
+        self.hit.gif_close = close;
+
+        let grid = Rect::new(panel.x + 10.0, search.bottom() + 8.0, panel.w - 20.0, panel.bottom() - search.bottom() - 18.0);
+        let cols = 3usize;
+        let gap = 6.0;
+        let cell_w = (grid.w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let cell_h = 78.0;
+        let rows = picker.results.len().div_ceil(cols) as f32;
+        let max_scroll = (rows * (cell_h + gap) - grid.h).max(0.0);
+        if let Some(current) = &mut self.gif_picker {
+            current.scroll = current.scroll.clamp(0.0, max_scroll);
+        }
+        let scroll = self.gif_picker.as_ref().map(|p| p.scroll).unwrap_or(0.0);
+
+        let old_clip = paint.clip;
+        paint.clip = Some(grid);
+        if picker.loading {
+            paint.text_in(Rect::new(grid.x, grid.y, grid.w, 28.0), "loading GIFs...", 12.0, self.theme.text_muted, false, grid.w);
+        } else if picker.results.is_empty() {
+            paint.text_in(Rect::new(grid.x, grid.y, grid.w, 28.0), "no GIFs found", 12.0, self.theme.text_muted, false, grid.w);
+        }
+        for (index, gif) in picker.results.iter().enumerate() {
+            let col = index % cols;
+            let row = index / cols;
+            let rect = Rect::new(
+                grid.x + col as f32 * (cell_w + gap),
+                grid.y + row as f32 * (cell_h + gap) - scroll,
+                cell_w,
+                cell_h,
+            );
+            if rect.bottom() < grid.y || rect.y > grid.bottom() {
+                continue;
+            }
+            if hovered(self.mouse, rect) {
+                paint.rounded(rect, 6.0, self.theme.background_hover);
+            }
+            let id = crate::media::url_id(&gif.src);
+            self.media.request(id, gif.src.clone(), 200);
+            if let Some(image) = self.media.get(id) {
+                let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
+                let scale = (rect.w / w as f32).min(rect.h / h as f32);
+                let draw = Rect::new(
+                    rect.x + (rect.w - w as f32 * scale) / 2.0,
+                    rect.y + (rect.h - h as f32 * scale) / 2.0,
+                    w as f32 * scale,
+                    h as f32 * scale,
+                );
+                paint.image(id, draw, w, h, rgba, [1.0; 4], 4.0);
+            } else {
+                paint.centered_text(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0 - 6.0, "loading", 10.0, self.theme.text_muted, false);
+            }
+            self.hit.gif_cells.push((gif.src.clone(), rect));
+        }
+        paint.clip = old_clip;
+    }
+
+    /// In-app file browser for attachments.
+    fn draw_file_picker(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(picker) = self.file_picker.clone() else { return };
+        let width = 560.0f32.min(screen.w - 40.0);
+        let height = 460.0f32.min(screen.h - 80.0);
+        let panel = Rect::new(screen.x + (screen.w - width) / 2.0, screen.y + (screen.h - height) / 2.0, width, height);
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.45]);
+        paint.rounded(panel, 10.0, self.theme.background_tertiary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.file_panel = panel;
+
+        paint.text_in(Rect::new(panel.x + 14.0, panel.y + 8.0, panel.w - 64.0, 28.0), &picker.dir.display().to_string(), 13.0, self.theme.text_bright, false, panel.w - 64.0);
+        let close = Rect::new(panel.right() - 36.0, panel.y + 10.0, 26.0, 24.0);
+        if hovered(self.mouse, close) {
+            paint.rounded(close, 5.0, self.theme.background_hover);
+        }
+        paint.centered_text(close.x + close.w / 2.0, close.y + 4.0, "x", 13.0, self.theme.text_normal, false);
+        self.hit.file_close = close;
+
+        let list = Rect::new(panel.x + 10.0, panel.y + 44.0, panel.w - 20.0, panel.h - 56.0);
+        let old_clip = paint.clip;
+        paint.clip = Some(list);
+        let row_h = 30.0;
+        let mut y = list.y - picker.scroll;
+        let up = Rect::new(list.x, y, list.w, row_h);
+        if hovered(self.mouse, up) {
+            paint.rounded(up, 5.0, self.theme.background_hover);
+        }
+        paint.text_in(Rect::new(up.x + 10.0, up.y, up.w - 20.0, up.h), "..", 13.0, self.theme.text_muted, false, up.w - 20.0);
+        self.hit.file_rows.push((usize::MAX, up));
+        y += row_h;
+        for (index, entry) in picker.entries.iter().enumerate() {
+            let row = Rect::new(list.x, y, list.w, row_h);
+            y += row_h;
+            if row.bottom() < list.y || row.y > list.bottom() {
+                continue;
+            }
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 5.0, self.theme.background_hover);
+            }
+            let (mark, color) = if entry.is_dir {
+                ("dir", self.theme.text_link)
+            } else if crate::media::image_attachment(&entry.name, None) {
+                ("img", self.theme.success)
+            } else {
+                ("file", self.theme.text_muted)
+            };
+            paint.text_in(Rect::new(row.x + 10.0, row.y, 34.0, row.h), mark, 10.0, color, true, 34.0);
+            paint.text_in(Rect::new(row.x + 48.0, row.y, row.w - 150.0, row.h), &entry.name, 13.0, self.theme.text_normal, false, row.w - 150.0);
+            if !entry.is_dir {
+                paint.text_in(Rect::new(row.right() - 90.0, row.y, 80.0, row.h), &human_size(entry.size), 11.0, self.theme.text_muted, false, 80.0);
+            }
+            self.hit.file_rows.push((index, row));
+        }
+        paint.clip = old_clip;
     }
 
     /// Full-window image viewer (click an image attachment to open it).
@@ -1889,6 +2034,18 @@ impl WcordApp {
         }
         paint.centered_text(emoji_button.x + emoji_button.w / 2.0, emoji_button.y + 3.0, "emoji", 10.0, self.theme.text_muted, false);
         self.hit.composer_emoji = emoji_button;
+        let gif_button = Rect::new(composer.right() - 70.0, composer.bottom() - 26.0, 28.0, 20.0);
+        if hovered(self.mouse, gif_button) {
+            paint.rounded(gif_button, 5.0, self.theme.background_hover);
+        }
+        paint.centered_text(gif_button.x + gif_button.w / 2.0, gif_button.y + 3.0, "gif", 10.0, self.theme.text_muted, false);
+        self.hit.composer_gif = gif_button;
+        let file_button = Rect::new(composer.right() - 104.0, composer.bottom() - 26.0, 28.0, 20.0);
+        if hovered(self.mouse, file_button) {
+            paint.rounded(file_button, 5.0, self.theme.background_hover);
+        }
+        paint.centered_text(file_button.x + file_button.w / 2.0, file_button.y + 3.0, "file", 10.0, self.theme.text_muted, false);
+        self.hit.composer_file = file_button;
     }
 
     fn draw_members(&mut self, paint: &mut Paint, area: Rect) {

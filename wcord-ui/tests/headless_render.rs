@@ -6,9 +6,10 @@ use glam::Vec2;
 use std::sync::Arc;
 use wcord_core::discord::gateway::GatewayEvent;
 use wcord_core::discord::login::LoginEvent;
+use wcord_core::discord::model::GifResult;
 use wcord_core::discord::model::{Channel, Guild, Message};
 use wcord_core::{Config, Network};
-use wcord_ui::app::{LoginField, Screen, WcordApp};
+use wcord_ui::app::{read_dir_entries, FilePicker, GifPicker, LoginField, Screen, WcordApp};
 use yhandi_engine::ui::{TextMeasurer, UiCanvas};
 
 fn test_app() -> WcordApp {
@@ -178,6 +179,44 @@ fn emoji_picker_draws_cells() {
         assert!(rect.x >= 0.0 && rect.right() <= 1280.0, "{rect:?}");
         assert!(rect.y >= 0.0 && rect.bottom() <= 720.0, "{rect:?}");
     }
+}
+
+#[test]
+fn gif_picker_draws_results() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    app.gif_picker = Some(GifPicker {
+        query: wcord_ui::widgets::TextInput::default(),
+        results: vec![GifResult {
+            id: "1".into(),
+            title: "cat".into(),
+            src: "http://127.0.0.1:1/cat.gif".into(),
+            ..Default::default()
+        }],
+        loading: false,
+        scroll: 0.0,
+    });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(app.hit.gif_panel.w > 0.0);
+    assert_eq!(app.hit.gif_cells.len(), 1, "one GIF cell");
+    assert!(all_text(&canvas).contains("search GIFs"), "search field drawn");
+}
+
+#[test]
+fn file_picker_lists_a_directory() {
+    let dir = std::env::temp_dir().join(format!("wcord-picker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), b"hi").unwrap();
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    app.file_picker = Some(FilePicker { dir: dir.clone(), entries: read_dir_entries(&dir), scroll: 0.0 });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    // ".." plus the one file.
+    assert_eq!(app.hit.file_rows.len(), 2);
+    assert!(all_text(&canvas).contains("note.txt"));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

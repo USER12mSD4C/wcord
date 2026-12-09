@@ -387,6 +387,22 @@ pub struct Reaction {
     pub emoji: ReactionEmoji,
 }
 
+/// One result from Discord's GIF proxy.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GifResult {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    /// Animated GIF URL; also what is sent as the message content.
+    #[serde(default)]
+    pub src: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Message {
     #[serde(with = "snowflake")]

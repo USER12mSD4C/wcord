@@ -29,6 +29,8 @@ pub enum RestRequest {
     RemoveReaction { channel_id: Snowflake, message_id: Snowflake, emoji: String },
     CreateThreadFromMessage { channel_id: Snowflake, message_id: Snowflake, name: String },
     JoinThread { thread_id: Snowflake },
+    /// Search (or trend, with an empty query) using Discord's GIF proxy.
+    SearchGifs { query: String },
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +46,7 @@ pub enum RestOutcome {
     Acked,
     /// Request succeeded and has nothing to report (reactions, join, ...).
     Done,
+    Gifs(Vec<GifResult>),
     Error { status: Option<u16>, message: String, retry_after: Option<f64> },
 }
 
@@ -128,6 +131,7 @@ impl RestRequest {
             RestRequest::DeleteMessage { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } => "POST",
             RestRequest::JoinThread { .. } => "PUT",
+            RestRequest::SearchGifs { .. } => "GET",
             RestRequest::AddReaction { .. } => "PUT",
             RestRequest::RemoveReaction { .. } => "DELETE",
             RestRequest::SendTyping { .. } | RestRequest::AckMessage { .. } => "POST",
@@ -171,6 +175,17 @@ impl RestRequest {
             RestRequest::JoinThread { thread_id } => {
                 format!("{api_base}/channels/{thread_id}/thread-members/@me")
             }
+            RestRequest::SearchGifs { query } => {
+                let query = query.trim();
+                if query.is_empty() {
+                    format!("{api_base}/gifs/trending?provider=tenor&media_format=gif&limit=20")
+                } else {
+                    format!(
+                        "{api_base}/gifs/search?q={}&provider=tenor&media_format=gif&limit=20",
+                        percent_encode(query)
+                    )
+                }
+            }
         }
     }
 
@@ -197,6 +212,7 @@ impl RestRequest {
             RestRequest::JoinThread { thread_id } => {
                 format!("PUT /channels/{thread_id}/thread-members")
             }
+            RestRequest::SearchGifs { .. } => "GET /gifs".into(),
         }
     }
 
@@ -319,6 +335,19 @@ fn build_multipart(
     Ok(out)
 }
 
+/// Percent-encode a query value (RFC 3986, spaces as `+`).
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 fn encode_emoji(emoji: &str) -> String {
     let mut out = String::with_capacity(emoji.len() * 3);
     for byte in emoji.as_bytes() {
@@ -379,6 +408,18 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::AddReaction { .. }
         | RestRequest::RemoveReaction { .. }
         | RestRequest::JoinThread { .. } => RestOutcome::Done,
+        RestRequest::SearchGifs { .. } => {
+            // Search returns an array; trending wraps it in an object.
+            let list = match value {
+                Value::Array(list) => Value::Array(list),
+                Value::Object(mut object) => object.remove("gifs").unwrap_or(Value::Array(Vec::new())),
+                _ => Value::Array(Vec::new()),
+            };
+            match serde_json::from_value::<Vec<GifResult>>(list) {
+                Ok(gifs) => RestOutcome::Gifs(gifs),
+                Err(e) => RestOutcome::Error { status: None, message: format!("bad gif payload: {e}"), retry_after: None },
+            }
+        }
     }
 }
 
@@ -569,6 +610,22 @@ mod tests {
         assert_eq!(join.method(), "PUT");
         assert_eq!(join.path("https://x/api"), "https://x/api/channels/21/thread-members/@me");
         assert!(matches!(join.body(), RequestBody::None));
+    }
+
+    #[test]
+    fn gif_search_paths() {
+        let search = RestRequest::SearchGifs { query: "cat dog".into() };
+        assert_eq!(search.method(), "GET");
+        assert_eq!(
+            search.path("https://x/api"),
+            "https://x/api/gifs/search?q=cat+dog&provider=tenor&media_format=gif&limit=20"
+        );
+        assert!(matches!(search.body(), RequestBody::None));
+        let trending = RestRequest::SearchGifs { query: String::new() };
+        assert_eq!(
+            trending.path("https://x/api"),
+            "https://x/api/gifs/trending?provider=tenor&media_format=gif&limit=20"
+        );
     }
 
     #[test]
