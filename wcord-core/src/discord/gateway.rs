@@ -97,6 +97,8 @@ pub enum GatewayEvent {
     GuildMemberAdd { guild_id: Snowflake, member: Member },
     GuildMemberRemove { guild_id: Snowflake, user: User },
     GuildMemberUpdate { guild_id: Snowflake, member: Member },
+    RelationshipAdd(Box<Relationship>),
+    RelationshipRemove { user_id: Snowflake },
     ReadySupplemental { guilds: Vec<SupplementalGuild> },
     VoiceState(Box<VoiceState>),
     VoiceServerUpdate { guild_id: Option<Snowflake>, token: String, endpoint: Option<String> },
@@ -582,6 +584,15 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
                         emit(GatewayEvent::ChannelCreate(Box::new(channel)));
                     }
                 }
+            }
+            return;
+        }
+        "RELATIONSHIP_ADD" => serde_json::from_value::<Relationship>(d)
+            .map(|r| GatewayEvent::RelationshipAdd(Box::new(r))),
+        "RELATIONSHIP_REMOVE" => {
+            let user_id = d.get("id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let Some(user_id) = user_id {
+                emit(GatewayEvent::RelationshipRemove { user_id });
             }
             return;
         }

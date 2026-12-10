@@ -33,6 +33,14 @@ pub enum RestRequest {
     SearchGifs { query: String },
     /// Friend list, pending requests and blocked users.
     FetchRelationships,
+    /// Send a friend request, or accept an incoming one.
+    AddFriend { user_id: Snowflake },
+    /// Send a friend request by username.
+    AddFriendByName { username: String },
+    /// Remove a friend, cancel an outgoing request or ignore an incoming one.
+    RemoveRelationship { user_id: Snowflake },
+    /// Block a user.
+    BlockUser { user_id: Snowflake },
     /// Full profile of a user (bio, banner, mutual servers, guild member).
     FetchUserProfile { user_id: Snowflake },
 }
@@ -141,6 +149,9 @@ impl RestRequest {
             | RestRequest::FetchRelationships
             | RestRequest::FetchUserProfile { .. } => "GET",
             RestRequest::AddReaction { .. } => "PUT",
+            RestRequest::AddFriend { .. } | RestRequest::BlockUser { .. } => "PUT",
+            RestRequest::AddFriendByName { .. } => "POST",
+            RestRequest::RemoveRelationship { .. } => "DELETE",
             RestRequest::RemoveReaction { .. } => "DELETE",
             RestRequest::SendTyping { .. } | RestRequest::AckMessage { .. } => "POST",
             RestRequest::CreateDm { .. } => "POST",
@@ -183,7 +194,12 @@ impl RestRequest {
             RestRequest::JoinThread { thread_id } => {
                 format!("{api_base}/channels/{thread_id}/thread-members/@me")
             }
-            RestRequest::FetchRelationships => format!("{api_base}/users/@me/relationships"),
+            RestRequest::FetchRelationships | RestRequest::AddFriendByName { .. } => {
+                format!("{api_base}/users/@me/relationships")
+            }
+            RestRequest::AddFriend { user_id }
+            | RestRequest::RemoveRelationship { user_id }
+            | RestRequest::BlockUser { user_id } => format!("{api_base}/users/@me/relationships/{user_id}"),
             RestRequest::FetchUserProfile { user_id } => {
                 format!("{api_base}/users/{user_id}/profile?with_mutual_guilds=true")
             }
@@ -226,6 +242,10 @@ impl RestRequest {
             }
             RestRequest::SearchGifs { .. } => "GET /gifs".into(),
             RestRequest::FetchRelationships => "GET /users/@me/relationships".into(),
+            RestRequest::AddFriend { .. }
+            | RestRequest::AddFriendByName { .. }
+            | RestRequest::BlockUser { .. }
+            | RestRequest::RemoveRelationship { .. } => format!("{} /users/@me/relationships", self.method()),
             RestRequest::FetchUserProfile { .. } => "GET /users/@me/profile".into(),
         }
     }
@@ -247,6 +267,9 @@ impl RestRequest {
                 RequestBody::Json(json!({ "recipient_id": recipient_id.to_string() }))
             }
             RestRequest::AckMessage { .. } => RequestBody::Json(json!({ "token": null })),
+            RestRequest::AddFriend { .. } => RequestBody::Json(json!({ "type": RELATIONSHIP_FRIEND })),
+            RestRequest::BlockUser { .. } => RequestBody::Json(json!({ "type": RELATIONSHIP_BLOCKED })),
+            RestRequest::AddFriendByName { username } => RequestBody::Json(json!({ "username": username })),
             RestRequest::CreateThreadFromMessage { name, .. } => {
                 RequestBody::Json(json!({ "name": name, "auto_archive_duration": 1440 }))
             }
@@ -421,7 +444,11 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::AckMessage { .. } => RestOutcome::Acked,
         RestRequest::AddReaction { .. }
         | RestRequest::RemoveReaction { .. }
-        | RestRequest::JoinThread { .. } => RestOutcome::Done,
+        | RestRequest::JoinThread { .. }
+        | RestRequest::AddFriend { .. }
+        | RestRequest::AddFriendByName { .. }
+        | RestRequest::RemoveRelationship { .. }
+        | RestRequest::BlockUser { .. } => RestOutcome::Done,
         RestRequest::FetchRelationships => match serde_json::from_value::<Vec<Relationship>>(value) {
             Ok(relationships) => RestOutcome::Relationships(relationships),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad relationships payload: {e}"), retry_after: None },
@@ -494,6 +521,10 @@ fn execute(
                         RestRequest::AckMessage { .. } => RestOutcome::Acked,
                         RestRequest::AddReaction { .. } | RestRequest::RemoveReaction { .. } => RestOutcome::Acked,
                         RestRequest::JoinThread { .. } => RestOutcome::Acked,
+                        RestRequest::AddFriend { .. }
+                        | RestRequest::AddFriendByName { .. }
+                        | RestRequest::RemoveRelationship { .. }
+                        | RestRequest::BlockUser { .. } => RestOutcome::Done,
                         _ => RestOutcome::Error { status: Some(204), message: "empty response".into(), retry_after: None },
                     };
                 }
@@ -632,6 +663,40 @@ mod tests {
         assert_eq!(join.method(), "PUT");
         assert_eq!(join.path("https://x/api"), "https://x/api/channels/21/thread-members/@me");
         assert!(matches!(join.body(), RequestBody::None));
+    }
+
+    #[test]
+    fn relationship_requests_use_the_right_verbs_paths_and_bodies() {
+        let add = RestRequest::AddFriend { user_id: 42 };
+        assert_eq!(add.method(), "PUT");
+        assert_eq!(add.path("https://x/api"), "https://x/api/users/@me/relationships/42");
+        match add.body() {
+            RequestBody::Json(body) => assert_eq!(body["type"], 1),
+            _ => panic!("expected a JSON body"),
+        }
+
+        let accept = RestRequest::AddFriend { user_id: 7 };
+        assert_eq!(accept.rate_key(), add.rate_key());
+
+        let block = RestRequest::BlockUser { user_id: 42 };
+        assert_eq!(block.method(), "PUT");
+        match block.body() {
+            RequestBody::Json(body) => assert_eq!(body["type"], 2),
+            _ => panic!("expected a JSON body"),
+        }
+
+        let remove = RestRequest::RemoveRelationship { user_id: 42 };
+        assert_eq!(remove.method(), "DELETE");
+        assert_eq!(remove.path("https://x/api"), "https://x/api/users/@me/relationships/42");
+        assert!(matches!(remove.body(), RequestBody::None));
+
+        let by_name = RestRequest::AddFriendByName { username: "alice".into() };
+        assert_eq!(by_name.method(), "POST");
+        assert_eq!(by_name.path("https://x/api"), "https://x/api/users/@me/relationships");
+        match by_name.body() {
+            RequestBody::Json(body) => assert_eq!(body["username"], "alice"),
+            _ => panic!("expected a JSON body"),
+        }
     }
 
     #[test]

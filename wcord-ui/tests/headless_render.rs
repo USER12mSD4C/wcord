@@ -9,7 +9,7 @@ use wcord_core::discord::login::LoginEvent;
 use wcord_core::discord::model::GifResult;
 use wcord_core::discord::model::{Channel, Guild, Message};
 use wcord_core::{Config, Network};
-use wcord_ui::app::{read_dir_entries, FilePicker, GifPicker, LoginField, Screen, WcordApp};
+use wcord_ui::app::{GifPicker, LoginField, Screen, WcordApp};
 use yhandi_engine::ui::{TextMeasurer, UiCanvas};
 
 fn test_app() -> WcordApp {
@@ -197,6 +197,27 @@ fn friends_view_and_profile_panel_draw() {
     assert!(text.contains("Friends"), "{text}");
     assert!(text.contains("alice"), "{text}");
     assert!(!app.hit.friend_rows.is_empty(), "friend row clickable");
+    assert!(
+        app.hit.friend_actions.iter().any(|(_, action, _)| *action == wcord_ui::app::FriendAction::Remove),
+        "friend rows offer Remove"
+    );
+
+    // An incoming request offers Accept and Ignore, and acting on it queues a
+    // relationship request.
+    app.relationships = vec![serde_json::from_value(serde_json::json!({
+        "id": "2", "type": 3, "user": {"id": "2", "username": "bob"}
+    }))
+    .unwrap()];
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let labels: Vec<_> = app.hit.friend_actions.iter().map(|(_, action, _)| *action).collect();
+    assert!(labels.contains(&wcord_ui::app::FriendAction::Accept), "{labels:?}");
+    assert!(labels.contains(&wcord_ui::app::FriendAction::Ignore), "{labels:?}");
+    app.friend_action(2, wcord_ui::app::FriendAction::Accept);
+    assert!(
+        app.pending.values().any(|pending| matches!(pending, wcord_ui::app::Pending::FriendAction { .. })),
+        "accept queued a REST request"
+    );
 
     app.friends_open = false;
     app.profile = Some(wcord_ui::app::ProfileView {
@@ -268,19 +289,21 @@ fn gif_picker_draws_results() {
 }
 
 #[test]
-fn file_picker_lists_a_directory() {
-    let dir = std::env::temp_dir().join(format!("wcord-picker-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("note.txt"), b"hi").unwrap();
+fn overlays_use_a_higher_layer_than_chat_text() {
     let mut app = test_app();
     app.screen = Screen::Main;
-    app.file_picker = Some(FilePicker { dir: dir.clone(), entries: read_dir_entries(&dir), scroll: 0.0 });
+    seed_chat(&mut app);
+    app.viewer = Some(wcord_ui::app::ViewerImage {
+        id: 1234,
+        url: "http://127.0.0.1:1/image.png".into(),
+        filename: "cat.png".into(),
+    });
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
-    // ".." plus the one file.
-    assert_eq!(app.hit.file_rows.len(), 2);
-    assert!(all_text(&canvas).contains("note.txt"));
-    std::fs::remove_dir_all(&dir).ok();
+    // Chat text stays on layer 0; the viewer draws shapes and text on top.
+    assert!(canvas.texts.iter().any(|t| t.layer == 0.0));
+    assert!(canvas.texts.iter().any(|t| t.layer == 1.0));
+    assert!(canvas.primitives.iter().any(|p| p.layer == 1.0));
 }
 
 #[test]

@@ -97,41 +97,6 @@ pub struct ProfileView {
 }
 
 /// One row of the in-app file browser.
-#[derive(Debug, Clone)]
-pub struct FileEntry {
-    pub path: PathBuf,
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
-}
-
-/// In-app file browser for attaching files (no native dialog needed).
-#[derive(Debug, Clone)]
-pub struct FilePicker {
-    pub dir: PathBuf,
-    pub entries: Vec<FileEntry>,
-    pub scroll: f32,
-}
-
-/// Directory contents, folders first, hidden files skipped.
-pub fn read_dir_entries(dir: &std::path::Path) -> Vec<FileEntry> {
-    let mut entries = Vec::new();
-    let Ok(read) = std::fs::read_dir(dir) else { return entries };
-    for entry in read.flatten().take(1000) {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let meta = entry.metadata().ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        entries.push(FileEntry { path, name, is_dir, size });
-    }
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    entries
-}
-
 /// GIF search popover, backed by Discord's GIF proxy.
 #[derive(Debug, Clone, Default)]
 pub struct GifPicker {
@@ -174,9 +139,21 @@ pub enum Pending {
     Gifs,
     JoinThread { thread_id: Snowflake },
     Relationships,
+    FriendAction { action: FriendAction },
     Profile { user_id: Snowflake },
     Ack,
     Reaction,
+}
+
+/// What a button on a friend-list entry does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendAction {
+    Accept,
+    Ignore,
+    Cancel,
+    Remove,
+    Block,
+    Unblock,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -236,11 +213,9 @@ pub struct Hitboxes {
     pub voice_deaf: Rect,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
+    pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_message: Rect,
-    pub file_rows: Vec<(usize, Rect)>,
-    pub file_close: Rect,
-    pub file_panel: Rect,
     pub composer: Rect,
     pub login_retry: Rect,
     pub login_cancel: Rect,
@@ -302,7 +277,6 @@ pub struct WcordApp {
     pub viewer: Option<ViewerImage>,
     pub emoji_picker: Option<EmojiPicker>,
     pub gif_picker: Option<GifPicker>,
-    pub file_picker: Option<FilePicker>,
     /// Voice channel we are connected to (None when not in voice).
     pub voice_channel: Option<Snowflake>,
     pub voice_guild: Option<Snowflake>,
@@ -411,7 +385,6 @@ impl WcordApp {
             viewer: None,
             emoji_picker: None,
             gif_picker: None,
-            file_picker: None,
             voice_channel: None,
             voice_guild: None,
             voice_session_id: None,
@@ -904,6 +877,13 @@ impl WcordApp {
                     self.auto_selected = false;
                 }
             }
+            GatewayEvent::RelationshipAdd(relationship) => {
+                self.relationships.retain(|r| r.id != relationship.id);
+                self.relationships.push((**relationship).clone());
+            }
+            GatewayEvent::RelationshipRemove { user_id } => {
+                self.relationships.retain(|r| r.id != *user_id);
+            }
             GatewayEvent::Fatal { code, reason } => {
                 self.screen = Screen::Login;
                 self.login_error = Some(match code {
@@ -968,7 +948,14 @@ impl WcordApp {
             RestOutcome::MessageDeleted { channel_id, message_id } => {
                 self.state.remove_message(channel_id, message_id);
             }
-            RestOutcome::Typing | RestOutcome::Acked | RestOutcome::Done => {}
+            RestOutcome::Typing | RestOutcome::Acked => {}
+            RestOutcome::Done => {
+                if let Pending::FriendAction { .. } = pending {
+                    // The action went through; re-read the list so the entry
+                    // moves to its new section.
+                    self.request(Pending::Relationships, RestRequest::FetchRelationships);
+                }
+            }
             RestOutcome::Relationships(relationships) => {
                 self.relationships = relationships;
             }
@@ -1344,33 +1331,23 @@ impl WcordApp {
         self.request(Pending::CreateDm { recipient_id: user_id }, RestRequest::CreateDm { recipient_id: user_id });
     }
 
-    /// Open the in-app file browser.
-    pub fn open_file_picker(&mut self) {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        let pictures = home.join("Pictures");
-        let dir = if pictures.is_dir() { pictures } else { home };
-        self.file_picker = Some(FilePicker { entries: read_dir_entries(&dir), dir, scroll: 0.0 });
-        self.dirty = true;
-    }
-
-    /// Browse into a directory (or its parent with `..`).
-    pub fn browse_dir(&mut self, dir: PathBuf) {
-        if let Some(picker) = &mut self.file_picker {
-            picker.entries = read_dir_entries(&dir);
-            picker.dir = dir;
-            picker.scroll = 0.0;
+    /// Open the system file chooser and attach what the user picks.
+    pub fn pick_files(&mut self) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                dialog = dialog.set_directory(pictures);
+            }
         }
-        self.dirty = true;
-    }
-
-    /// Attach a file chosen in the browser.
-    pub fn attach_file(&mut self, path: PathBuf) {
-        if self.attachments.len() < 5 {
+        let Some(files) = dialog.pick_files() else { return };
+        for path in files {
+            if self.attachments.len() >= 5 {
+                self.toast_text("at most 5 attachments per message");
+                break;
+            }
             self.attachments.push(path);
-        } else {
-            self.toast_text("at most 5 attachments per message");
         }
-        self.file_picker = None;
         self.dirty = true;
     }
 
@@ -1381,6 +1358,28 @@ impl WcordApp {
         self.friends_open = true;
         self.active_channel = None;
         self.request(Pending::Relationships, RestRequest::FetchRelationships);
+        self.dirty = true;
+    }
+
+    /// Run a friend-list action against Discord.
+    pub fn friend_action(&mut self, user_id: Snowflake, action: FriendAction) {
+        let request = match action {
+            FriendAction::Accept => RestRequest::AddFriend { user_id },
+            FriendAction::Block => RestRequest::BlockUser { user_id },
+            FriendAction::Ignore
+            | FriendAction::Cancel
+            | FriendAction::Remove
+            | FriendAction::Unblock => RestRequest::RemoveRelationship { user_id },
+        };
+        self.request(Pending::FriendAction { action }, request);
+        self.toast_text(match action {
+            FriendAction::Accept => "friend request accepted",
+            FriendAction::Ignore => "friend request ignored",
+            FriendAction::Cancel => "friend request cancelled",
+            FriendAction::Remove => "friend removed",
+            FriendAction::Block => "user blocked",
+            FriendAction::Unblock => "user unblocked",
+        });
         self.dirty = true;
     }
 

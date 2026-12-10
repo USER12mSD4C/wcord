@@ -624,7 +624,10 @@ impl ClientState {
                 }
             }
             // Voice state is tracked by the UI, not the message state.
-            GatewayEvent::VoiceState(_) | GatewayEvent::VoiceServerUpdate { .. } => {}
+            GatewayEvent::VoiceState(_)
+            | GatewayEvent::VoiceServerUpdate { .. }
+            | GatewayEvent::RelationshipAdd(_)
+            | GatewayEvent::RelationshipRemove { .. } => {}
             GatewayEvent::ReadySupplemental { guilds } => {
                 for guild in guilds {
                     for presence in &guild.presences {

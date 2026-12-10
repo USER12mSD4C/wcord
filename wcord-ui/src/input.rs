@@ -128,13 +128,6 @@ impl WcordApp {
             }
             return;
         }
-        if self.file_picker.is_some() {
-            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
-                self.file_picker = None;
-                self.dirty = true;
-            }
-            return;
-        }
         if self.gif_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.gif_picker = None,
@@ -446,29 +439,6 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
-        if self.file_picker.is_some() {
-            if self.hit.file_close.contains(position) {
-                self.file_picker = None;
-            } else if let Some((index, _)) = self.hit.file_rows.iter().find(|(_, rect)| rect.contains(position)) {
-                let index = *index;
-                let dir = self.file_picker.as_ref().map(|picker| picker.dir.clone()).unwrap_or_default();
-                if index == usize::MAX {
-                    if let Some(parent) = dir.parent() {
-                        self.browse_dir(parent.to_path_buf());
-                    }
-                } else if let Some(entry) = self.file_picker.as_ref().and_then(|picker| picker.entries.get(index)).cloned() {
-                    if entry.is_dir {
-                        self.browse_dir(entry.path);
-                    } else {
-                        self.attach_file(entry.path);
-                    }
-                }
-            } else if !self.hit.file_panel.contains(position) {
-                self.file_picker = None;
-            }
-            self.dirty = true;
-            return;
-        }
         if self.gif_picker.is_some() {
             if let Some((url, _)) = self.hit.gif_cells.iter().find(|(_, rect)| rect.contains(position)) {
                 let url = url.clone();
@@ -484,7 +454,7 @@ impl WcordApp {
             return;
         }
         if self.hit.composer_file.contains(position) {
-            self.open_file_picker();
+            self.pick_files();
             return;
         }
         if self.hit.composer_emoji.contains(position) {
@@ -641,6 +611,11 @@ impl WcordApp {
             self.open_friends();
             return;
         }
+        if let Some((user, action, _)) = self.hit.friend_actions.iter().find(|(_, _, rect)| rect.contains(position)) {
+            let (user, action) = (*user, *action);
+            self.friend_action(user, action);
+            return;
+        }
         if let Some((user, _)) = self.hit.friend_rows.iter().find(|(_, rect)| rect.contains(position)) {
             let user = *user;
             self.open_dm(user);
@@ -699,11 +674,6 @@ impl WcordApp {
     }
 
     fn on_scroll(&mut self, amount: f32) {
-        if let Some(picker) = &mut self.file_picker {
-            picker.scroll = (picker.scroll - amount).max(0.0);
-            self.dirty = true;
-            return;
-        }
         if let Some(picker) = &mut self.gif_picker {
             picker.scroll = (picker.scroll - amount).max(0.0);
             self.dirty = true;

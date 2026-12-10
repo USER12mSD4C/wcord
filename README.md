@@ -83,7 +83,8 @@ Notes:
 - Composer with wrapping, cursor editing, clipboard (text and images),
   reply and edit modes, optimistic sends with nonce de-duplication, and
   drag-and-drop file uploads with a full-window drop overlay (multipart REST,
-  up to 5 files per message).
+  up to 5 files per message). The attach button opens the system file
+  chooser.
 - Emoji picker: insert into the composer, or react to any message (images
   included) from the hover action bar.
 - Inline image attachments open in a full-window viewer (click to open,
@@ -92,7 +93,8 @@ Notes:
   profile (banner, roles, bio, mutual servers, member since) with a Message
   button that opens the DM.
 - Friends list (Friends button in the DM sidebar): friends, incoming and
-  outgoing requests, blocked users, with live status.
+  outgoing requests, blocked users, with live status and management actions
+  (accept, ignore, cancel, remove, block, unblock).
 - Sidebar user panel with avatar, name, status and the settings button.
 - Threads: nested under their parent channel, auto-joined when opened, and
   created from any message with the hover "thread" button.

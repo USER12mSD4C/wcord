@@ -2,7 +2,7 @@
 //! exposes raw primitives), which keeps scrolling and clipping exact and
 //! avoids a retain-mode widget tree.
 
-use crate::app::{now_millis, Hitboxes, LoginField, LoginMode, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
+use crate::app::{now_millis, FriendAction, Hitboxes, LoginField, LoginMode, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
 use crate::theme::{Color, Theme};
 use crate::widgets::{
     display_text, message_date, message_time, mix, qr_layout, role_color, text_width,
@@ -32,11 +32,14 @@ pub struct Paint<'a> {
     pub text_enabled: bool,
     /// Optional rectangle that primitives and text are clipped against.
     pub clip: Option<Rect>,
+    /// Draw order for this paint context. Overlays use a higher layer so
+    /// their shapes cover text from the screen below.
+    pub layer: f32,
 }
 
 impl<'a> Paint<'a> {
     pub fn new(canvas: &'a mut UiCanvas) -> Self {
-        Self { canvas, text_enabled: true, clip: None }
+        Self { canvas, text_enabled: true, clip: None, layer: 0.0 }
     }
 
     fn clipped(&self, rect: Rect) -> Option<Rect> {
@@ -74,7 +77,7 @@ impl<'a> Paint<'a> {
             border_radius: radius,
             border_thickness: 0.0,
             shadow_blur: 0.0,
-            _pad0: 0.0,
+            layer: self.layer,
             shadow_offset: Vec2::ZERO,
             primitive_type: 0,
             texture_index: -1,
@@ -94,7 +97,7 @@ impl<'a> Paint<'a> {
             border_radius: radius,
             border_thickness: thickness,
             shadow_blur: 0.0,
-            _pad0: 0.0,
+            layer: self.layer,
             shadow_offset: Vec2::ZERO,
             primitive_type: 0,
             texture_index: -1,
@@ -136,6 +139,7 @@ impl<'a> Paint<'a> {
             size,
             font_type: if mono { FontType::Monospace } else { FontType::SansSerif },
             disturbed: false,
+            layer: self.layer,
         });
     }
 
@@ -196,7 +200,7 @@ impl<'a> Paint<'a> {
             border_radius: radius.min(visible.w.min(visible.h) / 2.0),
             border_thickness: 0.0,
             shadow_blur: 0.0,
-            _pad0: 0.0,
+            layer: self.layer,
             shadow_offset: Vec2::ZERO,
             primitive_type: 2,
             texture_index: id as i32,
@@ -658,7 +662,9 @@ impl WcordApp {
                     paint.text_enabled = false;
                     self.draw_main(&mut paint, screen);
                     paint.text_enabled = true;
+                    paint.layer = 1.0;
                     self.draw_search(&mut paint, screen);
+                    paint.layer = 0.0;
                 } else {
                     self.draw_main(&mut paint, screen);
                 }
@@ -669,14 +675,17 @@ impl WcordApp {
                 paint.text_enabled = false;
                 self.draw_main(&mut paint, screen);
                 paint.text_enabled = true;
+                paint.layer = 1.0;
                 self.draw_settings(&mut paint, screen);
+                paint.layer = 0.0;
             }
         }
+        paint.layer = 1.0;
         self.draw_toast(&mut paint, screen);
         self.draw_emoji_picker(&mut paint, screen);
         self.draw_gif_picker(&mut paint, screen);
-        self.draw_file_picker(&mut paint, screen);
         self.draw_viewer(&mut paint, screen);
+        paint.layer = 2.0;
         self.draw_drop_overlay(&mut paint, screen);
     }
 
@@ -806,63 +815,6 @@ impl WcordApp {
                 paint.centered_text(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0 - 6.0, "loading", 10.0, self.theme.text_muted, false);
             }
             self.hit.gif_cells.push((gif.src.clone(), rect));
-        }
-        paint.clip = old_clip;
-    }
-
-    /// In-app file browser for attachments.
-    fn draw_file_picker(&mut self, paint: &mut Paint, screen: Rect) {
-        let Some(picker) = self.file_picker.clone() else { return };
-        let width = 560.0f32.min(screen.w - 40.0);
-        let height = 460.0f32.min(screen.h - 80.0);
-        let panel = Rect::new(screen.x + (screen.w - width) / 2.0, screen.y + (screen.h - height) / 2.0, width, height);
-        paint.rect(screen, [0.0, 0.0, 0.0, 0.45]);
-        paint.rounded(panel, 10.0, self.theme.background_tertiary);
-        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
-        self.hit.file_panel = panel;
-
-        paint.text_in(Rect::new(panel.x + 14.0, panel.y + 8.0, panel.w - 64.0, 28.0), &picker.dir.display().to_string(), 13.0, self.theme.text_bright, false, panel.w - 64.0);
-        let close = Rect::new(panel.right() - 36.0, panel.y + 10.0, 26.0, 24.0);
-        if hovered(self.mouse, close) {
-            paint.rounded(close, 5.0, self.theme.background_hover);
-        }
-        paint.centered_text(close.x + close.w / 2.0, close.y + 4.0, "x", 13.0, self.theme.text_normal, false);
-        self.hit.file_close = close;
-
-        let list = Rect::new(panel.x + 10.0, panel.y + 44.0, panel.w - 20.0, panel.h - 56.0);
-        let old_clip = paint.clip;
-        paint.clip = Some(list);
-        let row_h = 30.0;
-        let mut y = list.y - picker.scroll;
-        let up = Rect::new(list.x, y, list.w, row_h);
-        if hovered(self.mouse, up) {
-            paint.rounded(up, 5.0, self.theme.background_hover);
-        }
-        paint.text_in(Rect::new(up.x + 10.0, up.y, up.w - 20.0, up.h), "..", 13.0, self.theme.text_muted, false, up.w - 20.0);
-        self.hit.file_rows.push((usize::MAX, up));
-        y += row_h;
-        for (index, entry) in picker.entries.iter().enumerate() {
-            let row = Rect::new(list.x, y, list.w, row_h);
-            y += row_h;
-            if row.bottom() < list.y || row.y > list.bottom() {
-                continue;
-            }
-            if hovered(self.mouse, row) {
-                paint.rounded(row, 5.0, self.theme.background_hover);
-            }
-            let (mark, color) = if entry.is_dir {
-                ("dir", self.theme.text_link)
-            } else if crate::media::image_attachment(&entry.name, None) {
-                ("img", self.theme.success)
-            } else {
-                ("file", self.theme.text_muted)
-            };
-            paint.text_in(Rect::new(row.x + 10.0, row.y, 34.0, row.h), mark, 10.0, color, true, 34.0);
-            paint.text_in(Rect::new(row.x + 48.0, row.y, row.w - 150.0, row.h), &entry.name, 13.0, self.theme.text_normal, false, row.w - 150.0);
-            if !entry.is_dir {
-                paint.text_in(Rect::new(row.right() - 90.0, row.y, 80.0, row.h), &human_size(entry.size), 11.0, self.theme.text_muted, false, 80.0);
-            }
-            self.hit.file_rows.push((index, row));
         }
         paint.clip = old_clip;
     }
@@ -2085,7 +2037,10 @@ impl WcordApp {
 
     fn draw_members(&mut self, paint: &mut Paint, area: Rect) {
         if self.profile.is_some() {
+            let old_layer = paint.layer;
+            paint.layer = 1.0;
             self.draw_profile(paint, area);
+            paint.layer = old_layer;
             return;
         }
         let Some(guild_id) = self.active_guild else { return };
@@ -2213,6 +2168,29 @@ impl WcordApp {
                     _ => self.state.status_of(user.id),
                 };
                 paint.text_in(Rect::new(rect.x + 52.0, rect.y + 22.0, rect.w - 70.0, 18.0), &subtitle, 11.0, self.theme.text_muted, false, rect.w - 70.0);
+                let actions: &[(&str, FriendAction)] = match kind {
+                    RELATIONSHIP_INCOMING => &[("Accept", FriendAction::Accept), ("Ignore", FriendAction::Ignore)],
+                    RELATIONSHIP_OUTGOING => &[("Cancel", FriendAction::Cancel)],
+                    RELATIONSHIP_BLOCKED => &[("Unblock", FriendAction::Unblock)],
+                    _ => &[("Remove", FriendAction::Remove), ("Block", FriendAction::Block)],
+                };
+                let mut x = rect.right() - 8.0;
+                for (label, action) in actions.iter().rev() {
+                    let width = text_width(label, 10.0, false) + 16.0;
+                    x -= width;
+                    let button = Rect::new(x, rect.y + 12.0, width, 20.0);
+                    let color = match action {
+                        FriendAction::Accept => self.theme.success,
+                        FriendAction::Block | FriendAction::Remove => self.theme.danger,
+                        FriendAction::Unblock => self.theme.warning,
+                        _ => self.theme.text_muted,
+                    };
+                    let alpha = if hovered(self.mouse, button) { 0.45 } else { 0.22 };
+                    paint.rounded(button, 5.0, with_alpha(color, alpha));
+                    paint.text_in(button, label, 10.0, color, false, width);
+                    self.hit.friend_actions.push((user.id, *action, button));
+                    x -= 4.0;
+                }
                 self.hit.friend_rows.push((user.id, rect));
             }
             y += 8.0;

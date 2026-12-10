@@ -715,6 +715,93 @@ mod tests {
         }
     }
 
+    /// Joins a real voice channel with a live account and checks the voice
+    /// gateway handshake. Requires WCORD_TOKEN, WCORD_VOICE_GUILD and
+    /// WCORD_VOICE_CHANNEL; it mutes and deafens so no audio is captured or
+    /// played, and leaves the channel at the end.
+    #[test]
+    #[ignore = "joins a real voice channel with a live account"]
+    fn live_voice_handshake() {
+        use crate::discord::gateway::{GatewayEvent, DEFAULT_GATEWAY_URL, DEFAULT_USER_INTENTS};
+        use crate::discord::rest::API_BASE;
+        use crate::network::{NetMsg, Network};
+        use std::sync::Arc;
+
+        let token = std::env::var("WCORD_TOKEN").expect("WCORD_TOKEN");
+        let guild: u64 = std::env::var("WCORD_VOICE_GUILD").expect("WCORD_VOICE_GUILD").parse().unwrap();
+        let channel: u64 = std::env::var("WCORD_VOICE_CHANNEL").expect("WCORD_VOICE_CHANNEL").parse().unwrap();
+
+        let network = Network::spawn(Arc::new(|| {}), DEFAULT_GATEWAY_URL.to_string(), API_BASE.to_string(), Some(DEFAULT_USER_INTENTS));
+        network.start(&token, "online");
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut session_id = None;
+        let mut user_id = None;
+        while Instant::now() < deadline {
+            for message in network.drain() {
+                if let NetMsg::Gateway(GatewayEvent::Ready(ready)) = message {
+                    user_id = Some(ready.user.id);
+                    session_id = Some(ready.session_id.clone());
+                }
+            }
+            if session_id.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (user_id, _session_id) = (user_id.expect("READY"), session_id.expect("READY session"));
+        eprintln!("ready: user {user_id}");
+
+        network.voice_state(Some(guild), Some(channel), true, true);
+        let mut voice_session_id = None;
+        let mut server = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && (voice_session_id.is_none() || server.is_none()) {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Gateway(GatewayEvent::VoiceState(voice)) if voice.user_id == user_id => {
+                        eprintln!("voice state: session {} channel {:?}", voice.session_id, voice.channel_id);
+                        voice_session_id = Some(voice.session_id.clone());
+                    }
+                    NetMsg::Gateway(GatewayEvent::VoiceServerUpdate { guild_id, token, endpoint }) => {
+                        eprintln!("voice server: guild {guild_id:?} endpoint {endpoint:?}");
+                        server = Some((endpoint.unwrap_or_default(), token));
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (endpoint, voice_token) = server.expect("VOICE_SERVER_UPDATE");
+        let voice_session_id = voice_session_id.expect("VOICE_STATE_UPDATE");
+        network.voice_connect(Some(guild), user_id, &voice_session_id, &endpoint, &voice_token);
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut connected = false;
+        while Instant::now() < deadline {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Voice(VoiceEvent::Connected { ssrc }) => {
+                        eprintln!("voice connected, ssrc {ssrc}");
+                        connected = true;
+                    }
+                    NetMsg::Voice(VoiceEvent::Error(error)) => panic!("voice error: {error}"),
+                    NetMsg::Voice(other) => eprintln!("voice event: {other:?}"),
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        network.voice_disconnect();
+        network.voice_state(Some(guild), None, true, true);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(connected, "voice handshake did not complete");
+        // Leave the channel before shutting down.
+        network.shutdown();
+    }
+
     /// Full handshake against a mock voice gateway and UDP socket.
     #[test]
     fn voice_handshake_against_mock_server() {
