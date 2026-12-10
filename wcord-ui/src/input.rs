@@ -241,6 +241,28 @@ impl WcordApp {
             return;
         }
 
+        if self.screen == Screen::Main && self.friends_open {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.friends_open = false,
+                Key::Named(NamedKey::Enter) => self.send_friend_request(),
+                Key::Named(NamedKey::Backspace) => self.friend_input.backspace(),
+                Key::Named(NamedKey::Delete) => self.friend_input.delete(),
+                Key::Named(NamedKey::ArrowLeft) => self.friend_input.left(),
+                Key::Named(NamedKey::ArrowRight) => self.friend_input.right(),
+                Key::Named(NamedKey::Home) => self.friend_input.home(),
+                Key::Named(NamedKey::End) => self.friend_input.end(),
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            self.friend_input.insert(text);
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         if self.search_open {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.close_search(),
@@ -380,6 +402,10 @@ impl WcordApp {
     fn insert_pasted_text(&mut self, text: &str) {
         if let Some(panel) = &mut self.add_server {
             panel.invite.insert(text);
+            return;
+        }
+        if self.friends_open {
+            self.friend_input.insert(text);
             return;
         }
         if self.search_open {
@@ -813,6 +839,10 @@ impl WcordApp {
         }
         if self.hit.friends_button.contains(position) {
             self.open_friends();
+            return;
+        }
+        if self.hit.friend_add_button.contains(position) {
+            self.send_friend_request();
             return;
         }
         if let Some((user, action, _)) = self.hit.friend_actions.iter().find(|(_, _, rect)| rect.contains(position)) {

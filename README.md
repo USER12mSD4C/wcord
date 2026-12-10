@@ -99,8 +99,8 @@ Notes:
   profile (banner, roles, bio, mutual servers, member since) with a Message
   button that opens the DM.
 - Friends list (Friends button in the DM sidebar): friends, incoming and
-  outgoing requests, blocked users, with live status and management actions
-  (accept, ignore, cancel, remove, block, unblock).
+  outgoing requests, blocked users, with live status, management actions
+  (accept, ignore, cancel, remove, block, unblock) and add-by-username.
 - Sidebar user panel with avatar, name, status and the settings button.
 - Threads: nested under their parent channel, auto-joined when opened, and
   created from any message with the hover "thread" button.

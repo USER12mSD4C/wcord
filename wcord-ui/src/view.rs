@@ -13,9 +13,12 @@ use wcord_core::discord::model::{GifResult, Message, Reaction, Snowflake};
 use wcord_core::state::Connection;
 use yhandi_engine::ui::{FontType, UiCanvas, UiPrimitive, UiTextCommand, UiTextSpan};
 
-const RAIL_W: f32 = 72.0;
-const SIDEBAR_W: f32 = 240.0;
-const MEMBER_W: f32 = 220.0;
+// Proportions measured from real Discord screenshots (1532x896 at 100%):
+// guild rail 64, channel sidebar 320, member list 294, header 48. Side panels
+// are fractions of the window so the proportions survive UI zoom.
+const RAIL_W: f32 = 64.0;
+const SIDEBAR_FRACTION: f32 = 0.208;
+const MEMBER_FRACTION: f32 = 0.192;
 const HEADER_H: f32 = 48.0;
 const STATUS_H: f32 = 22.0;
 const MSG_LINE_H: f32 = 19.0;
@@ -1398,12 +1401,19 @@ impl WcordApp {
     fn draw_main(&mut self, paint: &mut Paint, screen: Rect) {
         let content_h = screen.h - STATUS_H;
         let rail = Rect::new(0.0, 0.0, RAIL_W, content_h);
-        let sidebar = Rect::new(RAIL_W, 0.0, SIDEBAR_W, content_h);
+        // Keep the chat usable on narrow windows by shrinking the panels.
+        let sidebar_w = (screen.w * SIDEBAR_FRACTION)
+            .clamp(180.0, 340.0)
+            .min((screen.w - RAIL_W - 160.0).max(180.0));
+        let sidebar = Rect::new(RAIL_W, 0.0, sidebar_w, content_h);
         let members_visible = self.config.show_member_list
             && self.active_guild.is_some()
             && screen.w > 860.0;
-        let members = if members_visible {
-            Some(Rect::new(screen.w - MEMBER_W, 0.0, MEMBER_W, content_h))
+        let member_w = (screen.w * MEMBER_FRACTION)
+            .clamp(170.0, 310.0)
+            .min((screen.w - RAIL_W - sidebar_w - 240.0).max(0.0));
+        let members = if members_visible && member_w >= 180.0 {
+            Some(Rect::new(screen.w - member_w, 0.0, member_w, content_h))
         } else {
             None
         };
@@ -2368,7 +2378,22 @@ impl WcordApp {
             ("Outgoing", RELATIONSHIP_OUTGOING),
             ("Blocked", RELATIONSHIP_BLOCKED),
         ];
-        let mut y = HEADER_H + 10.0;
+        // Add friend by username, like Discord's friends header.
+        let add_input = Rect::new(chat.x + 16.0, HEADER_H + 10.0, (chat.w - 32.0 - 92.0).max(80.0), 30.0);
+        paint.rounded(add_input, 6.0, self.theme.background_input);
+        paint.bordered(add_input, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.accent, 0.6));
+        if self.friend_input.text.is_empty() {
+            paint.text_in(add_input, "Add friend by username", 12.0, with_alpha(self.theme.text_muted, 0.8), false, add_input.w - 16.0);
+        } else {
+            paint.text_in(add_input, &self.friend_input.text, 13.0, self.theme.text_normal, false, add_input.w - 16.0);
+        }
+        self.hit.friend_add_input = add_input;
+        let add_button = Rect::new(add_input.right() + 8.0, add_input.y, 84.0, 30.0);
+        paint.rounded(add_button, 6.0, if hovered(self.mouse, add_button) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+        paint.centered_text(add_button.x + add_button.w / 2.0, add_button.y + 7.0, "Add friend", 12.0, [1.0; 4], false);
+        self.hit.friend_add_button = add_button;
+
+        let mut y = add_input.bottom() + 12.0;
         for (title, kind) in sections {
             let mut entries: Vec<&wcord_core::discord::model::Relationship> =
                 relationships.iter().filter(|r| r.kind == kind).collect();

@@ -456,3 +456,19 @@ fn attachments_can_be_sent_without_text() {
     assert!(app.attachments.is_empty());
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn friend_request_can_be_sent_by_username() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.friends_open = true;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(app.hit.friend_add_input.w > 0.0);
+    assert!(app.hit.friend_add_button.w > 0.0);
+    app.friend_input.insert("bob");
+    app.send_friend_request();
+    assert!(app.pending.values().any(|pending| matches!(pending, Pending::AddFriendByName)));
+    assert!(app.friend_input.text.is_empty());
+}

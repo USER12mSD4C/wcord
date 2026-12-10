@@ -713,6 +713,48 @@ mod tests {
         assert!(matches!(join.body(), RequestBody::None));
     }
 
+    /// GET-only check against the real API. Run with a live session:
+    /// `WCORD_TOKEN=... cargo test -p wcord-core live_invite_and_discovery -- --ignored`
+    #[test]
+    #[ignore = "needs a live token and network"]
+    fn live_invite_and_discovery() {
+        use crate::network::{NetMsg, Network};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let token = std::env::var("WCORD_TOKEN").expect("WCORD_TOKEN");
+        let network = Network::spawn(Arc::new(|| {}), "ws://127.0.0.1:1".into(), API_BASE.into(), None);
+        network.set_token(Some(&token));
+        network.rest(1, RestRequest::ResolveInvite { code: "discord-developers".into() });
+        network.rest(2, RestRequest::FetchDiscoverableGuilds { offset: 0, limit: 5 });
+
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut invite = None;
+        let mut discovery = None;
+        while Instant::now() < deadline && (invite.is_none() || discovery.is_none()) {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Rest { id: 1, outcome: RestOutcome::Invite(invite_data) } => invite = Some(invite_data),
+                    NetMsg::Rest { id: 2, outcome: RestOutcome::DiscoverableGuilds { guilds, total, .. } } => {
+                        discovery = Some((guilds, total))
+                    }
+                    NetMsg::Rest { id, outcome: RestOutcome::Error { status, message, .. } } => {
+                        panic!("request {id} failed: {status:?} {message}")
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let invite = invite.expect("invite resolved");
+        let guild = invite.guild.as_ref().expect("guild invite");
+        assert!(!guild.name.is_empty());
+        let (guilds, total) = discovery.expect("discovery fetched");
+        assert!(total > 0);
+        assert!(!guilds.is_empty());
+        network.shutdown();
+    }
+
     #[test]
     fn relationship_requests_use_the_right_verbs_paths_and_bodies() {
         let add = RestRequest::AddFriend { user_id: 42 };

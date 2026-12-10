@@ -162,6 +162,7 @@ pub enum Pending {
     JoinThread { thread_id: Snowflake },
     Relationships,
     FriendAction { action: FriendAction },
+    AddFriendByName,
     ResolveInvite,
     JoinServer { label: String },
     DiscoverGuilds,
@@ -240,6 +241,8 @@ pub struct Hitboxes {
     pub voice_deaf: Rect,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
+    pub friend_add_input: Rect,
+    pub friend_add_button: Rect,
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_message: Rect,
@@ -325,6 +328,8 @@ pub struct WcordApp {
     pub self_deaf: bool,
     pub relationships: Vec<Relationship>,
     pub friends_open: bool,
+    /// Username typed into the friends view's add field.
+    pub friend_input: TextInput,
     pub profile: Option<ProfileView>,
     pub profile_scroll: f32,
     pub search_open: bool,
@@ -433,6 +438,7 @@ impl WcordApp {
             self_deaf: false,
             relationships: Vec::new(),
             friends_open: false,
+            friend_input: TextInput::default(),
             profile: None,
             profile_scroll: 0.0,
             search_open: false,
@@ -988,7 +994,7 @@ impl WcordApp {
             }
             RestOutcome::Typing | RestOutcome::Acked => {}
             RestOutcome::Done => match pending {
-                Pending::FriendAction { .. } => {
+                Pending::FriendAction { .. } | Pending::AddFriendByName => {
                     // The action went through; re-read the list so the entry
                     // moves to its new section.
                     self.request(Pending::Relationships, RestRequest::FetchRelationships);
@@ -1423,6 +1429,21 @@ impl WcordApp {
         self.friends_open = true;
         self.active_channel = None;
         self.request(Pending::Relationships, RestRequest::FetchRelationships);
+        self.dirty = true;
+    }
+
+    /// Send the username in the friends add field as a friend request.
+    pub fn send_friend_request(&mut self) {
+        let username = self.friend_input.text.trim().to_string();
+        if username.is_empty() {
+            return;
+        }
+        self.request(
+            Pending::AddFriendByName,
+            RestRequest::AddFriendByName { username: username.clone() },
+        );
+        self.friend_input.clear();
+        self.toast_text(format!("friend request sent to {username}"));
         self.dirty = true;
     }
 
