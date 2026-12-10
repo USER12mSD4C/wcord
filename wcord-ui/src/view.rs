@@ -298,13 +298,15 @@ fn layout_reactions(reactions: &[Reaction], width: f32) -> Vec<Vec<Reaction>> {
 
 // ------------------------------------------------------------------ message
 
+#[derive(Clone)]
 struct ImagePlan {
     id: u32,
     url: String,
     filename: String,
 }
 
-struct MsgPlan {
+#[derive(Clone)]
+pub struct MsgPlan {
     id: Snowflake,
     author_id: Snowflake,
     author: String,
@@ -1879,7 +1881,25 @@ impl WcordApp {
         let mut total = 0.0f32;
         let mut previous: Option<&Message> = None;
         for message in self.state.messages(channel_id) {
-            let plan = self.plan_message(message, previous, width);
+            let previous_id = previous.map(|prev| prev.id).unwrap_or(0);
+            let key = (channel_id, message.id, previous_id, width.to_bits());
+            let editable = self.message_overrides.contains_key(&(channel_id, message.id));
+            let cached = if editable { None } else { self.plan_cache.borrow().get(&key).cloned() };
+            let plan = match cached {
+                Some(plan) => plan,
+                None => {
+                    let plan = self.plan_message(message, previous, width);
+                    if !editable {
+                        let mut cache = self.plan_cache.borrow_mut();
+                        // Bound the cache; layouts are cheap to rebuild.
+                        if cache.len() > 4096 {
+                            cache.clear();
+                        }
+                        cache.insert(key, plan.clone());
+                    }
+                    plan
+                }
+            };
             total += plan.height;
             plans.push(plan);
             previous = Some(message);

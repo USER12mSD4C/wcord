@@ -6,6 +6,7 @@ use crate::plugins::{PluginManager, VencordPlugin};
 use crate::theme::{self, Color, Theme, ThemeFile};
 use crate::widgets::{display_text, message_time, now_iso, truncate_width, TextInput};
 use glam::Vec2;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -329,6 +330,8 @@ pub struct WcordApp {
     pub self_deaf: bool,
     pub relationships: Vec<Relationship>,
     pub friends_open: bool,
+    /// Wrapped message layouts, keyed by channel/message/previous/width.
+    pub plan_cache: RefCell<HashMap<(Snowflake, Snowflake, Snowflake, u32), crate::view::MsgPlan>>,
     /// Member pagination: guilds with a page in flight, finished guilds and
     /// the next `after` cursor.
     pub members_loading: HashSet<Snowflake>,
@@ -444,6 +447,7 @@ impl WcordApp {
             self_deaf: false,
             relationships: Vec::new(),
             friends_open: false,
+            plan_cache: RefCell::new(HashMap::new()),
             members_loading: HashSet::new(),
             members_complete: HashSet::new(),
             members_next: HashMap::new(),
@@ -930,6 +934,18 @@ impl WcordApp {
                     self.auto_selected = false;
                 }
             }
+            GatewayEvent::MessageUpdate(message) => {
+                self.invalidate_plan(message.channel_id, message.id);
+            }
+            GatewayEvent::MessageDelete { id, channel_id } => {
+                self.invalidate_plan(*channel_id, *id);
+            }
+            GatewayEvent::ReactionAdd { channel_id, message_id, .. }
+            | GatewayEvent::ReactionRemove { channel_id, message_id, .. }
+            | GatewayEvent::ReactionRemoveAll { channel_id, message_id }
+            | GatewayEvent::ReactionRemoveEmoji { channel_id, message_id, .. } => {
+                self.invalidate_plan(*channel_id, *message_id);
+            }
             GatewayEvent::RelationshipAdd(relationship) => {
                 self.relationships.retain(|r| r.id != relationship.id);
                 self.relationships.push((**relationship).clone());
@@ -995,10 +1011,12 @@ impl WcordApp {
                 self.state.apply_message(message);
             }
             RestOutcome::MessageEdited { channel_id, message_id, content, edited_timestamp } => {
+                self.invalidate_plan(channel_id, message_id);
                 self.state.edit_message(channel_id, message_id, content, edited_timestamp);
                 self.toast_text("message edited");
             }
             RestOutcome::MessageDeleted { channel_id, message_id } => {
+                self.invalidate_plan(channel_id, message_id);
                 self.state.remove_message(channel_id, message_id);
             }
             RestOutcome::Typing | RestOutcome::Acked => {}
@@ -1578,6 +1596,14 @@ impl WcordApp {
             .unwrap_or_else(|| guild_id.to_string());
         self.request(Pending::JoinServer { label }, RestRequest::JoinGuild { guild_id });
         self.dirty = true;
+    }
+
+    /// Drop the cached layout of one message (after an edit, delete or
+    /// reaction change).
+    fn invalidate_plan(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        self.plan_cache.borrow_mut().retain(|(channel, message, _, _), _| {
+            !(*channel == channel_id && *message == message_id)
+        });
     }
 
     /// Fetch the next page of members for a guild (1000 per request).

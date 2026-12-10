@@ -537,3 +537,18 @@ fn viewer_loads_a_full_quality_copy() {
         app.media.get(view_id).is_some()
     );
 }
+
+#[test]
+fn message_layouts_are_cached_between_frames() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.active_channel = Some(11);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let first = app.plan_cache.borrow().len();
+    assert!(first > 0, "layouts were cached");
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert_eq!(app.plan_cache.borrow().len(), first, "same frame reuses entries");
+}
