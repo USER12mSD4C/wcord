@@ -2738,58 +2738,70 @@ impl WcordApp {
     // -------------------------------------------------------------- settings
 
     fn draw_settings(&mut self, paint: &mut Paint, screen: Rect) {
-        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
-        let panel_w = (screen.w - 80.0).min(780.0).max(320.0);
-        let panel_h = (screen.h - 80.0).min(540.0).max(280.0);
-        let panel = Rect::new(
-            screen.x + (screen.w - panel_w) / 2.0,
-            screen.y + (screen.h - panel_h) / 2.0,
-            panel_w,
-            panel_h,
-        );
-        paint.rounded(panel, 12.0, self.theme.background_primary);
-        paint.bordered(panel, 12.0, [0.0; 4], 1.0, with_alpha(self.theme.text_muted, 0.35));
+        // Discord-style full-window settings: vertical nav on the left,
+        // content on the right.
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.5]);
+        let panel = screen.inset(28.0);
         self.hit.settings_panel = panel;
+        paint.rounded(panel, 10.0, self.theme.background_primary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.text_muted, 0.3));
 
-        paint.text_top(panel.x + 20.0, panel.y + 16.0, "Settings", 20.0, self.theme.text_bright, false);
-        let close = Rect::new(panel.right() - 40.0, panel.y + 14.0, 26.0, 26.0);
+        let nav_w = (screen.w * 0.17).clamp(200.0, 260.0);
+        let nav = Rect::new(panel.x, panel.y, nav_w, panel.h);
+        paint.rounded(nav, 10.0, self.theme.background_secondary);
+        paint.text_top(nav.x + 20.0, nav.y + 18.0, "Settings", 17.0, self.theme.text_bright, false);
+
+        let close = Rect::new(panel.right() - 42.0, panel.y + 14.0, 28.0, 28.0);
         if hovered(self.mouse, close) {
             paint.rounded(close, 6.0, self.theme.background_hover);
         }
-        paint.centered_text(close.x + close.w / 2.0, close.y + 7.0, "x", 14.0, self.theme.text_normal, false);
+        paint.centered_text(close.x + close.w / 2.0, close.y + 6.0, "x", 15.0, self.theme.text_normal, false);
         self.hit.settings_close = close;
 
         let tabs = [
-            (SettingsTab::Themes, "Themes"),
-            (SettingsTab::Plugins, "Plugins"),
             (SettingsTab::Account, "Account"),
+            (SettingsTab::Themes, "Appearance"),
+            (SettingsTab::Plugins, "Plugins"),
         ];
-        let mut tab_x = panel.x + 20.0;
+        let mut tab_y = nav.y + 58.0;
         for (tab, label) in tabs {
-            let rect = Rect::new(tab_x, panel.y + 50.0, 100.0, 28.0);
+            let rect = Rect::new(nav.x + 10.0, tab_y, nav.w - 20.0, 34.0);
             let active = self.settings_tab == tab;
             if active {
-                paint.rounded(rect, 6.0, self.theme.accent);
+                paint.rounded(rect, 6.0, with_alpha(self.theme.accent, 0.28));
             } else if hovered(self.mouse, rect) {
                 paint.rounded(rect, 6.0, self.theme.background_hover);
             }
-            paint.centered_text(
-                rect.x + rect.w / 2.0,
-                rect.y + 8.0,
+            paint.text_in(
+                Rect::new(rect.x + 12.0, rect.y, rect.w - 12.0, rect.h),
                 label,
                 13.0,
-                if active { [1.0; 4] } else { self.theme.text_normal },
+                if active { self.theme.text_bright } else { self.theme.text_normal },
                 false,
+                rect.w - 12.0,
             );
             self.hit.settings_tabs.push((tab, rect));
-            tab_x += 108.0;
+            tab_y += 38.0;
         }
-        paint.rect(
-            Rect::new(panel.x + 20.0, panel.y + 86.0, panel.w - 40.0, 1.0),
-            with_alpha(self.theme.border, 0.9),
-        );
 
-        let content = Rect::new(panel.x + 20.0, panel.y + 98.0, panel.w - 40.0, panel.h - 118.0);
+        let body = Rect::new(nav.right(), panel.y, panel.right() - nav.right(), panel.h);
+        let heading = match self.settings_tab {
+            SettingsTab::Account => "Account",
+            SettingsTab::Themes => "Appearance",
+            SettingsTab::Plugins => "Plugins",
+        };
+        paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
+        paint.rect(
+            Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0),
+            with_alpha(self.theme.border, 0.8),
+        );
+        let content_w = (body.w - 64.0).min(740.0);
+        let content = Rect::new(
+            body.x + (body.w - content_w) / 2.0,
+            body.y + 68.0,
+            content_w,
+            body.h - 88.0,
+        );
         self.settings_entries.clear();
         let mut y = content.y - self.settings_scroll;
         let mut max_y = content.y;
