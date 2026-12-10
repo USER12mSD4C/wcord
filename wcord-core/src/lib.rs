@@ -8,6 +8,7 @@ pub mod network;
 mod pulse;
 pub mod player;
 pub mod rtp_video;
+pub mod video_rx;
 pub mod video;
 pub mod state;
 
