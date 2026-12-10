@@ -528,6 +528,28 @@ pub struct Reaction {
     pub emoji: ReactionEmoji,
 }
 
+/// A Go Live stream, from STREAM_CREATE / STREAM_UPDATE.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Stream {
+    #[serde(default)]
+    pub stream_key: String,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default, with = "snowflake::vec")]
+    pub viewer_ids: Vec<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub rtc_server_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub rtc_channel_id: Option<Snowflake>,
+    #[serde(default)]
+    pub paused: bool,
+    /// Set by STREAM_SERVER_UPDATE.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
 /// A private (DM) voice call, from CALL_CREATE / CALL_UPDATE.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Call {

@@ -762,7 +762,11 @@ impl ClientState {
             | GatewayEvent::RelationshipRemove { .. }
             | GatewayEvent::CallCreate(_)
             | GatewayEvent::CallUpdate(_)
-            | GatewayEvent::CallDelete { .. } => {}
+            | GatewayEvent::CallDelete { .. }
+            | GatewayEvent::StreamCreate(_)
+            | GatewayEvent::StreamUpdate(_)
+            | GatewayEvent::StreamServerUpdate { .. }
+            | GatewayEvent::StreamDelete { .. } => {}
             GatewayEvent::ReadySupplemental { guilds } => {
                 for guild in guilds {
                     for presence in &guild.presences {

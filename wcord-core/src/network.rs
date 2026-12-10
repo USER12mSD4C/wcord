@@ -164,6 +164,19 @@ impl Network {
         });
     }
 
+    /// Start a Go Live stream in a voice channel (gateway op 18).
+    pub fn stream_create(&self, guild_id: Option<u64>, channel_id: u64) {
+        let _ = self.gateway_tx.send(crate::discord::gateway::GatewayCommand::StreamCreate {
+            guild_id,
+            channel_id,
+        });
+    }
+
+    /// Stop a Go Live stream (gateway op 19).
+    pub fn stream_delete(&self, stream_key: String) {
+        let _ = self.gateway_tx.send(crate::discord::gateway::GatewayCommand::StreamDelete { stream_key });
+    }
+
     pub fn voice_disconnect(&self) {
         let _ = self.voice_tx.send(VoiceCommand::Disconnect);
     }

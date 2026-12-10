@@ -66,6 +66,10 @@ pub enum GatewayCommand {
     Presence { status: String },
     /// Join (or leave, with channel_id None) a voice channel.
     VoiceState { guild_id: Option<Snowflake>, channel_id: Option<Snowflake>, self_mute: bool, self_deaf: bool },
+    /// Start a Go Live stream in a voice channel (op 18).
+    StreamCreate { guild_id: Option<Snowflake>, channel_id: Snowflake },
+    /// Stop a Go Live stream (op 19).
+    StreamDelete { stream_key: String },
     /// Disconnect and stay idle.
     Stop,
 }
@@ -102,6 +106,10 @@ pub enum GatewayEvent {
     CallCreate(Box<Call>),
     CallUpdate(Box<Call>),
     CallDelete { channel_id: Snowflake },
+    StreamCreate(Box<Stream>),
+    StreamUpdate(Box<Stream>),
+    StreamServerUpdate { stream_key: String, endpoint: String, token: String },
+    StreamDelete { stream_key: String },
     ReadySupplemental { guilds: Vec<SupplementalGuild> },
     VoiceState(Box<VoiceState>),
     VoiceServerUpdate { guild_id: Option<Snowflake>, token: String, endpoint: Option<String> },
@@ -184,6 +192,7 @@ pub fn run_gateway(
                 }
                 Ok(GatewayCommand::Presence { .. }) => continue,
                 Ok(GatewayCommand::VoiceState { .. }) => continue,
+                Ok(GatewayCommand::StreamCreate { .. }) | Ok(GatewayCommand::StreamDelete { .. }) => continue,
                 Ok(GatewayCommand::Stop) => return,
                 Err(_) => return,
             }
@@ -302,6 +311,7 @@ fn sleep_interruptible(
                 }
             }
             Ok(GatewayCommand::VoiceState { .. }) => {}
+            Ok(GatewayCommand::StreamCreate { .. }) | Ok(GatewayCommand::StreamDelete { .. }) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 *session = None;
@@ -458,6 +468,19 @@ fn run_socket(
                     session.status = status.clone();
                     let _ = send_json(socket, &presence_payload(&status));
                 }
+                Ok(GatewayCommand::StreamCreate { guild_id, channel_id }) => {
+                    let d = json!({
+                        "type": if guild_id.is_some() { "guild" } else { "call" },
+                        "guild_id": guild_id.map(|id| id.to_string()),
+                        "channel_id": channel_id.to_string(),
+                        "preferred_region": null,
+                        "paused": false,
+                    });
+                    let _ = send_json(socket, &json!({ "op": 18, "d": d }));
+                }
+                Ok(GatewayCommand::StreamDelete { stream_key }) => {
+                    let _ = send_json(socket, &json!({ "op": 19, "d": { "stream_key": stream_key } }));
+                }
                 Ok(GatewayCommand::VoiceState { guild_id, channel_id, self_mute, self_deaf }) => {
                     let d = json!({
                         "guild_id": guild_id.map(|id| id.to_string()),
@@ -607,6 +630,20 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
         }
         "RELATIONSHIP_ADD" => serde_json::from_value::<Relationship>(d)
             .map(|r| GatewayEvent::RelationshipAdd(Box::new(r))),
+        "STREAM_CREATE" => serde_json::from_value::<Stream>(d).map(|s| GatewayEvent::StreamCreate(Box::new(s))),
+        "STREAM_UPDATE" => serde_json::from_value::<Stream>(d).map(|s| GatewayEvent::StreamUpdate(Box::new(s))),
+        "STREAM_SERVER_UPDATE" => {
+            let stream_key = d.get("stream_key").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let endpoint = d.get("endpoint").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let token = d.get("token").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            emit(GatewayEvent::StreamServerUpdate { stream_key, endpoint, token });
+            return;
+        }
+        "STREAM_DELETE" => {
+            let stream_key = d.get("stream_key").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            emit(GatewayEvent::StreamDelete { stream_key });
+            return;
+        }
         "CALL_CREATE" => serde_json::from_value::<Call>(d).map(|c| GatewayEvent::CallCreate(Box::new(c))),
         "CALL_UPDATE" => serde_json::from_value::<Call>(d).map(|c| GatewayEvent::CallUpdate(Box::new(c))),
         "CALL_DELETE" => {
@@ -823,6 +860,39 @@ mod tests {
         assert!(matches!(events[1], GatewayEvent::MessageCreate(_)));
         assert!(matches!(events[2], GatewayEvent::MessageUpdate(_)));
         assert!(matches!(events[3], GatewayEvent::MessageDelete { .. }));
+    }
+
+    #[test]
+    fn dispatches_stream_events() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        dispatch(
+            "STREAM_CREATE",
+            json!({
+                "stream_key": "guild:1:2", "region": "us-west", "viewer_ids": ["5"],
+                "rtc_server_id": "3", "rtc_channel_id": "4", "paused": false
+            }),
+            &emit,
+        );
+        dispatch(
+            "STREAM_SERVER_UPDATE",
+            json!({"stream_key": "guild:1:2", "endpoint": "x:443", "token": "t"}),
+            &emit,
+        );
+        dispatch("STREAM_DELETE", json!({"stream_key": "guild:1:2"}), &emit);
+
+        let events = events.into_inner();
+        match &events[0] {
+            GatewayEvent::StreamCreate(stream) => {
+                assert_eq!(stream.stream_key, "guild:1:2");
+                assert_eq!(stream.viewer_ids, vec![5]);
+                assert_eq!(stream.rtc_server_id, Some(3));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(events[1], GatewayEvent::StreamServerUpdate { .. }));
+        assert!(matches!(events[2], GatewayEvent::StreamDelete { .. }));
     }
 
     #[test]

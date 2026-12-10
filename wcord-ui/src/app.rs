@@ -331,6 +331,8 @@ pub struct WcordApp {
     pub playing_audio: Option<String>,
     pub video_player: VideoPlayer,
     pub video: Option<VideoView>,
+    /// Active Go Live stream (signaling only for now).
+    pub stream: Option<Stream>,
     pub config: Config,
     pub theme: Theme,
     pub theme_base: Theme,
@@ -463,6 +465,7 @@ impl WcordApp {
             playing_audio: None,
             video_player: VideoPlayer::spawn(waker),
             video: None,
+            stream: None,
             config,
             theme: base.clone(),
             theme_base: base,
@@ -1045,6 +1048,22 @@ impl WcordApp {
             | GatewayEvent::ReactionRemoveAll { channel_id, message_id }
             | GatewayEvent::ReactionRemoveEmoji { channel_id, message_id, .. } => {
                 self.invalidate_plan(*channel_id, *message_id);
+            }
+            GatewayEvent::StreamCreate(stream) | GatewayEvent::StreamUpdate(stream) => {
+                self.stream = Some((**stream).clone());
+            }
+            GatewayEvent::StreamServerUpdate { stream_key, endpoint, token } => {
+                if let Some(stream) = &mut self.stream {
+                    if stream.stream_key == *stream_key {
+                        stream.endpoint = Some(endpoint.clone());
+                        stream.token = Some(token.clone());
+                    }
+                }
+            }
+            GatewayEvent::StreamDelete { stream_key } => {
+                if self.stream.as_ref().map(|stream| &stream.stream_key) == Some(stream_key) {
+                    self.stream = None;
+                }
             }
             GatewayEvent::CallCreate(call) | GatewayEvent::CallUpdate(call) => {
                 if self.state.channel(call.channel_id).map(|channel| channel.is_dm()).unwrap_or(false) {
