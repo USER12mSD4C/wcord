@@ -222,6 +222,9 @@ impl WcordApp {
                             Screen::Main => Screen::Settings,
                             Screen::Login => Screen::Login,
                         };
+                        if self.screen == Screen::Settings {
+                            self.refresh_devices();
+                        }
                     }
                     "s" if self.screen == Screen::Login => {}
                     _ => {}
@@ -378,7 +381,8 @@ impl WcordApp {
                     self.settings_tab = match self.settings_tab {
                         SettingsTab::Themes => SettingsTab::Plugins,
                         SettingsTab::Plugins => SettingsTab::Account,
-                        SettingsTab::Account => SettingsTab::Themes,
+                        SettingsTab::Account => SettingsTab::Voice,
+                        SettingsTab::Voice => SettingsTab::Themes,
                     };
                     self.settings_scroll = 0.0;
                 }
@@ -649,6 +653,26 @@ impl WcordApp {
             }
             return;
         }
+        if self.hit.threads_button.contains(position) {
+            if self.threads_open {
+                self.close_threads();
+            } else {
+                self.open_threads();
+            }
+            return;
+        }
+        if self.threads_open {
+            if self.hit.threads_close.contains(position) {
+                self.close_threads();
+                return;
+            }
+            if let Some((thread, _)) =
+                self.hit.threads_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                self.select_channel(thread);
+                return;
+            }
+        }
         if self.pins_open {
             if self.hit.pins_close.contains(position) {
                 self.close_pins();
@@ -842,6 +866,7 @@ impl WcordApp {
             self.themes = crate::theme::discover(&wcord_core::config::themes_dir());
             self.screen = Screen::Settings;
             self.settings_scroll = 0.0;
+            self.refresh_devices();
             return;
         }
         if let Some((guild, _)) = self.hit.guild_buttons.iter().find(|(_, rect)| rect.contains(position)) {
@@ -1069,6 +1094,22 @@ impl WcordApp {
                 };
                 self.save_config();
             }
+            SettingsEntry::CycleOutput => {
+                self.config.audio_output =
+                    wcord_core::devices::next_device(&self.audio_outputs, self.config.audio_output.as_deref());
+                self.save_config();
+            }
+            SettingsEntry::CycleInput => {
+                self.config.audio_input =
+                    wcord_core::devices::next_device(&self.audio_inputs, self.config.audio_input.as_deref());
+                self.save_config();
+            }
+            SettingsEntry::CycleCamera => {
+                self.config.camera =
+                    wcord_core::devices::next_device(&self.cameras, self.config.camera.as_deref());
+                self.save_config();
+            }
+            SettingsEntry::RefreshDevices => self.refresh_devices(),
             SettingsEntry::Logout => {
                 self.logout();
             }
@@ -1250,6 +1291,11 @@ impl WcordApp {
     }
 
     fn on_scroll(&mut self, amount: f32) {
+        if self.threads_open && self.mouse.map(|p| self.hit.threads_panel.contains(p)).unwrap_or(false) {
+            self.threads_scroll = (self.threads_scroll - amount).clamp(0.0, self.max_threads_scroll);
+            self.dirty = true;
+            return;
+        }
         if self.pins_open && self.mouse.map(|p| self.hit.pins_panel.contains(p)).unwrap_or(false) {
             self.pins_scroll = (self.pins_scroll - amount).clamp(0.0, self.max_pins_scroll);
             self.dirty = true;
@@ -1524,5 +1570,64 @@ mod tests {
         let close = app.hit.pins_close;
         app.on_click(glam::Vec2::new(close.x + 4.0, close.y + 4.0));
         assert!(!app.pins_open);
+    }
+
+    #[test]
+    fn the_voice_settings_tab_lists_devices() {
+        use crate::app::{Screen, SettingsEntry, SettingsTab};
+
+        let mut app = chat_app();
+        app.screen = Screen::Settings;
+        app.settings_tab = SettingsTab::Voice;
+        app.audio_outputs = vec!["speakers".into()];
+        app.audio_inputs = vec!["mic".into()];
+        app.cameras = vec!["/dev/video0".into()];
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        for expected in [
+            SettingsEntry::CycleOutput,
+            SettingsEntry::CycleInput,
+            SettingsEntry::CycleCamera,
+            SettingsEntry::RefreshDevices,
+        ] {
+            assert!(
+                app.settings_entries.iter().any(|entry| std::mem::discriminant(entry) == std::mem::discriminant(&expected)),
+                "settings tab is missing a device row"
+            );
+        }
+    }
+
+    #[test]
+    fn the_threads_browser_lists_and_opens_threads() {
+        use wcord_core::discord::model::Channel;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let button = app.hit.threads_button;
+        app.on_click(glam::Vec2::new(button.x + 4.0, button.y + 4.0));
+        assert!(app.threads_open);
+        assert!(app.threads_loading);
+        assert_eq!(app.threads_channel, Some(11));
+
+        // As if the REST reply arrived with one active thread.
+        let thread: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30",
+            "type": 11,
+            "name": "a thread",
+            "guild_id": "10",
+            "parent_id": "11",
+            "thread_metadata": {"archived": false},
+            "message_count": 3,
+            "member_count": 2
+        }))
+        .unwrap();
+        app.active_threads = vec![thread];
+        app.threads_loading = false;
+        app.draw(&mut canvas);
+        let (id, row) = app.hit.threads_rows.first().cloned().expect("thread row");
+        assert_eq!(id, 30);
+        app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        assert_eq!(app.active_channel, Some(30), "the thread opens");
     }
 }

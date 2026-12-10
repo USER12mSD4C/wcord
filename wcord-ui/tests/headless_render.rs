@@ -454,10 +454,10 @@ fn settings_overlay_draws_and_registers_rows() {
     let text = all_text(&canvas);
     assert!(text.contains("Settings"), "{text}");
     // Full-window Discord-style layout with a vertical nav.
-    for label in ["Account", "Appearance", "Plugins"] {
+    for label in ["Account", "Voice", "Appearance", "Plugins"] {
         assert!(text.contains(label), "missing {label}: {text}");
     }
-    assert_eq!(app.hit.settings_tabs.len(), 3);
+    assert_eq!(app.hit.settings_tabs.len(), 4);
     assert!(app.hit.settings_panel.w > 700.0, "settings uses the window");
     assert!(!app.settings_entries.is_empty());
     assert!(!app.hit.settings_rows.is_empty());

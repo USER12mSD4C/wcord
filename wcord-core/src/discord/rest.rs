@@ -19,6 +19,7 @@ pub enum RestRequest {
     GetMe,
     FetchMessages { channel_id: Snowflake, before: Option<Snowflake>, limit: u16 },
     FetchPins { channel_id: Snowflake },
+    FetchActiveThreads { channel_id: Snowflake },
     PinMessage { channel_id: Snowflake, message_id: Snowflake },
     UnpinMessage { channel_id: Snowflake, message_id: Snowflake },
     SendMessage { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake> },
@@ -73,6 +74,8 @@ pub enum RestOutcome {
     Done,
     /// Pinned messages of a channel.
     Pins { channel_id: Snowflake, messages: Vec<Message> },
+    /// Active threads visible from a channel.
+    Threads { channel_id: Snowflake, threads: Vec<Channel> },
     Gifs(Vec<GifResult>),
     Relationships(Vec<Relationship>),
     Profile(Box<UserProfile>),
@@ -157,7 +160,9 @@ impl RestRequest {
     fn method(&self) -> &'static str {
         match self {
             RestRequest::GetMe => "GET",
-            RestRequest::FetchMessages { .. } | RestRequest::FetchPins { .. } => "GET",
+            RestRequest::FetchMessages { .. }
+            | RestRequest::FetchPins { .. }
+            | RestRequest::FetchActiveThreads { .. } => "GET",
             RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } => "POST",
             RestRequest::EditMessage { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
@@ -199,6 +204,9 @@ impl RestRequest {
                 format!("{api_base}/channels/{channel_id}/messages/{message_id}")
             }
             RestRequest::FetchPins { channel_id } => format!("{api_base}/channels/{channel_id}/pins"),
+            RestRequest::FetchActiveThreads { channel_id } => {
+                format!("{api_base}/channels/{channel_id}/threads/active")
+            }
             RestRequest::PinMessage { channel_id, message_id }
             | RestRequest::UnpinMessage { channel_id, message_id } => {
                 format!("{api_base}/channels/{channel_id}/pins/{message_id}")
@@ -276,6 +284,9 @@ impl RestRequest {
                 format!("{} /channels/{channel_id}/messages", self.method())
             }
             RestRequest::FetchPins { channel_id } => format!("GET /channels/{channel_id}/pins"),
+            RestRequest::FetchActiveThreads { channel_id } => {
+                format!("GET /channels/{channel_id}/threads")
+            }
             RestRequest::PinMessage { channel_id, .. } | RestRequest::UnpinMessage { channel_id, .. } => {
                 format!("{} /channels/{channel_id}/pins", self.method())
             }
@@ -495,6 +506,13 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             }
             Err(e) => RestOutcome::Error { status: None, message: format!("bad pins payload: {e}"), retry_after: None },
         },
+        RestRequest::FetchActiveThreads { channel_id } => {
+            let threads = value.get("threads").cloned().unwrap_or(Value::Array(Vec::new()));
+            match serde_json::from_value::<Vec<Channel>>(threads) {
+                Ok(threads) => RestOutcome::Threads { channel_id: *channel_id, threads },
+                Err(e) => RestOutcome::Error { status: None, message: format!("bad threads payload: {e}"), retry_after: None },
+            }
+        }
         RestRequest::CreateDm { .. } => serde_json::from_value::<Channel>(value)
             .map(RestOutcome::DmCreated)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad channel payload: {e}"), retry_after: None }),
@@ -726,6 +744,27 @@ mod tests {
         let unpin = RestRequest::UnpinMessage { channel_id: 7, message_id: 9 };
         assert_eq!(unpin.method(), "DELETE");
         assert_eq!(unpin.path("https://x/api"), "https://x/api/channels/7/pins/9");
+    }
+
+    #[test]
+    fn active_threads_are_fetched_and_parsed() {
+        let request = RestRequest::FetchActiveThreads { channel_id: 7 };
+        assert_eq!(request.method(), "GET");
+        assert_eq!(request.path("https://x/api"), "https://x/api/channels/7/threads/active");
+        let value = serde_json::json!({
+            "threads": [{"id": "30", "type": 11, "name": "a thread", "parent_id": "7", "thread_metadata": {"archived": false}}],
+            "members": [],
+            "has_more": false
+        });
+        match outcome_from_json(&request, value) {
+            RestOutcome::Threads { channel_id, threads } => {
+                assert_eq!(channel_id, 7);
+                assert_eq!(threads.len(), 1);
+                assert_eq!(threads[0].id, 30);
+                assert_eq!(threads[0].name.as_deref(), Some("a thread"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]

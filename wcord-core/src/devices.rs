@@ -1,0 +1,109 @@
+//! Audio and video device discovery for the settings screen.
+//!
+//! PulseAudio/PipeWire devices are read from `pactl` (shipped by both sound
+//! servers); cameras come from the V4L2 device nodes.
+
+use std::process::Command;
+
+/// Device names from `pactl list short sinks|sources`.
+/// Each line is `index<TAB>name<TAB>driver<TAB>spec...`.
+pub fn parse_pactl_devices(output: &str, skip_monitors: bool) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let name = line.split_whitespace().nth(1)?;
+            if skip_monitors && name.ends_with(".monitor") {
+                return None;
+            }
+            Some(name.to_string())
+        })
+        .collect()
+}
+
+fn pactl(kind: &str) -> Vec<String> {
+    let Ok(output) = Command::new("pactl").args(["list", "short", kind]).output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_pactl_devices(&String::from_utf8_lossy(&output.stdout), kind == "sources")
+}
+
+/// Playback devices (sinks) available to the sound server.
+pub fn audio_outputs() -> Vec<String> {
+    pactl("sinks")
+}
+
+/// Recording devices (sources), without monitor loopbacks.
+pub fn audio_inputs() -> Vec<String> {
+    pactl("sources")
+}
+
+/// Next entry in a device cycle: system default (None) -> each name -> None.
+pub fn next_device(options: &[String], current: Option<&str>) -> Option<String> {
+    match current {
+        None => options.first().cloned(),
+        Some(current) => match options.iter().position(|option| option == current) {
+            Some(index) => options.get(index + 1).cloned(),
+            // A device that disappeared falls back to the system default.
+            None => None,
+        },
+    }
+}
+
+/// Camera device nodes.
+pub fn cameras() -> Vec<String> {
+    (0..10)
+        .map(|index| format!("/dev/video{index}"))
+        .filter(|path| std::path::Path::new(path).exists())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pactl_output_lists_device_names() {
+        let output = "\
+48\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tIDLE
+50\talsa_output.usb-headset.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+";
+        assert_eq!(
+            parse_pactl_devices(output, false),
+            vec!["alsa_output.pci-0000_00_1f.3.analog-stereo", "alsa_output.usb-headset.analog-stereo"]
+        );
+    }
+
+    #[test]
+    #[ignore = "reads the local sound server"]
+    fn lists_the_local_audio_devices() {
+        let outputs = audio_outputs();
+        let inputs = audio_inputs();
+        eprintln!("outputs: {outputs:?}");
+        eprintln!("inputs: {inputs:?}");
+        eprintln!("cameras: {:?}", cameras());
+        assert!(!outputs.is_empty(), "no playback devices");
+    }
+
+    #[test]
+    fn device_cycle_wraps_through_the_default() {
+        let options = vec!["speakers".to_string(), "headset".to_string()];
+        assert_eq!(next_device(&options, None), Some("speakers".into()));
+        assert_eq!(next_device(&options, Some("speakers")), Some("headset".into()));
+        assert_eq!(next_device(&options, Some("headset")), None);
+        assert_eq!(next_device(&options, Some("gone")), None);
+        assert_eq!(next_device(&[], None), None);
+    }
+
+    #[test]
+    fn monitor_sources_are_skipped() {
+        let output = "\
+40\talsa_input.usb-mic.mono-fallback\tPipeWire\ts16le 1ch 48000Hz\tRUNNING
+41\talsa_output.speakers.monitor\tPipeWire\ts16le 2ch 48000Hz\tIDLE
+";
+        assert_eq!(parse_pactl_devices(output, true), vec!["alsa_input.usb-mic.mono-fallback"]);
+        assert_eq!(parse_pactl_devices("", true), Vec::<String>::new());
+    }
+}

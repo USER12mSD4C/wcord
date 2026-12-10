@@ -3,6 +3,7 @@
 //! No UI and no yhandi dependency, so it can be tested (and reused) on its own.
 
 pub mod config;
+pub mod devices;
 pub mod discord;
 pub mod network;
 mod pulse;

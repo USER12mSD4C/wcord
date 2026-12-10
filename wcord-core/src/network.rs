@@ -153,7 +153,18 @@ impl Network {
 
     /// Answer an MFA challenge from a previous login attempt.
     /// Start a voice connection (after VOICE_SERVER_UPDATE + VOICE_STATE_UPDATE).
-    pub fn voice_connect(&self, guild_id: Option<u64>, channel_id: Option<u64>, user_id: u64, session_id: &str, endpoint: &str, token: &str) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn voice_connect(
+        &self,
+        guild_id: Option<u64>,
+        channel_id: Option<u64>,
+        user_id: u64,
+        session_id: &str,
+        endpoint: &str,
+        token: &str,
+        audio_output: Option<String>,
+        audio_input: Option<String>,
+    ) {
         let _ = self.voice_tx.send(VoiceCommand::Connect {
             guild_id,
             channel_id,
@@ -161,6 +172,8 @@ impl Network {
             session_id: session_id.to_string(),
             endpoint: endpoint.to_string(),
             token: token.to_string(),
+            audio_output,
+            audio_input,
         });
     }
 

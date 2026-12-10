@@ -51,6 +51,10 @@ pub enum VoiceCommand {
         endpoint: String,
         /// Voice token from `VOICE_SERVER_UPDATE`.
         token: String,
+        /// PulseAudio sink name for playback; None is the system default.
+        audio_output: Option<String>,
+        /// PulseAudio source name for the microphone; None is the default.
+        audio_input: Option<String>,
     },
     /// Join a Go Live stream's media connection (viewer or broadcaster).
     /// The stream server comes from `STREAM_SERVER_UPDATE`.
@@ -112,7 +116,17 @@ fn dave_trace(args: std::fmt::Arguments) {
 /// Worker loop. Runs until the command channel closes.
 pub fn run_voice(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, waker: Waker) {
     while let Ok(command) = commands.recv() {
-        let VoiceCommand::Connect { guild_id, channel_id, user_id, session_id, endpoint, token } = command else {
+        let VoiceCommand::Connect {
+            guild_id,
+            channel_id,
+            user_id,
+            session_id,
+            endpoint,
+            token,
+            audio_output,
+            audio_input,
+        } = command
+        else {
             if matches!(command, VoiceCommand::Stop) {
                 return;
             }
@@ -123,7 +137,19 @@ pub fn run_voice(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, w
             waker();
         };
         emit(VoiceEvent::Connecting);
-        match voice_session(&commands, &emit, guild_id, channel_id, user_id, &session_id, &endpoint, &token, None) {
+        match voice_session(
+            &commands,
+            &emit,
+            guild_id,
+            channel_id,
+            user_id,
+            &session_id,
+            &endpoint,
+            &token,
+            None,
+            audio_output.as_deref(),
+            audio_input.as_deref(),
+        ) {
             SessionEnd::Disconnected => emit(VoiceEvent::Disconnected),
             SessionEnd::Error(error) => emit(VoiceEvent::Error(error)),
             SessionEnd::Stopped => return,
@@ -160,6 +186,8 @@ pub fn run_stream(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, 
             &endpoint,
             &token,
             Some(streams),
+            None,
+            None,
         ) {
             SessionEnd::Disconnected => emit(VoiceEvent::Disconnected),
             SessionEnd::Error(error) => emit(VoiceEvent::Error(error)),
@@ -179,6 +207,8 @@ fn voice_session(
     endpoint: &str,
     token: &str,
     streams: Option<Value>,
+    audio_output: Option<&str>,
+    audio_input: Option<&str>,
 ) -> SessionEnd {
     let url = voice_ws_url(endpoint);
     let mut socket = match connect_socket(&url) {
@@ -482,7 +512,7 @@ fn voice_session(
                                 Err(error) => debug!("voice: {error}"),
                             }
                         }
-                        sink = AudioSink::new();
+                        sink = AudioSink::new(audio_output);
                         if streams.is_none() {
                             // Announce that we speak, then start the microphone.
                             let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }));
@@ -495,6 +525,7 @@ fn voice_session(
                                         ssrc,
                                         muted.clone(),
                                         dave.clone(),
+                                        audio_input.map(str::to_string),
                                     );
                                 }
                             }
@@ -900,7 +931,7 @@ struct AudioSink {
 unsafe impl Send for AudioSink {}
 
 impl AudioSink {
-    fn new() -> Option<Self> {
+    fn new(device: Option<&str>) -> Option<Self> {
         unsafe {
             let mut error = 0i32;
             let decoder = opus_decoder_create(48_000, 2, &mut error);
@@ -911,11 +942,13 @@ impl AudioSink {
             let mut map = PaChannelMap { channels: 2, map: [0; 32] };
             map.map[0] = 1; // front left
             map.map[1] = 2; // front right
+            let device = device.and_then(|name| std::ffi::CString::new(name).ok());
+            let device = device.as_ref().map(|name| name.as_ptr()).unwrap_or(std::ptr::null());
             let stream = pa_simple_new(
                 std::ptr::null(),
                 b"wcord\0".as_ptr() as *const i8,
                 1, // playback
-                std::ptr::null(),
+                device,
                 b"voice\0".as_ptr() as *const i8,
                 &spec,
                 &map,
@@ -971,6 +1004,7 @@ struct MicSender {
 }
 
 impl MicSender {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         socket: UdpSocket,
         server: SocketAddr,
@@ -978,12 +1012,13 @@ impl MicSender {
         ssrc: u32,
         muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
         dave: SharedDave,
+        device: Option<String>,
     ) -> Option<Self> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = stop.clone();
         let handle = std::thread::Builder::new()
             .name("wcord-mic".into())
-            .spawn(move || mic_loop(socket, server, key, ssrc, muted, dave, stop_thread))
+            .spawn(move || mic_loop(socket, server, key, ssrc, muted, dave, stop_thread, device))
             .ok()?;
         Some(Self { stop, _handle: Some(handle) })
     }
@@ -1105,6 +1140,7 @@ fn pipewire_encoder(cast: crate::portal::ScreenCastStream, fps: u32) -> Result<H
     Ok(encoder)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mic_loop(
     socket: UdpSocket,
     server: SocketAddr,
@@ -1113,6 +1149,7 @@ fn mic_loop(
     muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dave: SharedDave,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    device: Option<String>,
 ) {
     use std::sync::atomic::Ordering;
     unsafe {
@@ -1126,11 +1163,13 @@ fn mic_loop(
         let mut map = PaChannelMap { channels: 2, map: [0; 32] };
         map.map[0] = 1;
         map.map[1] = 2;
+        let device = device.and_then(|name| std::ffi::CString::new(name).ok());
+        let device = device.as_ref().map(|name| name.as_ptr()).unwrap_or(std::ptr::null());
         let stream = pa_simple_new(
             std::ptr::null(),
             b"wcord\0".as_ptr() as *const i8,
             2, // record
-            std::ptr::null(),
+            device,
             b"voice-in\0".as_ptr() as *const i8,
             &spec,
             &map,
@@ -1410,7 +1449,7 @@ mod tests {
         }
         let (endpoint, voice_token) = server.expect("VOICE_SERVER_UPDATE");
         let voice_session_id = voice_session_id.expect("VOICE_STATE_UPDATE");
-        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token);
+        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token, None, None);
 
         let deadline = Instant::now() + Duration::from_secs(25);
         let mut connected = false;
@@ -1487,7 +1526,7 @@ mod tests {
         }
         let (endpoint, voice_token) = server.expect("VOICE_SERVER_UPDATE");
         let voice_session_id = voice_session_id.expect("VOICE_STATE_UPDATE");
-        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token);
+        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token, None, None);
 
         // Wait for the voice socket, then start the stream.
         let deadline = Instant::now() + Duration::from_secs(25);
@@ -1626,7 +1665,7 @@ mod tests {
         }
         let (endpoint, voice_token) = server.expect("VOICE_SERVER_UPDATE");
         let voice_session_id = voice_session_id.expect("VOICE_STATE_UPDATE");
-        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token);
+        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token, None, None);
 
         let deadline = Instant::now() + Duration::from_secs(25);
         let mut connected = false;
@@ -1785,6 +1824,8 @@ mod tests {
                 &format!("ws://127.0.0.1:{ws_port}"),
                 "vtoken",
                 streams_for_client,
+                None,
+                None,
             )
         });
 

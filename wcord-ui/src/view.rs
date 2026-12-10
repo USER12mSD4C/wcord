@@ -2149,6 +2149,12 @@ impl WcordApp {
         }
         icon(paint, pins, ICON_PIN, 15.0, if self.pins_open { self.theme.text_bright } else { self.theme.text_muted });
         self.hit.pins_button = pins;
+        let threads = Rect::new(chat.right() - 190.0, 12.0, 28.0, 24.0);
+        if hovered(self.mouse, threads) {
+            paint.rounded(threads, 5.0, self.theme.background_hover);
+        }
+        icon(paint, threads, ICON_FORUM, 15.0, if self.threads_open { self.theme.text_bright } else { self.theme.text_muted });
+        self.hit.threads_button = threads;
 
         let call_h = self.draw_call_bar(paint, chat);
 
@@ -2192,6 +2198,59 @@ impl WcordApp {
         if self.pins_open {
             self.draw_pins(paint, chat);
         }
+        if self.threads_open {
+            self.draw_threads(paint, chat);
+        }
+    }
+
+    /// Active-threads browser, floating like the pins panel.
+    fn draw_threads(&mut self, paint: &mut Paint, chat: Rect) {
+        let width = 300.0f32.min(chat.w - 24.0);
+        let panel = Rect::new(chat.right() - width - 8.0, HEADER_H + 8.0, width, chat.h - HEADER_H - 24.0);
+        if panel.w < 120.0 {
+            return;
+        }
+        let old_clip = paint.clip;
+        paint.clip = Some(panel);
+        paint.rounded(panel, 8.0, self.theme.background_secondary);
+        paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        paint.text_top(panel.x + 14.0, panel.y + 12.0, "Active threads", 14.0, self.theme.text_bright, false);
+        let close = Rect::new(panel.right() - 32.0, panel.y + 8.0, 24.0, 24.0);
+        if hovered(self.mouse, close) {
+            paint.rounded(close, 5.0, self.theme.background_hover);
+        }
+        icon(paint, close, ICON_CLOSE, 13.0, self.theme.text_muted);
+        self.hit.threads_close = close;
+        let list = Rect::new(panel.x, panel.y + 42.0, panel.w, panel.h - 46.0);
+        paint.clip = Some(list);
+        self.hit.threads_rows.clear();
+        if self.threads_loading {
+            paint.text_top(list.x + 14.0, list.y + 8.0, "Loading...", 12.0, self.theme.text_muted, false);
+        } else if self.active_threads.is_empty() {
+            paint.text_top(list.x + 14.0, list.y + 8.0, "No active threads here.", 12.0, self.theme.text_muted, false);
+        }
+        let mut y = list.y + 4.0 - self.threads_scroll;
+        for thread in self.active_threads.clone() {
+            let row = Rect::new(list.x + 6.0, y, list.w - 12.0, 52.0);
+            y += 56.0;
+            if row.bottom() < list.y || row.y > list.bottom() {
+                continue;
+            }
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 6.0, self.theme.background_hover);
+            }
+            let name = thread.name.clone().unwrap_or_else(|| "thread".into());
+            paint.text_top(row.x + 10.0, row.y + 8.0, &name, 13.0, self.theme.text_bright, false);
+            let replies = thread.message_count.unwrap_or(0);
+            let members = thread.member_count.unwrap_or(0);
+            let meta = format!("{replies} messages - {members} members");
+            paint.text_top(row.x + 10.0, row.y + 28.0, &meta, 10.0, self.theme.text_muted, false);
+            icon(paint, Rect::new(row.right() - 28.0, row.y + 14.0, 20.0, 20.0), ICON_FORUM, 14.0, self.theme.text_muted);
+            self.hit.threads_rows.push((thread.id, row));
+        }
+        self.max_threads_scroll = (y + self.threads_scroll - list.bottom()).max(0.0);
+        paint.clip = old_clip;
+        self.hit.threads_panel = panel;
     }
 
     /// Pinned messages popout, floating over the right of the chat.
@@ -3440,6 +3499,7 @@ impl WcordApp {
 
         let tabs = [
             (SettingsTab::Account, "Account"),
+            (SettingsTab::Voice, "Voice"),
             (SettingsTab::Themes, "Appearance"),
             (SettingsTab::Plugins, "Plugins"),
         ];
@@ -3469,6 +3529,7 @@ impl WcordApp {
             SettingsTab::Account => "Account",
             SettingsTab::Themes => "Appearance",
             SettingsTab::Plugins => "Plugins",
+            SettingsTab::Voice => "Voice",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
         paint.rect(
@@ -3751,6 +3812,21 @@ impl WcordApp {
                 y += 18.0;
                 paint.text_top(content.x + 4.0, y, &format!("config: {}", self.command_dir().display()), 11.0, with_alpha(self.theme.text_muted, 0.7), false);
                 y += 18.0;
+            }
+            SettingsTab::Voice => {
+                paint.text_top(content.x + 4.0, y + 2.0, "Devices", 13.0, self.theme.text_muted, false);
+                y += 22.0;
+                let output = self.config.audio_output.clone().unwrap_or_else(|| "System default".into());
+                self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleOutput, "Output device", &output, false);
+                let input = self.config.audio_input.clone().unwrap_or_else(|| "System default".into());
+                self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleInput, "Input device", &input, false);
+                let camera = self.config.camera.clone().unwrap_or_else(|| "First available".into());
+                self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleCamera, "Camera", &camera, false);
+                let counts = format!("{} outputs - {} inputs - {} cameras", self.audio_outputs.len(), self.audio_inputs.len(), self.cameras.len());
+                self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::RefreshDevices, "Refresh device list", &counts, false);
+                y += 8.0;
+                paint.text_top(content.x + 4.0, y, "Changes apply to the next voice connection.", 11.0, self.theme.text_muted, false);
+                y += 20.0;
             }
         }
         let _ = row_index;

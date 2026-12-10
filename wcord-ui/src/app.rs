@@ -55,6 +55,7 @@ pub enum SettingsTab {
     Themes,
     Plugins,
     Account,
+    Voice,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,10 @@ pub enum SettingsEntry {
     AddAccount,
     ToggleNotifications,
     CycleUiScale,
+    CycleOutput,
+    CycleInput,
+    CycleCamera,
+    RefreshDevices,
     Logout,
 }
 
@@ -235,6 +240,7 @@ pub enum Pending {
     Reaction,
     Pins { channel_id: Snowflake },
     Pin { channel_id: Snowflake, message_id: Snowflake },
+    Threads { channel_id: Snowflake },
 }
 
 /// How an attachment can be opened.
@@ -351,6 +357,10 @@ pub struct Hitboxes {
     pub pins_close: Rect,
     pub pins_unpin: Vec<(Snowflake, Rect)>,
     pub pins_jump: Vec<(Snowflake, Rect)>,
+    pub threads_button: Rect,
+    pub threads_panel: Rect,
+    pub threads_close: Rect,
+    pub threads_rows: Vec<(Snowflake, Rect)>,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -503,6 +513,13 @@ pub struct WcordApp {
     pub pins_loading: bool,
     pub pins_scroll: f32,
     pub max_pins_scroll: f32,
+    /// Active threads browser for `threads_channel`.
+    pub threads_open: bool,
+    pub threads_channel: Option<Snowflake>,
+    pub active_threads: Vec<Channel>,
+    pub threads_loading: bool,
+    pub threads_scroll: f32,
+    pub max_threads_scroll: f32,
     pub login_error: Option<String>,
     pub login_mode: LoginMode,
     pub login_email: TextInput,
@@ -552,6 +569,10 @@ pub struct WcordApp {
     pub hit: Hitboxes,
     pub loaded_older: HashSet<Snowflake>,
     pub joined_threads: HashSet<Snowflake>,
+    /// Available devices, refreshed when the settings screen opens.
+    pub audio_outputs: Vec<String>,
+    pub audio_inputs: Vec<String>,
+    pub cameras: Vec<String>,
 }
 
 impl WcordApp {
@@ -641,6 +662,12 @@ impl WcordApp {
             pins_loading: false,
             pins_scroll: 0.0,
             max_pins_scroll: 0.0,
+            threads_open: false,
+            threads_channel: None,
+            active_threads: Vec::new(),
+            threads_loading: false,
+            threads_scroll: 0.0,
+            max_threads_scroll: 0.0,
             login_error: None,
             login_mode: LoginMode::default(),
             login_email: TextInput::default(),
@@ -686,6 +713,9 @@ impl WcordApp {
             hit: Hitboxes::default(),
             loaded_older: HashSet::new(),
             joined_threads: HashSet::new(),
+            audio_outputs: Vec::new(),
+            audio_inputs: Vec::new(),
+            cameras: Vec::new(),
         };
         for error in plugin_errors {
             app.toast_text(format!("plugin: {error}"));
@@ -1332,6 +1362,12 @@ impl WcordApp {
                     self.pins_loading = false;
                 }
             }
+            RestOutcome::Threads { channel_id, threads } => {
+                if self.threads_channel == Some(channel_id) {
+                    self.active_threads = threads;
+                    self.threads_loading = false;
+                }
+            }
             RestOutcome::Typing | RestOutcome::Acked => {}
             RestOutcome::Done => match pending {
                 Pending::FriendAction { .. } | Pending::AddFriendByName => {
@@ -1507,6 +1543,10 @@ impl WcordApp {
         if self.pinned_channel != Some(channel_id) {
             self.pins_open = false;
             self.pinned_channel = None;
+        }
+        if self.threads_channel != Some(channel_id) {
+            self.threads_open = false;
+            self.threads_channel = None;
         }
         self.active_channel = Some(channel_id);
         self.composer_focused = true;
@@ -1985,6 +2025,29 @@ impl WcordApp {
         self.pinned_channel = None;
     }
 
+    /// Open the active-threads browser for the active channel.
+    pub fn open_threads(&mut self) {
+        let Some(channel_id) = self.active_channel else { return };
+        self.threads_open = true;
+        self.threads_channel = Some(channel_id);
+        self.threads_loading = true;
+        self.active_threads.clear();
+        self.threads_scroll = 0.0;
+        self.request(Pending::Threads { channel_id }, RestRequest::FetchActiveThreads { channel_id });
+    }
+
+    pub fn close_threads(&mut self) {
+        self.threads_open = false;
+        self.threads_channel = None;
+    }
+
+    /// Re-read the audio and camera device lists.
+    pub fn refresh_devices(&mut self) {
+        self.audio_outputs = wcord_core::devices::audio_outputs();
+        self.audio_inputs = wcord_core::devices::audio_inputs();
+        self.cameras = wcord_core::devices::cameras();
+    }
+
     pub fn pin_message(&mut self, channel_id: Snowflake, message_id: Snowflake) {
         self.request(
             Pending::Pin { channel_id, message_id },
@@ -2379,7 +2442,16 @@ impl WcordApp {
         }
         self.voice_started = true;
         self.network
-            .voice_connect(self.voice_guild, self.voice_channel, me.id, &session, &endpoint, &token);
+            .voice_connect(
+                self.voice_guild,
+                self.voice_channel,
+                me.id,
+                &session,
+                &endpoint,
+                &token,
+                self.config.audio_output.clone(),
+                self.config.audio_input.clone(),
+            );
     }
 
     /// Apply one event from the voice worker.

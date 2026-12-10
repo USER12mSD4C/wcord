@@ -66,6 +66,15 @@ pub struct Config {
     /// Manual guild-rail order (server ids); empty means Discord's order.
     #[serde(default)]
     pub guild_order: Vec<u64>,
+    /// PulseAudio sink name for voice playback; None is the system default.
+    #[serde(default)]
+    pub audio_output: Option<String>,
+    /// PulseAudio source name for the microphone; None is the system default.
+    #[serde(default)]
+    pub audio_input: Option<String>,
+    /// V4L2 camera device for outgoing video; None is the first available.
+    #[serde(default)]
+    pub camera: Option<String>,
 }
 
 impl Default for Config {
@@ -85,6 +94,9 @@ impl Default for Config {
             ui_scale: 1.15,
             saved_gifs: Vec::new(),
             guild_order: Vec::new(),
+            audio_output: None,
+            audio_input: None,
+            camera: None,
         }
     }
 }
