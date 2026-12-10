@@ -623,6 +623,10 @@ pub struct Invite {
     pub approximate_presence_count: Option<u64>,
     #[serde(default)]
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub uses: u32,
+    #[serde(default)]
+    pub max_uses: u32,
 }
 
 /// Partial guild inside an invite preview.

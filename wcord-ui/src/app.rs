@@ -101,6 +101,7 @@ pub enum ContextIcon {
     Mention,
     Join,
     Pin,
+    Settings,
 }
 
 /// One entry of a right-click menu.
@@ -136,6 +137,7 @@ pub enum ContextAction {
     Mention(Snowflake),
     JoinChannel(Snowflake),
     Pin { channel: Snowflake, message: Snowflake },
+    ServerSettings(Snowflake),
     Unpin { channel: Snowflake, message: Snowflake },
     ViewPins { channel: Snowflake },
 }
@@ -146,6 +148,47 @@ pub struct ContextMenu {
     pub x: f32,
     pub y: f32,
     pub entries: Vec<ContextEntry>,
+}
+
+/// Sections of the server settings panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerSettingsTab {
+    #[default]
+    Overview,
+    Channels,
+    Invites,
+}
+
+/// What a server settings row does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerSettingsAction {
+    Tab(ServerSettingsTab),
+    FocusName,
+    SaveName,
+    FocusChannel,
+    CreateText,
+    CreateVoice,
+    DeleteChannel(Snowflake),
+    CreateInvite,
+    FetchInvites,
+    RevokeInvite(String),
+}
+
+/// Open server settings panel.
+#[derive(Debug, Default, Clone)]
+pub struct ServerSettings {
+    pub guild_id: Snowflake,
+    pub tab: ServerSettingsTab,
+    /// Editable server name (Overview).
+    pub name: crate::widgets::TextInput,
+    pub name_focused: bool,
+    /// New channel name (Channels).
+    pub channel_name: crate::widgets::TextInput,
+    pub channel_focused: bool,
+    pub invites: Vec<Invite>,
+    pub invites_loading: bool,
+    pub scroll: f32,
+    pub max_scroll: f32,
 }
 
 /// Image opened in the full-window viewer.
@@ -241,6 +284,7 @@ pub enum Pending {
     Pins { channel_id: Snowflake },
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
+    Server,
 }
 
 /// How an attachment can be opened.
@@ -361,6 +405,12 @@ pub struct Hitboxes {
     pub threads_panel: Rect,
     pub threads_close: Rect,
     pub threads_rows: Vec<(Snowflake, Rect)>,
+    pub server_settings_panel: Rect,
+    pub server_settings_close: Rect,
+    pub server_settings_tabs: Vec<(ServerSettingsTab, Rect)>,
+    pub server_settings_rows: Vec<(ServerSettingsAction, Rect)>,
+    pub server_name_input: Rect,
+    pub server_channel_input: Rect,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -486,6 +536,8 @@ pub struct WcordApp {
     pub screen_picker: Option<Vec<crate::screen_pick::ScreenSource>>,
     /// The open right-click menu, if any.
     pub context_menu: Option<ContextMenu>,
+    /// Server settings for a guild, when open.
+    pub server_settings: Option<ServerSettings>,
     /// Last drawn canvas size, used to size the screen capture.
     pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
@@ -641,6 +693,7 @@ impl WcordApp {
             screen_sharing: false,
             screen_picker: None,
             context_menu: None,
+            server_settings: None,
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,
@@ -1362,6 +1415,22 @@ impl WcordApp {
                     self.pins_loading = false;
                 }
             }
+            RestOutcome::ChannelCreated(channel) => {
+                self.state.apply(&wcord_core::discord::gateway::GatewayEvent::ChannelCreate(Box::new(channel)));
+                self.toast_text("channel created");
+            }
+            RestOutcome::InviteCreated(invite) => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.invites.push(*invite);
+                }
+                self.toast_text("invite created");
+            }
+            RestOutcome::GuildInvites(invites) => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.invites = invites;
+                    settings.invites_loading = false;
+                }
+            }
             RestOutcome::Threads { channel_id, threads } => {
                 if self.threads_channel == Some(channel_id) {
                     self.active_threads = threads;
@@ -2060,6 +2129,82 @@ impl WcordApp {
             Pending::Pin { channel_id, message_id },
             RestRequest::UnpinMessage { channel_id, message_id },
         );
+    }
+
+    /// Open server settings for a guild.
+    pub fn open_server_settings(&mut self, guild_id: Snowflake) {
+        let name = self.state.guilds.get(&guild_id).map(|guild| guild.name.clone()).unwrap_or_default();
+        self.server_settings = Some(ServerSettings {
+            guild_id,
+            name: crate::widgets::TextInput::new(name),
+            ..Default::default()
+        });
+        self.dirty = true;
+    }
+
+    pub fn close_server_settings(&mut self) {
+        self.server_settings = None;
+        self.dirty = true;
+    }
+
+    pub fn save_server_name(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let name = settings.name.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let guild_id = settings.guild_id;
+        self.request(Pending::Server, RestRequest::GuildEdit { guild_id, name });
+    }
+
+    pub fn create_server_channel(&mut self, kind: u8) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        let mut name = settings.channel_name.text.trim().to_string();
+        if name.is_empty() {
+            name = if kind == wcord_core::discord::model::CHANNEL_VOICE {
+                "new-voice".to_string()
+            } else {
+                "new-channel".to_string()
+            };
+        }
+        self.request(Pending::Server, RestRequest::CreateGuildChannel { guild_id, name, kind });
+        if let Some(settings) = &mut self.server_settings {
+            settings.channel_name.clear();
+        }
+    }
+
+    pub fn delete_server_channel(&mut self, channel_id: Snowflake) {
+        self.request(Pending::Server, RestRequest::DeleteChannel { channel_id });
+    }
+
+    pub fn fetch_server_invites(&mut self) {
+        let Some(settings) = &mut self.server_settings else { return };
+        settings.invites_loading = true;
+        let guild_id = settings.guild_id;
+        self.request(Pending::Server, RestRequest::FetchGuildInvites { guild_id });
+    }
+
+    pub fn create_server_invite(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        let channel = self
+            .active_channel
+            .filter(|id| {
+                self.state.channel(*id).map(|channel| channel.guild_id == Some(guild_id)).unwrap_or(false)
+            })
+            .or_else(|| {
+                self.state
+                    .guild_channels(guild_id)
+                    .into_iter()
+                    .find(|id| self.state.channel(*id).map(|channel| channel.is_text_like()).unwrap_or(false))
+            });
+        let Some(channel_id) = channel else { return };
+        self.request(Pending::Server, RestRequest::CreateInvite { channel_id });
+    }
+
+    pub fn revoke_server_invite(&mut self, code: String) {
+        self.request(Pending::Server, RestRequest::DeleteInvite { code });
     }
 
     pub fn open_profile(&mut self, user_id: Snowflake) {

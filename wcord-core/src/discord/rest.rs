@@ -57,6 +57,13 @@ pub enum RestRequest {
     FetchDiscoverableGuilds { offset: u32, limit: u16 },
     /// A page of guild members, ordered by user id.
     FetchGuildMembers { guild_id: Snowflake, after: Option<Snowflake>, limit: u16 },
+
+    GuildEdit { guild_id: Snowflake, name: String },
+    CreateGuildChannel { guild_id: Snowflake, name: String, kind: u8 },
+    DeleteChannel { channel_id: Snowflake },
+    CreateInvite { channel_id: Snowflake },
+    FetchGuildInvites { guild_id: Snowflake },
+    DeleteInvite { code: String },
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +90,9 @@ pub enum RestOutcome {
     DiscoverableGuilds { guilds: Vec<DiscoverableGuild>, total: u32, offset: u32 },
     GuildMembers { guild_id: Snowflake, members: Vec<Member> },
     Error { status: Option<u16>, message: String, retry_after: Option<f64> },
+    ChannelCreated(Channel),
+    InviteCreated(Box<Invite>),
+    GuildInvites(Vec<Invite>),
 }
 
 #[derive(Debug, Clone)]
@@ -182,7 +192,11 @@ impl RestRequest {
             RestRequest::SendTyping { .. } | RestRequest::AckMessage { .. } => "POST",
             RestRequest::CreateDm { .. } | RestRequest::JoinInvite { .. } => "POST",
             RestRequest::JoinGuild { .. } => "PUT",
-        }
+                    RestRequest::GuildEdit { .. } => "PATCH",
+            RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
+            RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
+            RestRequest::FetchGuildInvites { .. } => "GET",
+}
     }
 
     fn path(&self, api_base: &str) -> String {
@@ -269,7 +283,13 @@ impl RestRequest {
                     )
                 }
             }
-        }
+                    RestRequest::GuildEdit { guild_id, .. } => format!("{api_base}/guilds/{guild_id}"),
+            RestRequest::CreateGuildChannel { guild_id, .. } => format!("{api_base}/guilds/{guild_id}/channels"),
+            RestRequest::DeleteChannel { channel_id } => format!("{api_base}/channels/{channel_id}"),
+            RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
+            RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
+            RestRequest::DeleteInvite { code } => format!("{api_base}/invites/{code}"),
+}
     }
 
     fn rate_key(&self) -> String {
@@ -314,7 +334,13 @@ impl RestRequest {
             RestRequest::JoinGuild { .. } => "PUT /guilds/members/@me".into(),
             RestRequest::FetchDiscoverableGuilds { .. } => "GET /discoverable-guilds".into(),
             RestRequest::FetchGuildMembers { guild_id, .. } => format!("GET /guilds/{guild_id}/members"),
-        }
+                    RestRequest::GuildEdit { guild_id, .. } => format!("PATCH /guilds/{guild_id}"),
+            RestRequest::CreateGuildChannel { guild_id, .. } => format!("POST /guilds/{guild_id}/channels"),
+            RestRequest::DeleteChannel { channel_id } => format!("DELETE /channels/{channel_id}"),
+            RestRequest::CreateInvite { channel_id } => format!("POST /channels/{channel_id}/invites"),
+            RestRequest::FetchGuildInvites { guild_id } => format!("GET /guilds/{guild_id}/invites"),
+            RestRequest::DeleteInvite { code } => format!("DELETE /invites/{code}"),
+}
     }
 
     fn body(&self) -> RequestBody {
@@ -340,6 +366,13 @@ impl RestRequest {
             RestRequest::AddFriendByName { username } => RequestBody::Json(json!({ "username": username })),
             RestRequest::CreateThreadFromMessage { name, .. } => {
                 RequestBody::Json(json!({ "name": name, "auto_archive_duration": 1440 }))
+            }
+            RestRequest::GuildEdit { name, .. } => RequestBody::Json(json!({ "name": name })),
+            RestRequest::CreateGuildChannel { name, kind, .. } => {
+                RequestBody::Json(json!({ "name": name, "type": kind }))
+            }
+            RestRequest::CreateInvite { .. } => {
+                RequestBody::Json(json!({ "max_age": 86400, "max_uses": 0 }))
             }
             _ => RequestBody::None,
         }
@@ -497,7 +530,10 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None },
             }
         }
-        RestRequest::PinMessage { .. } | RestRequest::UnpinMessage { .. } => RestOutcome::Done,
+        RestRequest::PinMessage { .. }
+        | RestRequest::UnpinMessage { .. }
+        | RestRequest::DeleteChannel { .. }
+        | RestRequest::DeleteInvite { .. } => RestOutcome::Done,
         RestRequest::FetchPins { channel_id } => match serde_json::from_value::<Vec<Message>>(value) {
             Ok(mut messages) => {
                 // Discord returns newest first; the panel reads top-down.
@@ -573,7 +609,17 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad gif payload: {e}"), retry_after: None },
             }
         }
-    }
+            RestRequest::GuildEdit { .. } => RestOutcome::Done,
+        RestRequest::CreateGuildChannel { .. } => serde_json::from_value::<Channel>(value)
+            .map(RestOutcome::ChannelCreated)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad channel payload: {e}"), retry_after: None }),
+        RestRequest::CreateInvite { .. } => serde_json::from_value::<Invite>(value)
+            .map(|invite| RestOutcome::InviteCreated(Box::new(invite)))
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad invite payload: {e}"), retry_after: None }),
+        RestRequest::FetchGuildInvites { .. } => serde_json::from_value::<Vec<Invite>>(value)
+            .map(RestOutcome::GuildInvites)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad invites payload: {e}"), retry_after: None }),
+}
 }
 
 fn execute(
@@ -620,6 +666,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } => RestOutcome::Acked,
@@ -744,6 +791,61 @@ mod tests {
         let unpin = RestRequest::UnpinMessage { channel_id: 7, message_id: 9 };
         assert_eq!(unpin.method(), "DELETE");
         assert_eq!(unpin.path("https://x/api"), "https://x/api/channels/7/pins/9");
+    }
+
+    #[test]
+    fn server_management_requests_use_admin_endpoints() {
+        let edit = RestRequest::GuildEdit { guild_id: 10, name: "New".into() };
+        assert_eq!(edit.method(), "PATCH");
+        assert_eq!(edit.path("https://x/api"), "https://x/api/guilds/10");
+        match edit.body() {
+            RequestBody::Json(body) => assert_eq!(body["name"], "New"),
+            _ => panic!("expected a JSON body"),
+        }
+        let create = RestRequest::CreateGuildChannel { guild_id: 10, name: "general".into(), kind: 0 };
+        assert_eq!(create.method(), "POST");
+        assert_eq!(create.path("https://x/api"), "https://x/api/guilds/10/channels");
+        match create.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "general");
+                assert_eq!(body["type"], 0);
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        let delete = RestRequest::DeleteChannel { channel_id: 11 };
+        assert_eq!(delete.method(), "DELETE");
+        assert_eq!(delete.path("https://x/api"), "https://x/api/channels/11");
+        let invite = RestRequest::CreateInvite { channel_id: 11 };
+        assert_eq!(invite.method(), "POST");
+        assert_eq!(invite.path("https://x/api"), "https://x/api/channels/11/invites");
+        let invites = RestRequest::FetchGuildInvites { guild_id: 10 };
+        assert_eq!(invites.method(), "GET");
+        assert_eq!(invites.path("https://x/api"), "https://x/api/guilds/10/invites");
+        let revoke = RestRequest::DeleteInvite { code: "abc".into() };
+        assert_eq!(revoke.method(), "DELETE");
+        assert_eq!(revoke.path("https://x/api"), "https://x/api/invites/abc");
+    }
+
+    #[test]
+    fn created_channels_and_invites_are_parsed() {
+        let channel = serde_json::json!({"id": "30", "type": 0, "name": "general", "guild_id": "10"});
+        match outcome_from_json(&RestRequest::CreateGuildChannel { guild_id: 10, name: "general".into(), kind: 0 }, channel) {
+            RestOutcome::ChannelCreated(channel) => assert_eq!(channel.id, 30),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let invite = serde_json::json!({"code": "abc", "channel": {"id": "11", "name": "general"}, "uses": 2, "max_uses": 0});
+        match outcome_from_json(&RestRequest::CreateInvite { channel_id: 11 }, invite) {
+            RestOutcome::InviteCreated(invite) => {
+                assert_eq!(invite.code, "abc");
+                assert_eq!(invite.uses, 2);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let invites = serde_json::json!([{"code": "a"}, {"code": "b"}]);
+        match outcome_from_json(&RestRequest::FetchGuildInvites { guild_id: 10 }, invites) {
+            RestOutcome::GuildInvites(invites) => assert_eq!(invites.len(), 2),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]

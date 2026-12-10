@@ -143,6 +143,10 @@ impl WcordApp {
             }
             return;
         }
+        if self.server_settings.is_some() {
+            self.server_settings_key(&key.logical_key);
+            return;
+        }
 
         // Video playback is modal: Esc stops it.
         if self.video.is_some() {
@@ -645,6 +649,26 @@ impl WcordApp {
             }
             return;
         }
+        if self.server_settings.is_some() {
+            if self.hit.server_settings_close.contains(position) {
+                self.close_server_settings();
+            } else if let Some((tab, _)) =
+                self.hit.server_settings_tabs.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                self.run_server_settings_action(crate::app::ServerSettingsAction::Tab(tab));
+            } else if let Some((action, _)) =
+                self.hit.server_settings_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                self.run_server_settings_action(action);
+            } else if !self.hit.server_settings_panel.contains(position) {
+                self.close_server_settings();
+            } else if let Some(settings) = &mut self.server_settings {
+                // A click on the panel background drops input focus.
+                settings.name_focused = false;
+                settings.channel_focused = false;
+            }
+            return;
+        }
         if self.hit.pins_button.contains(position) {
             if self.pins_open {
                 self.close_pins();
@@ -1127,6 +1151,7 @@ impl WcordApp {
             || self.screen_picker.is_some()
             || self.viewer.is_some()
             || self.video.is_some()
+            || self.server_settings.is_some()
         {
             return;
         }
@@ -1225,6 +1250,11 @@ impl WcordApp {
         {
             use crate::app::{ContextAction, ContextEntry, ContextIcon};
             entries.push(ContextEntry::new(
+                "Server settings",
+                ContextIcon::Settings,
+                ContextAction::ServerSettings(guild),
+            ));
+            entries.push(ContextEntry::new(
                 "Copy server ID",
                 ContextIcon::Copy,
                 ContextAction::CopyText(guild.to_string()),
@@ -1272,12 +1302,112 @@ impl WcordApp {
             ContextAction::JoinChannel(channel) => self.select_channel(channel),
             ContextAction::Pin { channel, message } => self.pin_message(channel, message),
             ContextAction::Unpin { channel, message } => self.unpin_message(channel, message),
+            ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
             ContextAction::ViewPins { channel } => {
                 if self.active_channel != Some(channel) {
                     self.select_channel(channel);
                 }
                 self.open_pins();
             }
+        }
+        self.dirty = true;
+    }
+
+    /// Keyboard for the server settings overlay: text fields, Enter, Esc.
+    fn server_settings_key(&mut self, key: &Key) {
+        let named = match key {
+            Key::Named(named) => Some(*named),
+            _ => None,
+        };
+        if named == Some(NamedKey::Escape) {
+            let focused = self
+                .server_settings
+                .as_ref()
+                .map(|settings| settings.name_focused || settings.channel_focused)
+                .unwrap_or(false);
+            if focused {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.name_focused = false;
+                    settings.channel_focused = false;
+                }
+            } else {
+                self.close_server_settings();
+            }
+            self.dirty = true;
+            return;
+        }
+        if named == Some(NamedKey::Enter) {
+            let (name_focused, channel_focused) = self
+                .server_settings
+                .as_ref()
+                .map(|settings| (settings.name_focused, settings.channel_focused))
+                .unwrap_or((false, false));
+            if name_focused {
+                self.save_server_name();
+            } else if channel_focused {
+                self.create_server_channel(wcord_core::discord::model::CHANNEL_TEXT);
+            }
+            self.dirty = true;
+            return;
+        }
+        if let Some(settings) = &mut self.server_settings {
+            let input = if settings.name_focused {
+                Some(&mut settings.name)
+            } else if settings.channel_focused {
+                Some(&mut settings.channel_name)
+            } else {
+                None
+            };
+            if let Some(input) = input {
+                match key {
+                    Key::Character(text) => input.insert(text),
+                    Key::Named(NamedKey::Space) => input.insert(" "),
+                    Key::Named(NamedKey::Backspace) => input.backspace(),
+                    Key::Named(NamedKey::Delete) => input.delete(),
+                    Key::Named(NamedKey::ArrowLeft) => input.left(),
+                    Key::Named(NamedKey::ArrowRight) => input.right(),
+                    Key::Named(NamedKey::Home) => input.home(),
+                    Key::Named(NamedKey::End) => input.end(),
+                    _ => {}
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Run a control of the server settings overlay.
+    fn run_server_settings_action(&mut self, action: crate::app::ServerSettingsAction) {
+        use crate::app::{ServerSettingsAction as Action, ServerSettingsTab};
+        match action {
+            Action::Tab(tab) => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.tab = tab;
+                    settings.name_focused = false;
+                    settings.channel_focused = false;
+                }
+                if tab == ServerSettingsTab::Invites {
+                    self.fetch_server_invites();
+                }
+            }
+            Action::FocusName => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.name_focused = true;
+                    settings.channel_focused = false;
+                }
+            }
+            Action::FocusChannel => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.channel_focused = true;
+                    settings.name_focused = false;
+                }
+            }
+            Action::SaveName => self.save_server_name(),
+            Action::CreateText => self.create_server_channel(wcord_core::discord::model::CHANNEL_TEXT),
+            Action::CreateVoice => self.create_server_channel(wcord_core::discord::model::CHANNEL_VOICE),
+            Action::DeleteChannel(channel_id) => self.delete_server_channel(channel_id),
+            Action::CreateInvite => self.create_server_invite(),
+            Action::FetchInvites => self.fetch_server_invites(),
+            Action::RevokeInvite(code) => self.revoke_server_invite(code),
         }
         self.dirty = true;
     }
@@ -1293,6 +1423,15 @@ impl WcordApp {
     fn on_scroll(&mut self, amount: f32) {
         if self.threads_open && self.mouse.map(|p| self.hit.threads_panel.contains(p)).unwrap_or(false) {
             self.threads_scroll = (self.threads_scroll - amount).clamp(0.0, self.max_threads_scroll);
+            self.dirty = true;
+            return;
+        }
+        if self.server_settings.is_some()
+            && self.mouse.map(|p| self.hit.server_settings_panel.contains(p)).unwrap_or(false)
+        {
+            if let Some(settings) = &mut self.server_settings {
+                settings.scroll = (settings.scroll - amount).clamp(0.0, settings.max_scroll);
+            }
             self.dirty = true;
             return;
         }
@@ -1595,6 +1734,86 @@ mod tests {
                 "settings tab is missing a device row"
             );
         }
+    }
+
+    #[test]
+    fn server_settings_manage_channels_and_names() {
+        use crate::app::{ServerSettingsAction, ServerSettingsTab};
+        use winit::keyboard::Key;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+
+        // The guild's menu opens the server settings panel.
+        let (guild, guild_rect) = app
+            .hit
+            .guild_buttons
+            .iter()
+            .find(|(id, _)| *id == Some(10))
+            .cloned()
+            .expect("guild button");
+        assert_eq!(guild, Some(10));
+        app.on_right_click(glam::Vec2::new(guild_rect.x + 4.0, guild_rect.y + 4.0));
+        let menu = app.context_menu.clone().expect("guild menu");
+        // Menu rows exist after the next redraw.
+        app.draw(&mut canvas);
+        let (_, row) = app
+            .hit
+            .context_rows
+            .iter()
+            .find(|(index, _)| menu.entries.get(*index).map(|e| e.label == "Server settings").unwrap_or(false))
+            .cloned()
+            .expect("server settings row");
+        app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        assert!(app.server_settings.is_some());
+        app.draw(&mut canvas);
+        assert!(app.hit.server_settings_panel.w > 700.0);
+        assert_eq!(app.hit.server_settings_tabs.len(), 3);
+
+        // Channels tab: focus the name field, type, create.
+        let (_, channels_tab) = app
+            .hit
+            .server_settings_tabs
+            .iter()
+            .find(|(tab, _)| *tab == ServerSettingsTab::Channels)
+            .cloned()
+            .expect("channels tab");
+        app.on_click(glam::Vec2::new(channels_tab.x + 8.0, channels_tab.y + 8.0));
+        assert_eq!(app.server_settings.as_ref().map(|s| s.tab), Some(ServerSettingsTab::Channels));
+        app.draw(&mut canvas);
+        let input = app.hit.server_channel_input;
+        app.on_click(glam::Vec2::new(input.x + 5.0, input.y + 5.0));
+        assert!(app.server_settings.as_ref().map(|s| s.channel_focused).unwrap_or(false));
+        app.server_settings_key(&Key::Character("new".into()));
+        assert_eq!(app.server_settings.as_ref().map(|s| s.channel_name.text.clone()), Some("new".into()));
+        app.server_settings_key(&Key::Named(winit::keyboard::NamedKey::Enter));
+        // Creating clears the field.
+        assert_eq!(app.server_settings.as_ref().map(|s| s.channel_name.text.clone()), Some(String::new()));
+
+        // Overview: focus the server name, edit, save.
+        let (_, overview) = app
+            .hit
+            .server_settings_tabs
+            .iter()
+            .find(|(tab, _)| *tab == ServerSettingsTab::Overview)
+            .cloned()
+            .expect("overview tab");
+        app.on_click(glam::Vec2::new(overview.x + 8.0, overview.y + 8.0));
+        app.draw(&mut canvas);
+        let name_input = app.hit.server_name_input;
+        app.on_click(glam::Vec2::new(name_input.x + 5.0, name_input.y + 5.0));
+        assert!(app.server_settings.as_ref().map(|s| s.name_focused).unwrap_or(false));
+        app.server_settings_key(&Key::Named(winit::keyboard::NamedKey::End));
+        app.server_settings_key(&Key::Character("!".into()));
+        assert!(app.server_settings.as_ref().map(|s| s.name.text.ends_with('!')).unwrap_or(false));
+        app.run_server_settings_action(ServerSettingsAction::SaveName);
+
+        // Esc first drops input focus, then closes the panel.
+        app.server_settings_key(&Key::Named(winit::keyboard::NamedKey::Escape));
+        assert!(app.server_settings.as_ref().map(|s| !s.name_focused).unwrap_or(false));
+        app.server_settings_key(&Key::Named(winit::keyboard::NamedKey::Escape));
+        assert!(app.server_settings.is_none());
     }
 
     #[test]

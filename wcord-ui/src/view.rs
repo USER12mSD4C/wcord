@@ -2,7 +2,7 @@
 //! exposes raw primitives), which keeps scrolling and clipping exact and
 //! avoids a retain-mode widget tree.
 
-use crate::app::{now_millis, AddServerTab, ContextIcon, FriendAction, Hitboxes, LoginField, LoginMode, MediaKind, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
+use crate::app::{now_millis, AddServerTab, ContextIcon, FriendAction, Hitboxes, LoginField, LoginMode, MediaKind, Rect, Screen, ServerSettingsAction, ServerSettingsTab, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
 use crate::theme::{Color, Theme};
 use crate::widgets::{
     display_text, display_text_keep_emoji, message_date, message_time, mix, qr_layout, role_color,
@@ -775,7 +775,16 @@ impl WcordApp {
         match self.screen {
             Screen::Login => self.draw_login(&mut paint, screen),
             Screen::Main => {
-                if self.search_open {
+                if self.server_settings.is_some() {
+                    // Text is drawn in a separate pass by yhandi; suppress the
+                    // background's text so it cannot bleed over the panel.
+                    paint.text_enabled = false;
+                    self.draw_main(&mut paint, screen);
+                    paint.text_enabled = true;
+                    paint.layer = 1.0;
+                    self.draw_server_settings(&mut paint, screen);
+                    paint.layer = 0.0;
+                } else if self.search_open {
                     // yhandi draws all text after all primitives; suppress the
                     // background text so it cannot bleed over the overlay.
                     paint.text_enabled = false;
@@ -2309,6 +2318,188 @@ impl WcordApp {
         self.max_pins_scroll = (y + self.pins_scroll - list.bottom()).max(0.0);
         paint.clip = old_clip;
         self.hit.pins_panel = panel;
+    }
+
+    /// Server settings overlay: overview, channels and invites.
+    fn draw_server_settings(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(settings) = self.server_settings.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.5]);
+        let panel = screen.inset(28.0);
+        self.hit.server_settings_panel = panel;
+        paint.rounded(panel, 10.0, self.theme.background_primary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.text_muted, 0.3));
+
+        let nav_w = (screen.w * 0.17).clamp(200.0, 260.0);
+        let nav = Rect::new(panel.x, panel.y, nav_w, panel.h);
+        paint.rounded(nav, 10.0, self.theme.background_secondary);
+        paint.text_top(nav.x + 20.0, nav.y + 18.0, "Server settings", 17.0, self.theme.text_bright, false);
+        let guild_name = self.state.guilds.get(&settings.guild_id).map(|g| g.name.clone()).unwrap_or_default();
+        paint.text_top(nav.x + 20.0, nav.y + 40.0, &guild_name, 11.0, self.theme.text_muted, false);
+
+        let close = Rect::new(panel.right() - 42.0, panel.y + 14.0, 28.0, 28.0);
+        if hovered(self.mouse, close) {
+            paint.rounded(close, 6.0, self.theme.background_hover);
+        }
+        icon(paint, close, ICON_CLOSE, 14.0, self.theme.text_normal);
+        self.hit.server_settings_close = close;
+
+        self.hit.server_settings_tabs.clear();
+        let tabs = [
+            (ServerSettingsTab::Overview, "Overview"),
+            (ServerSettingsTab::Channels, "Channels"),
+            (ServerSettingsTab::Invites, "Invites"),
+        ];
+        let mut tab_y = nav.y + 66.0;
+        for (tab, label) in tabs {
+            let rect = Rect::new(nav.x + 10.0, tab_y, nav.w - 20.0, 34.0);
+            let active = settings.tab == tab;
+            if active {
+                paint.rounded(rect, 6.0, with_alpha(self.theme.accent, 0.28));
+            } else if hovered(self.mouse, rect) {
+                paint.rounded(rect, 6.0, self.theme.background_hover);
+            }
+            paint.text_in(Rect::new(rect.x + 12.0, rect.y, rect.w - 12.0, rect.h), label, 13.0, if active { self.theme.text_bright } else { self.theme.text_normal }, false, rect.w - 12.0);
+            self.hit.server_settings_tabs.push((tab, rect));
+            tab_y += 38.0;
+        }
+
+        let body = Rect::new(nav.right(), panel.y, panel.right() - nav.right(), panel.h);
+        let heading = match settings.tab {
+            ServerSettingsTab::Overview => "Overview",
+            ServerSettingsTab::Channels => "Channels",
+            ServerSettingsTab::Invites => "Invites",
+        };
+        paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
+        paint.rect(Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0), with_alpha(self.theme.border, 0.8));
+        let content_w = (body.w - 64.0).min(740.0);
+        let content = Rect::new(body.x + (body.w - content_w) / 2.0, body.y + 68.0, content_w, body.h - 88.0);
+        let old_clip = paint.clip;
+        paint.clip = Some(content);
+        self.hit.server_settings_rows.clear();
+        let mut y = content.y - settings.scroll;
+        let mut max_y = content.y;
+
+        match settings.tab {
+            ServerSettingsTab::Overview => {
+                paint.text_top(content.x + 4.0, y, "Server name", 12.0, self.theme.text_muted, false);
+                y += 20.0;
+                let input = Rect::new(content.x, y, (content.w - 120.0).max(120.0), 32.0);
+                paint.rounded(input, 6.0, self.theme.background_input);
+                paint.bordered(input, 6.0, [0.0; 4], 1.0, if settings.name_focused { self.theme.accent } else { with_alpha(self.theme.border, 0.8) });
+                paint.text_in(Rect::new(input.x + 10.0, input.y, input.w - 20.0, input.h), &settings.name.text, 13.0, self.theme.text_normal, false, input.w - 20.0);
+                self.hit.server_name_input = input;
+                self.hit.server_settings_rows.push((ServerSettingsAction::FocusName, input));
+                let save = Rect::new(input.right() + 10.0, y, 100.0, 32.0);
+                paint.rounded(save, 6.0, if hovered(self.mouse, save) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+                paint.centered_text(save.x + save.w / 2.0, save.y + 8.0, "Save", 12.0, [1.0; 4], false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::SaveName, save));
+                y += 52.0;
+                let members = self.state.guilds.get(&settings.guild_id).map(|g| g.members.len()).unwrap_or(0);
+                let channels = self.state.guild_channels(settings.guild_id).len();
+                paint.text_top(content.x + 4.0, y, &format!("Server ID: {}", settings.guild_id), 12.0, self.theme.text_normal, false);
+                y += 24.0;
+                paint.text_top(content.x + 4.0, y, &format!("{members} members - {channels} channels"), 12.0, self.theme.text_normal, false);
+                y += 24.0;
+            }
+            ServerSettingsTab::Channels => {
+                paint.text_top(content.x + 4.0, y, "New channel", 12.0, self.theme.text_muted, false);
+                y += 20.0;
+                let input = Rect::new(content.x, y, (content.w - 270.0).max(120.0), 32.0);
+                paint.rounded(input, 6.0, self.theme.background_input);
+                paint.bordered(input, 6.0, [0.0; 4], 1.0, if settings.channel_focused { self.theme.accent } else { with_alpha(self.theme.border, 0.8) });
+                paint.text_in(Rect::new(input.x + 10.0, input.y, input.w - 20.0, input.h), &settings.channel_name.text, 13.0, self.theme.text_normal, false, input.w - 20.0);
+                self.hit.server_channel_input = input;
+                self.hit.server_settings_rows.push((ServerSettingsAction::FocusChannel, input));
+                let text_button = Rect::new(input.right() + 8.0, y, 120.0, 32.0);
+                paint.rounded(text_button, 6.0, if hovered(self.mouse, text_button) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+                paint.centered_text(text_button.x + text_button.w / 2.0, text_button.y + 8.0, "Create text", 12.0, [1.0; 4], false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::CreateText, text_button));
+                let voice_button = Rect::new(text_button.right() + 8.0, y, 120.0, 32.0);
+                paint.rounded(voice_button, 6.0, if hovered(self.mouse, voice_button) { self.theme.background_hover } else { self.theme.background_selected });
+                paint.centered_text(voice_button.x + voice_button.w / 2.0, voice_button.y + 8.0, "Create voice", 12.0, self.theme.text_normal, false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::CreateVoice, voice_button));
+                y += 46.0;
+                for channel_id in self.state.guild_channels(settings.guild_id) {
+                    let Some(channel) = self.state.channel(channel_id) else { continue };
+                    if channel.kind == 4 {
+                        continue;
+                    }
+                    let voice = channel.kind == wcord_core::discord::model::CHANNEL_VOICE;
+                    let name = channel.name.clone().unwrap_or_default();
+                    let row = Rect::new(content.x, y, content.w, 30.0);
+                    y += 32.0;
+                    max_y = max_y.max(row.bottom());
+                    if row.bottom() < content.y || row.y > content.bottom() {
+                        continue;
+                    }
+                    if hovered(self.mouse, row) {
+                        paint.rounded(row, 5.0, self.theme.background_hover);
+                    }
+                    if voice {
+                        icon(paint, Rect::new(row.x + 6.0, row.y, 20.0, row.h), ICON_VOLUME, 13.0, self.theme.text_muted);
+                    } else {
+                        paint.text_top(row.x + 12.0, row.y + 6.0, "#", 13.0, self.theme.text_muted, false);
+                    }
+                    paint.text_in(Rect::new(row.x + 34.0, row.y, row.w - 70.0, row.h), &name, 13.0, self.theme.text_normal, false, row.w - 70.0);
+                    let delete = Rect::new(row.right() - 28.0, row.y + 4.0, 22.0, 22.0);
+                    if hovered(self.mouse, delete) {
+                        paint.rounded(delete, 4.0, with_alpha(self.theme.danger, 0.25));
+                    }
+                    icon(paint, delete, ICON_DELETE, 12.0, self.theme.danger);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::DeleteChannel(channel_id), delete));
+                }
+            }
+            ServerSettingsTab::Invites => {
+                let create = Rect::new(content.x, y, 140.0, 30.0);
+                paint.rounded(create, 6.0, if hovered(self.mouse, create) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+                paint.centered_text(create.x + create.w / 2.0, create.y + 7.0, "Create invite", 12.0, [1.0; 4], false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::CreateInvite, create));
+                let refresh = Rect::new(create.right() + 8.0, y, 100.0, 30.0);
+                paint.rounded(refresh, 6.0, if hovered(self.mouse, refresh) { self.theme.background_hover } else { self.theme.background_selected });
+                paint.centered_text(refresh.x + refresh.w / 2.0, refresh.y + 7.0, "Refresh", 12.0, self.theme.text_normal, false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::FetchInvites, refresh));
+                y += 42.0;
+                if settings.invites_loading {
+                    paint.text_top(content.x + 4.0, y, "Loading...", 12.0, self.theme.text_muted, false);
+                    y += 22.0;
+                } else if settings.invites.is_empty() {
+                    paint.text_top(content.x + 4.0, y, "No invites loaded.", 12.0, self.theme.text_muted, false);
+                    y += 22.0;
+                }
+                for invite in &settings.invites {
+                    let row = Rect::new(content.x, y, content.w, 32.0);
+                    y += 34.0;
+                    max_y = max_y.max(row.bottom());
+                    if row.bottom() < content.y || row.y > content.bottom() {
+                        continue;
+                    }
+                    if hovered(self.mouse, row) {
+                        paint.rounded(row, 5.0, self.theme.background_hover);
+                    }
+                    let channel = invite.channel.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+                    paint.text_top(row.x + 8.0, row.y + 4.0, &format!("discord.gg/{}", invite.code), 13.0, self.theme.text_bright, false);
+                    let meta = format!(
+                        "#{channel} - {} uses{}",
+                        invite.uses,
+                        invite.expires_at.as_ref().map(|e| format!(" - expires {}", e.get(0..10).unwrap_or(e))).unwrap_or_else(|| " - never expires".into())
+                    );
+                    paint.text_top(row.x + 8.0, row.y + 18.0, &meta, 10.0, self.theme.text_muted, false);
+                    let revoke = Rect::new(row.right() - 28.0, row.y + 5.0, 22.0, 22.0);
+                    if hovered(self.mouse, revoke) {
+                        paint.rounded(revoke, 4.0, with_alpha(self.theme.danger, 0.25));
+                    }
+                    icon(paint, revoke, ICON_DELETE, 12.0, self.theme.danger);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::RevokeInvite(invite.code.clone()), revoke));
+                }
+            }
+        }
+
+        paint.clip = old_clip;
+        max_y = max_y.max(y);
+        if let Some(open) = &mut self.server_settings {
+            open.max_scroll = (max_y + open.scroll - content.bottom() + 8.0).max(0.0);
+            open.scroll = open.scroll.clamp(0.0, open.max_scroll);
+        }
     }
 
     /// Right-click menu for messages, users, channels and servers.
@@ -3927,6 +4118,7 @@ fn context_icon(icon: ContextIcon) -> Option<char> {
         ContextIcon::Mention => ICON_MENTION,
         ContextIcon::Join => ICON_FORUM,
         ContextIcon::Pin => ICON_PIN,
+        ContextIcon::Settings => ICON_SETTINGS,
     })
 }
 
