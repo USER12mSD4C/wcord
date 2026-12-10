@@ -52,6 +52,19 @@ fn find_window(connection: &impl Connection, root: Window, title: &str) -> Optio
 /// Click at logical window coordinates (the app's hitbox space), converting
 /// to the physical X11 pixels with the app's reported scale.
 fn click(connection: &impl Connection, root: Window, window: Window, x: f32, y: f32, scale: f32) {
+    press(connection, root, window, x, y, scale, 1);
+}
+
+/// Press and release a mouse button (1 = left, 3 = right).
+fn press(
+    connection: &impl Connection,
+    root: Window,
+    window: Window,
+    x: f32,
+    y: f32,
+    scale: f32,
+    button: u8,
+) {
     use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT};
 
     let Some(position) = connection
@@ -64,8 +77,8 @@ fn click(connection: &impl Connection, root: Window, window: Window, x: f32, y: 
     let (root_x, root_y) =
         (position.dst_x + (x * scale) as i16, position.dst_y + (y * scale) as i16);
     let _ = connection.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, root_x, root_y, 0);
-    let _ = connection.xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, root, root_x, root_y, 0);
-    let _ = connection.xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, root, root_x, root_y, 0);
+    let _ = connection.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, root_x, root_y, 0);
+    let _ = connection.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, root_x, root_y, 0);
     let _ = connection.flush();
 }
 
@@ -263,11 +276,21 @@ fn clicking_a_guild_reaches_the_running_app() {
             break;
         }
     }
-    if !switched {
-        eprintln!("--- app log tail ---");
-        for line in lines.lock().unwrap().iter().rev().take(25).rev() {
-            eprintln!("{line}");
-        }
-    }
     assert!(switched, "clicking guilds never changed the channel list");
+
+    // Right-clicking a guild opens the context menu.
+    let mark = lines.lock().unwrap().len();
+    let rect = guilds[0];
+    let scale = app_scale(&connection, root, window, &lines);
+    press(&connection, root, window, rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0, scale, 3);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut menu = None;
+    while Instant::now() < deadline && menu.is_none() {
+        std::thread::sleep(Duration::from_millis(50));
+        menu = line_after(&lines, mark, "context menu:");
+    }
+    let menu = menu.expect("right click opened a context menu");
+    assert!(menu.contains("Copy server ID"), "{menu}");
+    // Any click elsewhere dismisses it.
+    click(&connection, root, window, 4.0, 4.0, scale);
 }

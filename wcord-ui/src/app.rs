@@ -83,6 +83,62 @@ pub struct EditTarget {
     pub message_id: Snowflake,
 }
 
+/// Icon shown next to a context menu entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextIcon {
+    Reply,
+    Edit,
+    Delete,
+    Emoji,
+    Copy,
+    Profile,
+    Message,
+    Mention,
+    Join,
+}
+
+/// One entry of a right-click menu.
+#[derive(Debug, Clone)]
+pub struct ContextEntry {
+    pub label: String,
+    pub icon: ContextIcon,
+    pub action: ContextAction,
+    pub danger: bool,
+}
+
+impl ContextEntry {
+    pub fn new(label: impl Into<String>, icon: ContextIcon, action: ContextAction) -> Self {
+        Self { label: label.into(), icon, action, danger: false }
+    }
+
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+}
+
+/// What a context menu entry does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextAction {
+    Reply { channel: Snowflake, message: Snowflake },
+    Edit { channel: Snowflake, message: Snowflake },
+    Delete { channel: Snowflake, message: Snowflake },
+    AddReaction { channel: Snowflake, message: Snowflake },
+    CopyText(String),
+    ViewProfile(Snowflake),
+    OpenDm(Snowflake),
+    Mention(Snowflake),
+    JoinChannel(Snowflake),
+}
+
+/// An open right-click menu.
+#[derive(Debug, Clone)]
+pub struct ContextMenu {
+    pub x: f32,
+    pub y: f32,
+    pub entries: Vec<ContextEntry>,
+}
+
 /// Image opened in the full-window viewer.
 #[derive(Debug, Clone)]
 pub struct ViewerImage {
@@ -282,6 +338,8 @@ pub struct Hitboxes {
     pub screen_picker_close: Rect,
     pub screen_picker_panel: Rect,
     pub screen_picker_portal: Rect,
+    /// Right-click menu entries, by index.
+    pub context_rows: Vec<(usize, Rect)>,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -405,6 +463,8 @@ pub struct WcordApp {
     pub screen_sharing: bool,
     /// Sources offered by the screen-share chooser while it is open.
     pub screen_picker: Option<Vec<crate::screen_pick::ScreenSource>>,
+    /// The open right-click menu, if any.
+    pub context_menu: Option<ContextMenu>,
     /// Last drawn canvas size, used to size the screen capture.
     pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
@@ -541,6 +601,7 @@ impl WcordApp {
             self_deaf: false,
             screen_sharing: false,
             screen_picker: None,
+            context_menu: None,
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,

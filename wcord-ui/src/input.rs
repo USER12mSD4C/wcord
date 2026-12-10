@@ -48,21 +48,30 @@ impl WcordApp {
                     self.mouse = None;
                     self.dirty = true;
                 }
-                WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
-                    log::debug!("left mouse {state:?} at {:?} (mouse_down {})", self.mouse, self.mouse_down);
-                    let pressed = *state == ElementState::Pressed;
-                    if pressed && !self.mouse_down {
-                        if let Some(position) = self.mouse {
-                            self.on_click(position);
+                WindowEvent::MouseInput { state, button, .. } => match button {
+                    MouseButton::Left => {
+                        log::debug!("left mouse {state:?} at {:?} (mouse_down {})", self.mouse, self.mouse_down);
+                        let pressed = *state == ElementState::Pressed;
+                        if pressed && !self.mouse_down {
+                            if let Some(position) = self.mouse {
+                                self.on_click(position);
+                            }
+                        } else if !pressed && self.mouse_down {
+                            if let Some(position) = self.mouse {
+                                self.finish_guild_drag(position);
+                            }
                         }
-                    } else if !pressed && self.mouse_down {
-                        if let Some(position) = self.mouse {
-                            self.finish_guild_drag(position);
-                        }
+                        self.mouse_down = pressed;
+                        self.dirty = true;
                     }
-                    self.mouse_down = pressed;
-                    self.dirty = true;
-                }
+                    MouseButton::Right if *state == ElementState::Pressed => {
+                        if let Some(position) = self.mouse {
+                            self.on_right_click(position);
+                        }
+                        self.dirty = true;
+                    }
+                    _ => {}
+                },
                 WindowEvent::MouseWheel { delta, .. } => {
                     let amount = match delta {
                         MouseScrollDelta::LineDelta(_, y) => *y * 40.0,
@@ -125,6 +134,15 @@ impl WcordApp {
     fn on_key(&mut self, key: &KeyEvent) {
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
+
+        // A right-click menu is the topmost surface: Esc closes it.
+        if self.context_menu.is_some() {
+            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
+                self.context_menu = None;
+                self.dirty = true;
+            }
+            return;
+        }
 
         // Video playback is modal: Esc stops it.
         if self.video.is_some() {
@@ -607,6 +625,22 @@ impl WcordApp {
 
     fn on_click(&mut self, position: Vec2) {
         log::debug!("click at {position:?}");
+        if self.context_menu.is_some() {
+            let action = self
+                .hit
+                .context_rows
+                .iter()
+                .find(|(_, rect)| rect.contains(position))
+                .and_then(|(index, _)| {
+                    self.context_menu.as_ref()?.entries.get(*index).map(|entry| entry.action.clone())
+                });
+            self.context_menu = None;
+            self.dirty = true;
+            if let Some(action) = action {
+                self.run_context_action(action);
+            }
+            return;
+        }
         self.drag_guild = None;
         self.dragging_guild = false;
         // Video playback is modal: any click stops it.
@@ -1010,6 +1044,150 @@ impl WcordApp {
         }
     }
 
+    /// Open a menu for the message, user, channel or server under the pointer.
+    fn on_right_click(&mut self, position: Vec2) {
+        self.context_menu = None;
+        if self.screen != Screen::Main {
+            return;
+        }
+        if self.emoji_picker.is_some()
+            || self.gif_picker.is_some()
+            || self.screen_picker.is_some()
+            || self.viewer.is_some()
+            || self.video.is_some()
+        {
+            return;
+        }
+        let mut entries: Vec<crate::app::ContextEntry> = Vec::new();
+        if let Some((channel, message, _)) =
+            self.hit.message_rows.iter().find(|(_, _, rect)| rect.contains(position)).cloned()
+        {
+            let Some(found) = self.state.messages(channel).find(|m| m.id == message) else { return };
+            let content = found.content.clone();
+            let author = found.author.id;
+            let mine = self.state.me.as_ref().map(|me| me.id == author).unwrap_or(false);
+            use crate::app::{ContextAction, ContextEntry, ContextIcon};
+            entries.push(ContextEntry::new(
+                "Reply",
+                ContextIcon::Reply,
+                ContextAction::Reply { channel, message },
+            ));
+            entries.push(ContextEntry::new(
+                "Add reaction",
+                ContextIcon::Emoji,
+                ContextAction::AddReaction { channel, message },
+            ));
+            if mine {
+                entries.push(ContextEntry::new(
+                    "Edit message",
+                    ContextIcon::Edit,
+                    ContextAction::Edit { channel, message },
+                ));
+                entries.push(
+                    ContextEntry::new(
+                        "Delete message",
+                        ContextIcon::Delete,
+                        ContextAction::Delete { channel, message },
+                    )
+                    .danger(),
+                );
+            }
+            if !content.is_empty() {
+                entries.push(ContextEntry::new(
+                    "Copy text",
+                    ContextIcon::Copy,
+                    ContextAction::CopyText(content),
+                ));
+            }
+            entries.push(ContextEntry::new(
+                "View profile",
+                ContextIcon::Profile,
+                ContextAction::ViewProfile(author),
+            ));
+        } else if let Some((user, _)) =
+            self.hit.member_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+        {
+            use crate::app::{ContextAction, ContextEntry, ContextIcon};
+            entries.push(ContextEntry::new("View profile", ContextIcon::Profile, ContextAction::ViewProfile(user)));
+            entries.push(ContextEntry::new("Message", ContextIcon::Message, ContextAction::OpenDm(user)));
+            entries.push(ContextEntry::new("Mention", ContextIcon::Mention, ContextAction::Mention(user)));
+            entries.push(ContextEntry::new(
+                "Copy user ID",
+                ContextIcon::Copy,
+                ContextAction::CopyText(user.to_string()),
+            ));
+        } else if let Some((channel, _)) =
+            self.hit.channel_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+        {
+            use crate::app::{ContextAction, ContextEntry, ContextIcon};
+            entries.push(ContextEntry::new("Open", ContextIcon::Join, ContextAction::JoinChannel(channel)));
+            entries.push(ContextEntry::new(
+                "Copy channel ID",
+                ContextIcon::Copy,
+                ContextAction::CopyText(channel.to_string()),
+            ));
+        } else if let Some((Some(guild), _)) =
+            self.hit.guild_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned()
+        {
+            use crate::app::{ContextAction, ContextEntry, ContextIcon};
+            entries.push(ContextEntry::new(
+                "Copy server ID",
+                ContextIcon::Copy,
+                ContextAction::CopyText(guild.to_string()),
+            ));
+        }
+        if !entries.is_empty() {
+            let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+            log::debug!("context menu: {labels:?}");
+            self.context_menu = Some(crate::app::ContextMenu { x: position.x, y: position.y, entries });
+            self.dirty = true;
+        }
+    }
+
+    /// Run the action picked from a context menu.
+    fn run_context_action(&mut self, action: crate::app::ContextAction) {
+        use crate::app::{ContextAction, EmojiPicker, ReplyTarget};
+        match action {
+            ContextAction::Reply { channel, message } => {
+                let author = self
+                    .state
+                    .messages(channel)
+                    .find(|m| m.id == message)
+                    .map(|m| m.author.display_name().to_string())
+                    .unwrap_or_else(|| "message".into());
+                self.reply_to = Some(ReplyTarget { channel_id: channel, message_id: message, author });
+                self.composer_focused = true;
+            }
+            ContextAction::Edit { channel, message } => self.start_edit(channel, message),
+            ContextAction::Delete { channel, message } => self.delete_message(channel, message),
+            ContextAction::AddReaction { channel, message } => {
+                let anchor = self
+                    .context_menu
+                    .as_ref()
+                    .map(|menu| crate::app::Rect::new(menu.x, menu.y, 1.0, 1.0))
+                    .unwrap_or_default();
+                self.emoji_picker = Some(EmojiPicker { target: Some((channel, message)), anchor });
+            }
+            ContextAction::CopyText(text) => self.copy_text(&text),
+            ContextAction::ViewProfile(user) => self.open_profile(user),
+            ContextAction::OpenDm(user) => self.open_dm(user),
+            ContextAction::Mention(user) => {
+                self.composer.insert(&format!("<@{user}> "));
+                self.composer_focused = true;
+            }
+            ContextAction::JoinChannel(channel) => self.select_channel(channel),
+        }
+        self.dirty = true;
+    }
+
+    /// Put text on the system clipboard.
+    fn copy_text(&mut self, text: &str) {
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_string())) {
+            Ok(()) => self.toast_text("copied"),
+            Err(error) => self.toast_text(format!("clipboard: {error}")),
+        }
+    }
+
     fn on_scroll(&mut self, amount: f32) {
         if let Some(picker) = &mut self.gif_picker {
             picker.scroll = (picker.scroll - amount).max(0.0);
@@ -1176,5 +1354,70 @@ mod tests {
         app.voice_connected = true;
         app.on_click(point);
         assert_eq!(app.voice_channel, None, "click while connected leaves");
+    }
+
+    #[test]
+    fn right_clicking_a_message_opens_a_menu() {
+        use crate::app::{Screen, WcordApp};
+        use std::sync::Arc;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, Message};
+        use wcord_core::{Config, Network};
+        use yhandi_engine::ui::{TextMeasurer, UiCanvas};
+
+        let waker: wcord_core::Waker = Arc::new(|| {});
+        let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
+        let mut app = WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker);
+        app.screen = Screen::Main;
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+            "members": [],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "20",
+            "channel_id": "11",
+            "content": "menu me",
+            "author": {"id": "1", "username": "alice"},
+            "timestamp": "2026-12-08T15:51:20.123000+00:00"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        app.active_guild = Some(10);
+        app.active_channel = Some(11);
+
+        let mut canvas = UiCanvas::new(glam::Vec2::new(1280.0, 720.0), 1.0, TextMeasurer::new(7.5, 9.6));
+        app.draw(&mut canvas);
+        let (_, _, rect) = app.hit.message_rows.first().cloned().expect("message row");
+        let point = glam::Vec2::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        app.on_right_click(point);
+        let menu = app.context_menu.clone().expect("context menu");
+        let labels: Vec<&str> = menu.entries.iter().map(|entry| entry.label.as_str()).collect();
+        assert!(labels.contains(&"Reply"), "{labels:?}");
+        assert!(labels.contains(&"Add reaction"), "{labels:?}");
+        assert!(labels.contains(&"Copy text"), "{labels:?}");
+
+        // The menu is redrawn with clickable rows; picking Reply starts a reply.
+        app.draw(&mut canvas);
+        let (_, row) = app
+            .hit
+            .context_rows
+            .iter()
+            .find(|(index, _)| menu.entries.get(*index).map(|e| e.label == "Reply").unwrap_or(false))
+            .cloned()
+            .expect("reply row");
+        app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        assert!(app.context_menu.is_none(), "menu closes after picking");
+        assert_eq!(app.reply_to.as_ref().map(|reply| reply.message_id), Some(20));
+
+        // A click elsewhere dismisses the menu without acting.
+        app.on_right_click(point);
+        assert!(app.context_menu.is_some());
+        app.on_click(glam::Vec2::new(5.0, 700.0));
+        assert!(app.context_menu.is_none());
     }
 }

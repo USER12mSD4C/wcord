@@ -2,7 +2,7 @@
 //! exposes raw primitives), which keeps scrolling and clipping exact and
 //! avoids a retain-mode widget tree.
 
-use crate::app::{now_millis, AddServerTab, FriendAction, Hitboxes, LoginField, LoginMode, MediaKind, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
+use crate::app::{now_millis, AddServerTab, ContextIcon, FriendAction, Hitboxes, LoginField, LoginMode, MediaKind, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
 use crate::theme::{Color, Theme};
 use crate::widgets::{
     display_text, display_text_keep_emoji, message_date, message_time, mix, qr_layout, role_color,
@@ -831,7 +831,9 @@ impl WcordApp {
         }
         if self.screen_picker.is_some() {
             self.draw_screen_picker(&mut paint, screen);
-        }}
+        }
+        self.draw_context_menu(&mut paint, screen);
+    }
 
     /// Emoji grid for reactions or composer inserts.
     fn draw_emoji_picker(&mut self, paint: &mut Paint, screen: Rect) {
@@ -2179,6 +2181,41 @@ impl WcordApp {
                 false,
                 chat.w - 32.0,
             );
+        }
+    }
+
+    /// Right-click menu for messages, users, channels and servers.
+    fn draw_context_menu(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(menu) = self.context_menu.clone() else { return };
+        const ENTRY_H: f32 = 30.0;
+        let width = 216.0;
+        let height = menu.entries.len() as f32 * ENTRY_H + 8.0;
+        let x = menu.x.min(screen.right() - width - 8.0).max(8.0);
+        let y = menu.y.min(screen.bottom() - height - 8.0).max(8.0);
+        let panel = Rect::new(x, y, width, height);
+        paint.rounded(panel, 8.0, self.theme.background_secondary);
+        paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.context_rows.clear();
+        let mut row_y = y + 4.0;
+        for (index, entry) in menu.entries.iter().enumerate() {
+            let row = Rect::new(x + 4.0, row_y, width - 8.0, ENTRY_H);
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 5.0, self.theme.background_hover);
+            }
+            let color = if entry.danger { self.theme.danger } else { self.theme.text_normal };
+            if let Some(glyph) = context_icon(entry.icon) {
+                icon(paint, Rect::new(row.x + 6.0, row.y, 22.0, row.h), glyph, 14.0, color);
+            }
+            paint.text_in(
+                Rect::new(row.x + 34.0, row.y, row.w - 40.0, row.h),
+                &entry.label,
+                12.0,
+                color,
+                false,
+                row.w - 40.0,
+            );
+            self.hit.context_rows.push((index, row));
+            row_y += ENTRY_H;
         }
     }
 
@@ -3729,6 +3766,23 @@ const ICON_CALL: char = '\u{f0d4}';
 const ICON_CALL_END: char = '\u{f0bc}';
 const ICON_VOLUME: char = '\u{e050}';
 const ICON_SCREEN_SHARE: char = '\u{e0e2}';
+const ICON_COPY: char = '\u{e14d}';
+const ICON_MENTION: char = '\u{e935}';
+
+/// The glyph for a context menu entry.
+fn context_icon(icon: ContextIcon) -> Option<char> {
+    Some(match icon {
+        ContextIcon::Reply => ICON_REPLY,
+        ContextIcon::Edit => ICON_EDIT,
+        ContextIcon::Delete => ICON_DELETE,
+        ContextIcon::Emoji => ICON_EMOJI,
+        ContextIcon::Copy => ICON_COPY,
+        ContextIcon::Profile => ICON_PEOPLE,
+        ContextIcon::Message => ICON_CHAT,
+        ContextIcon::Mention => ICON_MENTION,
+        ContextIcon::Join => ICON_FORUM,
+    })
+}
 
 /// Center one icon glyph in a rectangle.
 fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {
