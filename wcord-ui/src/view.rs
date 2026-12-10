@@ -1607,7 +1607,7 @@ impl WcordApp {
             let hover = hovered(mouse, add);
             let bg = if hover { lighten(self.theme.success, 0.1) } else { self.theme.success };
             paint.circle(Vec2::new(add.x + size / 2.0, add.y + size / 2.0), size / 2.0, bg);
-            paint.centered_text(add.x + size / 2.0, add.y + 14.0, "+", 24.0, [1.0; 4], false);
+            icon(paint, add, ICON_ADD, 24.0, [1.0; 4]);
             self.hit.add_server_button = add;
         }
         paint.clip = old_clip;
@@ -3290,6 +3290,7 @@ const ICON_PLAY: char = '\u{e037}';
 const ICON_STOP: char = '\u{e047}';
 const ICON_REACT: char = '\u{e1d3}';
 const ICON_FORUM: char = '\u{e8af}';
+const ICON_ADD: char = '\u{e145}';
 
 /// Center one icon glyph in a rectangle.
 fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {
@@ -3345,7 +3346,7 @@ mod tests {
         for glyph in [
             ICON_CHAT, ICON_MIC, ICON_MIC_OFF, ICON_HEADPHONES, ICON_SETTINGS, ICON_PEOPLE,
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
-            ICON_REACT, ICON_FORUM,
+            ICON_REACT, ICON_FORUM, ICON_ADD,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

@@ -93,6 +93,9 @@ Notes:
   included) from the hover action bar.
 - Inline image attachments open in a full-window viewer at full resolution
   (click to open, click or Esc to close).
+- Media attachments are playable: MP3 plays in-app (libmpg123 + PulseAudio),
+  MP4 decodes with ffmpeg libraries into a live texture overlay, and other
+  audio/video formats open in a system player.
 - GIF picker backed by Discord's proxy, with a locally saved list (star a GIF
   to keep it in the Saved tab).
 - Member list with avatars and presence; click a member to open their
@@ -202,7 +205,8 @@ primitives and text.
 
 ## Known limitations
 
-- Voice joins, plays and sends audio, but there is no video/screen share yet.
+- Voice joins, plays and sends audio. Calls, video calls and screensharing
+  are not implemented yet, and MP4 playback is video-only (no audio track).
 - Discord's own saved GIFs live in account settings that the public API does
   not expose; the Saved tab is local to wcord. Trending GIFs come from
   Discord's proxy and can be sparse depending on region/account.
