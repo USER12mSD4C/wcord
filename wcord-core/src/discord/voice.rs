@@ -24,7 +24,11 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
-use davey::{DaveSession, ProposalsOperationType};
+use davey::{DaveSession, MediaType, ProposalsOperationType};
+
+/// The MLS session is used by the voice loop (handshake, receive) and the
+/// microphone thread (encrypt), so it lives behind a mutex.
+type SharedDave = std::sync::Arc<std::sync::Mutex<Option<DaveSession>>>;
 use tungstenite::{Message as WsMessage, WebSocket};
 
 /// Voice gateway version used by the official client.
@@ -122,9 +126,11 @@ fn voice_session(
     let mut _microphone: Option<MicSender> = None;
     // DAVE (E2EE) state: the MLS session, the negotiated protocol version
     // and the external sender package needed to (re)create it.
-    let mut dave: Option<DaveSession> = None;
+    let dave: SharedDave = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut dave_version: u16 = 0;
     let mut external_sender: Option<Vec<u8>> = None;
+    // Speaking events tell us which user owns an RTP SSRC.
+    let mut ssrc_users: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
 
     loop {
         // Commands.
@@ -273,7 +279,7 @@ fn voice_session(
                                             }
                                         }
                                     }
-                                    dave = Some(session);
+                                    *dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
                                 }
                                 Err(error) => debug!("voice: {error}"),
                             }
@@ -281,24 +287,38 @@ fn voice_session(
                         sink = AudioSink::new();
                         // Announce that we speak, then start the microphone.
                         let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }));
-                        // Until DAVE media encryption is wired, only start the
-                        // microphone when the session does not require it.
-                        let media_ready = dave.as_ref().map(|session| session.can_encrypt()).unwrap_or(true);
-                        if media_ready {
-                            if let (Some(socket_udp), Some(server)) = (udp.as_ref(), server_addr) {
-                                if let Ok(send_socket) = socket_udp.try_clone() {
-                                    _microphone = MicSender::start(send_socket, server, key_bytes, ssrc, muted.clone());
-                                }
+                        if let (Some(socket_udp), Some(server)) = (udp.as_ref(), server_addr) {
+                            if let Ok(send_socket) = socket_udp.try_clone() {
+                                _microphone = MicSender::start(
+                                    send_socket,
+                                    server,
+                                    key_bytes,
+                                    ssrc,
+                                    muted.clone(),
+                                    dave.clone(),
+                                );
                             }
                         }
                         emit(VoiceEvent::Connected { ssrc });
+                    }
+                    5 => {
+                        // Speaking: map the SSRC to its user for decryption.
+                        let speaking_ssrc = d.get("ssrc").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let speaking_user = d
+                            .get("user_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|id| id.parse::<u64>().ok());
+                        if let Some(speaking_user) = speaking_user {
+                            ssrc_users.insert(speaking_ssrc, speaking_user);
+                        }
                     }
                     6 => {} // heartbeat ack
                     // DAVE protocol transitions (JSON form).
                     21 => {
                         let transition = d.get("transition_id").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
                         let version = d.get("protocol_version").and_then(|v| v.as_u64()).unwrap_or(dave_version as u64) as u16;
-                        if let Some(session) = dave.as_mut() {
+                        let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(session) = dave_guard.as_mut() {
                             if let Err(error) = session.prepare_transition(transition, version) {
                                 debug!("voice: DAVE prepare transition: {error}");
                             } else if transition == 0 {
@@ -308,7 +328,8 @@ fn voice_session(
                     }
                     22 => {
                         let transition = d.get("transition_id").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-                        if let Some(session) = dave.as_mut() {
+                        let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(session) = dave_guard.as_mut() {
                             if let Err(error) = session.execute_transition(transition) {
                                 debug!("voice: DAVE execute transition: {error}");
                             }
@@ -319,7 +340,8 @@ fn voice_session(
                         let version = d.get("protocol_version").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
                         if epoch == 1 {
                             dave_version = version;
-                            if let Some(session) = dave.as_mut() {
+                            let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(session) = dave_guard.as_mut() {
                                 if let Some(version) = std::num::NonZeroU16::new(version) {
                                     let channel = channel_id.or(guild_id).unwrap_or(0);
                                     let _ = session.reinit(version, user_id, channel, None);
@@ -338,7 +360,8 @@ fn voice_session(
                     match opcode {
                         25 => {
                             external_sender = Some(payload.to_vec());
-                            if let Some(session) = dave.as_mut() {
+                            let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(session) = dave_guard.as_mut() {
                                 match session.set_external_sender(payload) {
                                     Ok(()) => {
                                         if let Some(message) = dave_key_package(session) {
@@ -350,7 +373,8 @@ fn voice_session(
                             }
                         }
                         27 => {
-                            if let Some(session) = dave.as_mut() {
+                            let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(session) = dave_guard.as_mut() {
                                 let operation = match payload.first() {
                                     Some(1) => ProposalsOperationType::REVOKE,
                                     _ => ProposalsOperationType::APPEND,
@@ -368,7 +392,8 @@ fn voice_session(
                         29 => {
                             if payload.len() >= 2 {
                                 let transition = u16::from_be_bytes([payload[0], payload[1]]);
-                                if let Some(session) = dave.as_mut() {
+                                let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if let Some(session) = dave_guard.as_mut() {
                                     match session.process_commit(&payload[2..]) {
                                         Ok(true) => {
                                             let _ = session.prepare_transition(transition, dave_version);
@@ -386,7 +411,8 @@ fn voice_session(
                         30 => {
                             if payload.len() >= 2 {
                                 let transition = u16::from_be_bytes([payload[0], payload[1]]);
-                                if let Some(session) = dave.as_mut() {
+                                let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if let Some(session) = dave_guard.as_mut() {
                                     match session.process_welcome(&payload[2..], None) {
                                         Ok(()) => {
                                             let _ = session.prepare_transition(transition, dave_version);
@@ -426,7 +452,23 @@ fn voice_session(
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => return SessionEnd::Error(format!("voice udp: {error}")),
             };
-            let Some(opus) = decrypt_packet(&key, &buffer[..len]) else { continue };
+            let rtp_ssrc = u32::from_be_bytes([buffer[8], buffer[9], buffer[10], buffer[11]]);
+            let Some(mut opus) = decrypt_packet(&key, &buffer[..len]) else { continue };
+            {
+                let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(session) = dave_guard.as_mut() {
+                    let Some(sender) = ssrc_users.get(&rtp_ssrc).copied() else { continue };
+                    if !session.can_passthrough(sender) {
+                        match session.decrypt(sender, MediaType::AUDIO, &opus) {
+                            Ok(decrypted) => opus = decrypted,
+                            Err(error) => {
+                                debug!("voice: DAVE decrypt: {error}");
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if !receiving {
                 receiving = true;
                 emit(VoiceEvent::Receiving { ssrc });
@@ -647,12 +689,13 @@ impl MicSender {
         key: [u8; 32],
         ssrc: u32,
         muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        dave: SharedDave,
     ) -> Option<Self> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = stop.clone();
         let handle = std::thread::Builder::new()
             .name("wcord-mic".into())
-            .spawn(move || mic_loop(socket, server, key, ssrc, muted, stop_thread))
+            .spawn(move || mic_loop(socket, server, key, ssrc, muted, dave, stop_thread))
             .ok()?;
         Some(Self { stop, _handle: Some(handle) })
     }
@@ -670,6 +713,7 @@ fn mic_loop(
     key: [u8; 32],
     ssrc: u32,
     muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dave: SharedDave,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
@@ -717,8 +761,19 @@ fn mic_loop(
             if len <= 0 {
                 continue;
             }
+            let payload = {
+                let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                match dave_guard.as_mut() {
+                    Some(session) => match session.encrypt_opus(&encoded[..len as usize]) {
+                        Ok(encrypted) => encrypted.into_owned(),
+                        // Keys are not ready yet: do not send plaintext.
+                        Err(_) => continue,
+                    },
+                    None => encoded[..len as usize].to_vec(),
+                }
+            };
             let header = rtp_header(sequence, timestamp, ssrc);
-            let packet = encrypt_packet(&key, counter, &header, &encoded[..len as usize]);
+            let packet = encrypt_packet(&key, counter, &header, &payload);
             let _ = socket.send_to(&packet, server);
             sequence = sequence.wrapping_add(1);
             timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
