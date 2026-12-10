@@ -780,6 +780,24 @@ impl WcordApp {
             self.toggle_deafen();
             return;
         }
+        if self.hit.call_button.contains(position) {
+            if let Some(channel) = self.active_channel {
+                self.start_dm_call(channel);
+            }
+            return;
+        }
+        if self.hit.call_accept.contains(position) {
+            self.accept_call();
+            return;
+        }
+        if self.hit.call_decline.contains(position) {
+            self.decline_call();
+            return;
+        }
+        if self.hit.call_hangup.contains(position) {
+            self.hang_up_call();
+            return;
+        }
         if self.hit.member_toggle.contains(position) {
             self.config.show_member_list = !self.config.show_member_list;
             self.save_config();

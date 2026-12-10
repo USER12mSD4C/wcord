@@ -759,7 +759,10 @@ impl ClientState {
             GatewayEvent::VoiceState(_)
             | GatewayEvent::VoiceServerUpdate { .. }
             | GatewayEvent::RelationshipAdd(_)
-            | GatewayEvent::RelationshipRemove { .. } => {}
+            | GatewayEvent::RelationshipRemove { .. }
+            | GatewayEvent::CallCreate(_)
+            | GatewayEvent::CallUpdate(_)
+            | GatewayEvent::CallDelete { .. } => {}
             GatewayEvent::ReadySupplemental { guilds } => {
                 for guild in guilds {
                     for presence in &guild.presences {

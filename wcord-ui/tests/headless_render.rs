@@ -7,7 +7,7 @@ use std::sync::Arc;
 use wcord_core::discord::gateway::GatewayEvent;
 use wcord_core::discord::login::LoginEvent;
 use wcord_core::discord::model::GifResult;
-use wcord_core::discord::model::{Channel, Guild, Invite, InviteGuild, Message};
+use wcord_core::discord::model::{Call, Channel, Guild, Invite, InviteGuild, Message, User};
 use wcord_core::{Config, Network};
 use wcord_ui::app::{invite_code, toggle_gif, GifPicker, LoginField, Pending, Screen, WcordApp};
 use yhandi_engine::ui::{TextMeasurer, UiCanvas};
@@ -606,4 +606,43 @@ fn video_overlay_publishes_frames_as_textures() {
         "the decoded frame is queued as a texture update"
     );
     assert!(all_text(&canvas).contains("clip.mp4"));
+}
+
+#[test]
+fn dm_call_rings_accepts_and_hangs_up() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "1", "username": "me"})).unwrap());
+    let dm: Channel = serde_json::from_value(serde_json::json!({
+        "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+    }))
+    .unwrap();
+    app.state.insert_channel(dm);
+    app.active_channel = Some(30);
+    app.call = Some(serde_json::from_value::<Call>(serde_json::json!({
+        "channel_id": "30",
+        "voice_states": [{"user": {"id": "2", "username": "bob"}, "session_id": "s"}]
+    }))
+    .unwrap());
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("bob is calling"), "{text}");
+    assert!(app.hit.call_accept.w > 0.0);
+    assert!(app.hit.call_decline.w > 0.0);
+
+    app.accept_call();
+    assert_eq!(app.voice_channel, Some(30));
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("In call"), "{text}");
+    assert!(app.hit.call_hangup.w > 0.0);
+
+    app.decline_call();
+    app.hang_up_call();
+    assert_eq!(app.voice_channel, None);
+    assert!(app.call.is_none());
 }

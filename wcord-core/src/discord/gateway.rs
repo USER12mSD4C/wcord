@@ -99,6 +99,9 @@ pub enum GatewayEvent {
     GuildMemberUpdate { guild_id: Snowflake, member: Member },
     RelationshipAdd(Box<Relationship>),
     RelationshipRemove { user_id: Snowflake },
+    CallCreate(Box<Call>),
+    CallUpdate(Box<Call>),
+    CallDelete { channel_id: Snowflake },
     ReadySupplemental { guilds: Vec<SupplementalGuild> },
     VoiceState(Box<VoiceState>),
     VoiceServerUpdate { guild_id: Option<Snowflake>, token: String, endpoint: Option<String> },
@@ -601,6 +604,15 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
         }
         "RELATIONSHIP_ADD" => serde_json::from_value::<Relationship>(d)
             .map(|r| GatewayEvent::RelationshipAdd(Box::new(r))),
+        "CALL_CREATE" => serde_json::from_value::<Call>(d).map(|c| GatewayEvent::CallCreate(Box::new(c))),
+        "CALL_UPDATE" => serde_json::from_value::<Call>(d).map(|c| GatewayEvent::CallUpdate(Box::new(c))),
+        "CALL_DELETE" => {
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let Some(channel_id) = channel_id {
+                emit(GatewayEvent::CallDelete { channel_id });
+            }
+            return;
+        }
         "RELATIONSHIP_REMOVE" => {
             let user_id = d.get("id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
             if let Some(user_id) = user_id {

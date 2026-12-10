@@ -273,6 +273,10 @@ pub struct Hitboxes {
     pub attachment_buttons: Vec<(String, String, MediaKind, Rect)>,
     pub audio_stop: Rect,
     pub video_stop: Rect,
+    pub call_button: Rect,
+    pub call_accept: Rect,
+    pub call_decline: Rect,
+    pub call_hangup: Rect,
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_message: Rect,
@@ -359,6 +363,10 @@ pub struct WcordApp {
     voice_server: Option<(String, String)>,
     voice_started: bool,
     pub voice_connected: bool,
+    /// Private call from CALL_CREATE/UPDATE, ringing or active.
+    pub call: Option<Call>,
+    /// A ringing call the user dismissed.
+    pub call_dismissed: bool,
     pub self_mute: bool,
     pub self_deaf: bool,
     pub relationships: Vec<Relationship>,
@@ -480,6 +488,8 @@ impl WcordApp {
             voice_server: None,
             voice_started: false,
             voice_connected: false,
+            call: None,
+            call_dismissed: false,
             self_mute: false,
             self_deaf: false,
             relationships: Vec::new(),
@@ -982,6 +992,20 @@ impl WcordApp {
             | GatewayEvent::ReactionRemoveAll { channel_id, message_id }
             | GatewayEvent::ReactionRemoveEmoji { channel_id, message_id, .. } => {
                 self.invalidate_plan(*channel_id, *message_id);
+            }
+            GatewayEvent::CallCreate(call) | GatewayEvent::CallUpdate(call) => {
+                if self.state.channel(call.channel_id).map(|channel| channel.is_dm()).unwrap_or(false) {
+                    if matches!(&event, GatewayEvent::CallCreate(_)) {
+                        self.call_dismissed = false;
+                    }
+                    self.call = Some((**call).clone());
+                }
+            }
+            GatewayEvent::CallDelete { channel_id } => {
+                if self.call.as_ref().map(|call| call.channel_id) == Some(*channel_id) {
+                    self.call = None;
+                    self.call_dismissed = false;
+                }
             }
             GatewayEvent::RelationshipAdd(relationship) => {
                 self.relationships.retain(|r| r.id != relationship.id);
@@ -1762,29 +1786,85 @@ impl WcordApp {
 
     // --------------------------------------------------------------- voice
 
+    /// Caller of an unanswered incoming call.
+    pub fn incoming_caller(&self) -> Option<User> {
+        let call = self.call.as_ref()?;
+        if self.call_dismissed || self.voice_channel == Some(call.channel_id) {
+            return None;
+        }
+        let me = self.state.me.as_ref()?;
+        if call
+            .voice_states
+            .iter()
+            .any(|voice| voice.user.as_ref().map(|user| user.id) == Some(me.id))
+        {
+            return None;
+        }
+        call.voice_states
+            .iter()
+            .find_map(|voice| voice.user.clone().filter(|user| user.id != me.id))
+    }
+
+    /// Accept the ringing call by joining its DM voice channel.
+    pub fn accept_call(&mut self) {
+        let Some(channel_id) = self.call.as_ref().map(|call| call.channel_id) else { return };
+        self.call_dismissed = false;
+        self.join_voice(channel_id);
+    }
+
+    /// Dismiss a ringing call locally (there is no server-side decline API).
+    pub fn decline_call(&mut self) {
+        self.call_dismissed = true;
+        self.dirty = true;
+    }
+
+    /// Start a call in a DM channel.
+    pub fn start_dm_call(&mut self, channel_id: Snowflake) {
+        self.call_dismissed = false;
+        self.join_voice(channel_id);
+    }
+
+    /// Leave the call and forget it.
+    pub fn hang_up_call(&mut self) {
+        self.leave_voice();
+        self.call = None;
+        self.call_dismissed = false;
+        self.dirty = true;
+    }
+
     /// Join a voice channel, or leave it if we are already connected there.
     pub fn join_voice(&mut self, channel_id: Snowflake) {
         if self.voice_channel == Some(channel_id) {
             self.leave_voice();
             return;
         }
-        let Some(guild_id) = self.state.channel(channel_id).and_then(|c| c.guild_id) else { return };
-        if let Some(previous) = self.voice_guild {
-            self.network.voice_state(Some(previous), None, self.self_mute, self.self_deaf);
+        let Some(channel) = self.state.channel(channel_id) else { return };
+        // DM calls have no guild; the same voice gateway serves both.
+        let guild_id = channel.guild_id;
+        if self.voice_channel.is_some() {
+            self.leave_voice();
         }
         self.voice_channel = Some(channel_id);
-        self.voice_guild = Some(guild_id);
+        self.voice_guild = guild_id;
         self.voice_session_id = None;
         self.voice_server = None;
         self.voice_started = false;
-        self.network.voice_state(Some(guild_id), Some(channel_id), self.self_mute, self.self_deaf);
+        self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf);
         self.status_line = "joining voice...".into();
         self.dirty = true;
     }
 
     pub fn leave_voice(&mut self) {
-        if let Some(guild) = self.voice_guild {
-            self.network.voice_state(Some(guild), None, self.self_mute, self.self_deaf);
+        let was_call = self
+            .voice_channel
+            .map(|id| self.state.channel(id).map(|channel| channel.is_dm()).unwrap_or(false))
+            .unwrap_or(false);
+        if self.voice_channel.is_some() {
+            self.network.voice_state(self.voice_guild, None, self.self_mute, self.self_deaf);
+        }
+        if was_call {
+            self.call = None;
+            self.call_dismissed = false;
         }
         self.voice_channel = None;
         self.voice_guild = None;
@@ -1827,10 +1907,9 @@ impl WcordApp {
         if self.voice_started {
             return;
         }
-        let (Some(session), Some((endpoint, token)), Some(guild), Some(me)) = (
+        let (Some(session), Some((endpoint, token)), Some(me)) = (
             self.voice_session_id.clone(),
             self.voice_server.clone(),
-            self.voice_guild,
             self.state.me.clone(),
         ) else {
             return;
@@ -1839,7 +1918,7 @@ impl WcordApp {
             return;
         }
         self.voice_started = true;
-        self.network.voice_connect(Some(guild), me.id, &session, &endpoint, &token);
+        self.network.voice_connect(self.voice_guild, me.id, &session, &endpoint, &token);
     }
 
     fn handle_voice(&mut self, event: VoiceEvent) {

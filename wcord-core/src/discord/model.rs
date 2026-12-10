@@ -528,6 +528,33 @@ pub struct Reaction {
     pub emoji: ReactionEmoji,
 }
 
+/// A private (DM) voice call, from CALL_CREATE / CALL_UPDATE.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Call {
+    #[serde(with = "snowflake")]
+    pub channel_id: Snowflake,
+    #[serde(default)]
+    pub ringable: bool,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub voice_states: Vec<CallVoiceState>,
+    #[serde(default)]
+    pub unavailable: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CallVoiceState {
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub self_mute: bool,
+    #[serde(default)]
+    pub self_deaf: bool,
+}
+
 /// A resolved Discord invite.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Invite {

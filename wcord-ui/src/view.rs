@@ -1906,6 +1906,21 @@ impl WcordApp {
         icon(paint, toggle, ICON_PEOPLE, 15.0, self.theme.text_muted);
         self.hit.member_toggle = toggle;
 
+        // Voice calls are only possible in DMs for now.
+        if self
+            .active_channel
+            .and_then(|id| self.state.channel(id))
+            .map(|channel| channel.is_dm())
+            .unwrap_or(false)
+        {
+            let call = Rect::new(chat.right() - 126.0, 12.0, 32.0, 24.0);
+            if hovered(self.mouse, call) {
+                paint.rounded(call, 5.0, self.theme.background_hover);
+            }
+            icon(paint, call, ICON_CALL, 16.0, self.theme.success);
+            self.hit.call_button = call;
+        }
+
         if self.active_channel.is_none() {
             let area = Rect::new(chat.x, chat.y + HEADER_H, chat.w, chat.h - HEADER_H);
             paint.text_top(
@@ -1927,6 +1942,8 @@ impl WcordApp {
             return;
         }
 
+        let call_h = self.draw_call_bar(paint, chat);
+
         // Composer size depends on wrapped lines.
         let inner_width = chat.w - 24.0 - 24.0;
         let display_composer = display_text(&self.composer.text);
@@ -1942,9 +1959,9 @@ impl WcordApp {
         let typing_h = if typing.is_empty() { 0.0 } else { 18.0 };
         let messages = Rect::new(
             chat.x,
-            chat.y + HEADER_H,
+            chat.y + HEADER_H + call_h,
             chat.w,
-            composer.y - typing_h - (chat.y + HEADER_H),
+            composer.y - typing_h - (chat.y + HEADER_H + call_h),
         );
         self.hit.messages_area = messages;
         self.hit.composer = composer;
@@ -1963,6 +1980,64 @@ impl WcordApp {
                 chat.w - 32.0,
             );
         }
+    }
+
+    /// Ringing-call banner or in-call bar under the header. Returns the space
+    /// it occupies so the message list can start below it.
+    fn draw_call_bar(&mut self, paint: &mut Paint, chat: Rect) -> f32 {
+        let incoming = self.incoming_caller();
+        let active_call = self.voice_channel.filter(|id| {
+            self.state.channel(*id).map(|channel| channel.is_dm()).unwrap_or(false)
+        });
+        if incoming.is_none() && active_call.is_none() {
+            return 0.0;
+        }
+        let bar = Rect::new(chat.x + 12.0, chat.y + HEADER_H + 6.0, chat.w - 24.0, 38.0);
+        paint.rounded(bar, 8.0, self.theme.background_secondary);
+        if let Some(caller) = incoming {
+            paint.text_in(
+                Rect::new(bar.x + 12.0, bar.y, bar.w - 180.0, bar.h),
+                &format!("{} is calling", caller.display_name()),
+                13.0,
+                self.theme.text_bright,
+                false,
+                bar.w - 180.0,
+            );
+            let accept = Rect::new(bar.right() - 150.0, bar.y + 6.0, 64.0, 26.0);
+            let decline = Rect::new(bar.right() - 78.0, bar.y + 6.0, 64.0, 26.0);
+            paint.rounded(accept, 6.0, self.theme.success);
+            paint.rounded(decline, 6.0, self.theme.danger);
+            icon(paint, accept, ICON_CALL, 15.0, [1.0; 4]);
+            icon(paint, decline, ICON_CALL_END, 15.0, [1.0; 4]);
+            self.hit.call_accept = accept;
+            self.hit.call_decline = decline;
+        } else if let Some(channel) = active_call {
+            let name = self.state.channel_name(channel);
+            let participants = self
+                .call
+                .as_ref()
+                .filter(|call| call.channel_id == channel)
+                .map(|call| call.voice_states.len())
+                .unwrap_or(0);
+            let label = if participants > 1 {
+                format!("In call - {name} ({participants})")
+            } else {
+                format!("In call - {name}")
+            };
+            paint.text_in(
+                Rect::new(bar.x + 12.0, bar.y, bar.w - 70.0, bar.h),
+                &label,
+                13.0,
+                self.theme.success,
+                false,
+                bar.w - 70.0,
+            );
+            let hangup = Rect::new(bar.right() - 46.0, bar.y + 6.0, 34.0, 26.0);
+            paint.rounded(hangup, 6.0, self.theme.danger);
+            icon(paint, hangup, ICON_CALL_END, 15.0, [1.0; 4]);
+            self.hit.call_hangup = hangup;
+        }
+        50.0
     }
 
     fn draw_messages(&mut self, paint: &mut Paint, area: Rect) {
@@ -3291,6 +3366,8 @@ const ICON_STOP: char = '\u{e047}';
 const ICON_REACT: char = '\u{e1d3}';
 const ICON_FORUM: char = '\u{e8af}';
 const ICON_ADD: char = '\u{e145}';
+const ICON_CALL: char = '\u{f0d4}';
+const ICON_CALL_END: char = '\u{f0bc}';
 
 /// Center one icon glyph in a rectangle.
 fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {
@@ -3346,7 +3423,7 @@ mod tests {
         for glyph in [
             ICON_CHAT, ICON_MIC, ICON_MIC_OFF, ICON_HEADPHONES, ICON_SETTINGS, ICON_PEOPLE,
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
-            ICON_REACT, ICON_FORUM, ICON_ADD,
+            ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),
