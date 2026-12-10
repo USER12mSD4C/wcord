@@ -279,10 +279,17 @@ fn screen_picker_lists_capture_sources() {
     app.draw(&mut canvas);
     let text = all_text(&canvas);
     assert!(text.contains("Share your screen"), "{text}");
+    assert!(text.contains("System picker (PipeWire)"), "{text}");
     assert!(text.contains("Firefox"), "{text}");
     assert!(text.contains("1280x720"), "{text}");
     assert_eq!(app.hit.screen_picker_rows.len(), 2);
     assert!(app.hit.screen_picker_close.w > 0.0);
+    assert!(app.hit.screen_picker_portal.w > 0.0);
+
+    // Choosing the portal row closes the chooser and asks the voice worker.
+    app.start_portal_screen_share();
+    assert!(app.screen_picker.is_none());
+    assert!(app.screen_sharing);
 }
 
 #[test]

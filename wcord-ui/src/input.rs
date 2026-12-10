@@ -802,7 +802,9 @@ impl WcordApp {
             return;
         }
         if self.screen_picker.is_some() {
-            if let Some((index, _)) = self.hit.screen_picker_rows.iter().find(|(_, rect)| rect.contains(position)) {
+            if self.hit.screen_picker_portal.contains(position) {
+                self.start_portal_screen_share();
+            } else if let Some((index, _)) = self.hit.screen_picker_rows.iter().find(|(_, rect)| rect.contains(position)) {
                 let index = *index;
                 let source = self.screen_picker.as_ref().and_then(|sources| sources.get(index)).cloned();
                 self.start_screen_share(source);

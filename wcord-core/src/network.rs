@@ -215,6 +215,11 @@ impl Network {
         let _ = self.voice_tx.send(VoiceCommand::StartScreenShare { x, y, width, height, fps });
     }
 
+    /// Share through the desktop portal's system screen picker (PipeWire).
+    pub fn start_screen_share_portal(&self, fps: u32) {
+        let _ = self.voice_tx.send(VoiceCommand::StartScreenSharePortal { fps });
+    }
+
     /// Stop sharing the screen.
     pub fn stop_screen_share(&self) {
         let _ = self.voice_tx.send(VoiceCommand::StopScreenShare);

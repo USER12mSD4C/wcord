@@ -2186,7 +2186,7 @@ impl WcordApp {
     fn draw_screen_picker(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(sources) = self.screen_picker.clone() else { return };
         paint.rect(screen, [0.0, 0.0, 0.0, 0.6]);
-        let panel_h = 56.0 + sources.len() as f32 * 30.0;
+        let panel_h = 56.0 + (sources.len() as f32 + 1.0) * 30.0;
         let panel = Rect::new(
             screen.x + (screen.w - 480.0) / 2.0,
             screen.y + ((screen.h - panel_h) / 2.0).max(12.0),
@@ -2202,6 +2202,29 @@ impl WcordApp {
         self.hit.screen_picker_panel = panel;
         self.hit.screen_picker_rows.clear();
         let mut y = panel.y + 44.0;
+        // The portal row opens the compositor's own picker (PipeWire).
+        let portal_row = Rect::new(panel.x + 10.0, y, panel.w - 20.0, 26.0);
+        if hovered(self.mouse, portal_row) {
+            paint.rounded(portal_row, 5.0, self.theme.background_hover);
+        }
+        paint.text_in(
+            Rect::new(portal_row.x + 10.0, portal_row.y, portal_row.w - 140.0, portal_row.h),
+            "System picker (PipeWire)",
+            12.0,
+            self.theme.text_normal,
+            false,
+            portal_row.w - 140.0,
+        );
+        paint.text_in(
+            Rect::new(portal_row.right() - 120.0, portal_row.y, 110.0, portal_row.h),
+            "monitor / window",
+            10.0,
+            self.theme.text_muted,
+            false,
+            110.0,
+        );
+        self.hit.screen_picker_portal = portal_row;
+        y += 30.0;
         for (index, source) in sources.iter().enumerate() {
             let row = Rect::new(panel.x + 10.0, y, panel.w - 20.0, 26.0);
             if hovered(self.mouse, row) {

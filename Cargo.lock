@@ -4683,6 +4683,7 @@ dependencies = [
  "sha2",
  "tungstenite",
  "ureq",
+ "zbus",
 ]
 
 [[package]]

@@ -74,6 +74,37 @@ impl H264Encoder {
     /// Spawn ffmpeg with `input` arguments (for example [`x11_input`]).
     /// `fps` sets the keyframe interval to two seconds.
     pub fn spawn(input: &[String], fps: u32) -> Result<Self, String> {
+        Self::spawn_with(input, fps, Stdio::null())
+    }
+
+    /// Spawn ffmpeg reading raw I420 frames from stdin. The returned writer
+    /// accepts frames of `width * height * 3 / 2` bytes.
+    pub fn spawn_raw(
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<(Self, std::process::ChildStdin), String> {
+        let input: Vec<String> = [
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-video_size",
+            &format!("{width}x{height}"),
+            "-framerate",
+            &fps.to_string(),
+            "-i",
+            "-",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        let mut encoder = Self::spawn_with(&input, fps, Stdio::piped())?;
+        let stdin = encoder.child.stdin.take().ok_or("ffmpeg: no stdin")?;
+        Ok((encoder, stdin))
+    }
+
+    fn spawn_with(input: &[String], fps: u32, stdin: Stdio) -> Result<Self, String> {
         let gop = (fps.max(1) * 2).to_string();
         let mut command = Command::new("ffmpeg");
         command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -103,7 +134,7 @@ impl H264Encoder {
             "pipe:1",
         ]);
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

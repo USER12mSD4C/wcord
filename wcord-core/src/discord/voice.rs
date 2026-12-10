@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
 use crate::rtp_video::H264Payloader;
 use crate::video_rx::{VideoCodec, VideoReceiver};
+use crate::pipewire::{Pipewire, StreamDirection, VideoFormat};
 use crate::video_tx::{x11_input, H264Encoder};
+use std::io::Write;
 use davey::{Codec, DaveSession, MediaType, ProposalsOperationType};
 
 /// The MLS session is used by the voice loop (handshake, receive) and the
@@ -63,6 +65,8 @@ pub enum VoiceCommand {
     },
     /// Start sharing a screen region (capture, H264 encode, RTP send).
     StartScreenShare { x: i32, y: i32, width: u32, height: u32, fps: u32 },
+    /// Start sharing through the desktop portal's screen picker (PipeWire).
+    StartScreenSharePortal { fps: u32 },
     /// Stop sharing the screen.
     StopScreenShare,
     /// Mute or unmute the microphone.
@@ -205,6 +209,9 @@ fn voice_session(
     let mut video_receivers: std::collections::HashMap<u32, VideoReceiver> = std::collections::HashMap::new();
     // Outgoing screen share: encoder process + sending thread.
     let mut screen_share: Option<VideoSender> = None;
+    // A portal picker runs in its own thread; this receives the chosen stream.
+    let mut portal_request: Option<std::sync::mpsc::Receiver<Result<crate::portal::ScreenCastStream, String>>> = None;
+    let mut portal_fps: u32 = 30;
 
     loop {
         // Report outgoing video traffic to the UI (and live tests).
@@ -216,6 +223,26 @@ fn voice_session(
             let dropped = share.dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
             if dropped > 0 {
                 emit(VoiceEvent::VideoWaiting { dropped });
+            }
+        }
+
+        // The portal picker may have finished (or been cancelled).
+        let mut pending_encoder: Option<(H264Encoder, u32, u32, u32)> = None;
+        if let Some(receiver) = portal_request.take() {
+            match receiver.try_recv() {
+                Ok(Ok(cast)) => {
+                    let (width, height) = (cast.width, cast.height);
+                    match pipewire_encoder(cast, portal_fps) {
+                        Ok(encoder) => pending_encoder = Some((encoder, width, height, portal_fps)),
+                        Err(error) => {
+                            debug!("voice: screen share: {error}");
+                            emit(VoiceEvent::Error(format!("screen share: {error}")));
+                        }
+                    }
+                }
+                Ok(Err(error)) => emit(VoiceEvent::Error(format!("screen share: {error}"))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => portal_request = Some(receiver),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
         }
 
@@ -235,48 +262,10 @@ fn voice_session(
                 }
                 Ok(VoiceCommand::StartScreenShare { x, y, width, height, fps }) => {
                     if screen_share.is_none() {
-                        if let (Some(socket_udp), Some(server), Some(key)) =
-                            (udp.as_ref(), server_addr, secret_key)
-                        {
+                        if udp.is_some() && server_addr.is_some() && secret_key.is_some() {
                             let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
                             match H264Encoder::spawn(&x11_input(&display, (x, y), (width, height), fps), fps) {
-                                Ok(encoder) => {
-                                    if let Ok(send_socket) = socket_udp.try_clone() {
-                                        let video_ssrc = ssrc.wrapping_add(1);
-                                        let rtx_ssrc = video_ssrc.wrapping_add(1);
-                                        let _ = send_json(
-                                            &mut socket,
-                                            &json!({
-                                                "op": 12,
-                                                "d": {
-                                                    "audio_ssrc": ssrc,
-                                                    "video_ssrc": video_ssrc,
-                                                    "rtx_ssrc": rtx_ssrc,
-                                                    "streams": [{
-                                                        "type": "screen",
-                                                        "rid": "100",
-                                                        "ssrc": video_ssrc,
-                                                        "rtx_ssrc": rtx_ssrc,
-                                                        "active": true,
-                                                        "quality": 100,
-                                                        "max_bitrate": 2_500_000,
-                                                        "max_framerate": fps,
-                                                        "max_resolution": { "type": "fixed", "width": width, "height": height },
-                                                    }],
-                                                }
-                                            }),
-                                        );
-                                        screen_share = Some(VideoSender::start(
-                                            send_socket,
-                                            server,
-                                            key,
-                                            video_ssrc,
-                                            dave.clone(),
-                                            fps,
-                                            encoder,
-                                        ));
-                                    }
-                                }
+                                Ok(encoder) => pending_encoder = Some((encoder, width, height, fps)),
                                 Err(error) => {
                                     debug!("voice: screen share: {error}");
                                     emit(VoiceEvent::Error(format!("screen share: {error}")));
@@ -287,10 +276,68 @@ fn voice_session(
                         }
                     }
                 }
+                Ok(VoiceCommand::StartScreenSharePortal { fps }) => {
+                    if screen_share.is_none() && portal_request.is_none() {
+                        let (sender, receiver) = std::sync::mpsc::channel();
+                        // The portal picker blocks until the user chooses.
+                        std::thread::spawn(move || {
+                            let _ = sender.send(crate::portal::open_screen_cast());
+                        });
+                        portal_request = Some(receiver);
+                        portal_fps = fps;
+                    }
+                }
                 Ok(VoiceCommand::StopScreenShare) => screen_share = None,
                 Ok(VoiceCommand::Connect { .. }) | Ok(VoiceCommand::StreamConnect { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return SessionEnd::Stopped,
+            }
+        }
+
+        // Announce and start sending any freshly created encoder.
+        if let Some((encoder, width, height, fps)) = pending_encoder {
+            if screen_share.is_none() {
+                if let (Some(socket_udp), Some(server), Some(key)) =
+                    (udp.as_ref(), server_addr, secret_key)
+                {
+                    if let Ok(send_socket) = socket_udp.try_clone() {
+                        let video_ssrc = ssrc.wrapping_add(1);
+                        let rtx_ssrc = video_ssrc.wrapping_add(1);
+                        let _ = send_json(
+                            &mut socket,
+                            &json!({
+                                "op": 12,
+                                "d": {
+                                    "audio_ssrc": ssrc,
+                                    "video_ssrc": video_ssrc,
+                                    "rtx_ssrc": rtx_ssrc,
+                                    "streams": [{
+                                        "type": "screen",
+                                        "rid": "100",
+                                        "ssrc": video_ssrc,
+                                        "rtx_ssrc": rtx_ssrc,
+                                        "active": true,
+                                        "quality": 100,
+                                        "max_bitrate": 2_500_000,
+                                        "max_framerate": fps,
+                                        "max_resolution": { "type": "fixed", "width": width, "height": height },
+                                    }],
+                                }
+                            }),
+                        );
+                        screen_share = Some(VideoSender::start(
+                            send_socket,
+                            server,
+                            key,
+                            video_ssrc,
+                            dave.clone(),
+                            fps,
+                            encoder,
+                        ));
+                    }
+                } else {
+                    emit(VoiceEvent::Error("screen share: voice connection is not ready".into()));
+                }
             }
         }
 
@@ -1010,6 +1057,52 @@ impl Drop for VideoSender {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Capture a portal screen stream and encode it to H264.
+///
+/// A PipeWire thread pulls I420 frames from the stream and hands them to a
+/// writer thread feeding ffmpeg's stdin; the returned encoder yields NALs.
+/// Dropping the encoder kills ffmpeg, which cascades the threads to a stop.
+fn pipewire_encoder(cast: crate::portal::ScreenCastStream, fps: u32) -> Result<H264Encoder, String> {
+    let node_id = cast.node_id;
+    let width = cast.width.max(2) & !1;
+    let height = cast.height.max(2) & !1;
+    let mut pipewire = Pipewire::connect_fd(cast.into_fd())?;
+    let mut stream = pipewire.video_stream(
+        "wcord-screen-capture",
+        StreamDirection::Capture,
+        Some(node_id),
+        VideoFormat { width, height, fps },
+    )?;
+    let (encoder, mut stdin) = H264Encoder::spawn_raw(width, height, fps)?;
+    let (frames, incoming) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    std::thread::Builder::new()
+        .name("wcord-pw-capture".into())
+        .spawn(move || loop {
+            stream.iterate(20);
+            while let Some(frame) = stream.next_frame() {
+                match frames.try_send(frame) {
+                    Ok(()) => {}
+                    // A slow encoder just drops frames.
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    // The encoder is gone: stop capturing.
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+        })
+        .map_err(|error| format!("pipewire capture thread: {error}"))?;
+    std::thread::Builder::new()
+        .name("wcord-pw-encode".into())
+        .spawn(move || {
+            for frame in incoming {
+                if stdin.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("pipewire encode thread: {error}"))?;
+    Ok(encoder)
 }
 
 fn mic_loop(

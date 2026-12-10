@@ -281,6 +281,7 @@ pub struct Hitboxes {
     pub screen_picker_rows: Vec<(usize, Rect)>,
     pub screen_picker_close: Rect,
     pub screen_picker_panel: Rect,
+    pub screen_picker_portal: Rect,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -2171,7 +2172,7 @@ impl WcordApp {
     }
 
     /// Start or stop sharing the screen over the current voice connection.
-    /// Starting opens a chooser when capture sources are available.
+    /// Starting opens the source chooser.
     pub fn toggle_screen_share(&mut self) {
         if self.screen_sharing {
             self.screen_sharing = false;
@@ -2180,14 +2181,17 @@ impl WcordApp {
         } else if self.screen_picker.is_some() {
             self.screen_picker = None;
         } else {
-            let sources = crate::screen_pick::list_sources();
-            if sources.is_empty() {
-                // Nothing to choose from: share the whole window area.
-                self.start_screen_share(None);
-            } else {
-                self.screen_picker = Some(sources);
-            }
+            self.screen_picker = Some(crate::screen_pick::list_sources());
         }
+        self.dirty = true;
+    }
+
+    /// Share through the desktop portal's system screen picker (PipeWire).
+    pub fn start_portal_screen_share(&mut self) {
+        self.screen_picker = None;
+        self.screen_sharing = true;
+        self.network.start_screen_share_portal(30);
+        self.status_line = "choose a screen in the system dialog".into();
         self.dirty = true;
     }
 
