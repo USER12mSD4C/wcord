@@ -33,6 +33,7 @@ impl WcordApp {
                     self.modifiers = modifiers.state();
                 }
                 WindowEvent::CursorMoved { position, .. } => {
+                    log::debug!("cursor moved to {position:?} (scale {})", self.scale);
                     self.mouse = Some(Vec2::new(position.x as f32 / self.scale, position.y as f32 / self.scale));
                     if self.mouse_down {
                         if let (Some((_, start)), Some(now)) = (self.drag_guild, self.mouse) {
@@ -48,6 +49,7 @@ impl WcordApp {
                     self.dirty = true;
                 }
                 WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                    log::debug!("left mouse {state:?} at {:?} (mouse_down {})", self.mouse, self.mouse_down);
                     let pressed = *state == ElementState::Pressed;
                     if pressed && !self.mouse_down {
                         if let Some(position) = self.mouse {
@@ -604,6 +606,7 @@ impl WcordApp {
     }
 
     fn on_click(&mut self, position: Vec2) {
+        log::debug!("click at {position:?}");
         self.drag_guild = None;
         self.dragging_guild = false;
         // Video playback is modal: any click stops it.
