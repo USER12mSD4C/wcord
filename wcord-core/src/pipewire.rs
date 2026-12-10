@@ -695,6 +695,49 @@ mod tests {
         assert!(capture.state() >= 3, "capture stream negotiated (state {})", capture.state());
     }
 
+    /// Captured PipeWire frames survive the raw I420 -> H264 encoder path.
+    #[test]
+    #[ignore = "uses the local PipeWire daemon and ffmpeg"]
+    fn pipewire_frames_encode_to_h264() {
+        use crate::video_tx::H264Encoder;
+        use std::io::Write;
+
+        let mut pipewire = Pipewire::connect().expect("connect");
+        let format = VideoFormat { width: 320, height: 240, fps: 30 };
+        let mut source = pipewire
+            .video_stream("wcord-test-source", StreamDirection::Source, None, format)
+            .expect("source");
+        for _ in 0..10 {
+            source.iterate(20);
+        }
+        let source_id = source.node_id();
+        let mut capture = pipewire
+            .video_stream("wcord-test-capture", StreamDirection::Capture, Some(source_id), format)
+            .expect("capture");
+        let (mut encoder, mut stdin) =
+            H264Encoder::spawn_raw(format.width, format.height, format.fps).expect("encoder");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut encoded = 0;
+        while std::time::Instant::now() < deadline && encoded < 3 {
+            source.trigger_process();
+            source.iterate(20);
+            capture.iterate(20);
+            while let Some(frame) = capture.next_frame() {
+                stdin.write_all(&frame).expect("write frame");
+                encoded += 1;
+            }
+        }
+        drop(stdin);
+        assert!(encoded >= 3, "captured {encoded} frames");
+        let mut units = Vec::new();
+        while let Some(unit) = encoder.next_nal() {
+            units.push(unit);
+        }
+        assert!(units.iter().any(|unit| unit[0] & 0x1F == 7), "SPS");
+        assert!(units.iter().any(|unit| unit[0] & 0x1F == 5), "IDR");
+    }
+
     #[test]
     #[ignore = "connects to the local PipeWire daemon"]
     fn connects_to_the_pipewire_daemon() {
