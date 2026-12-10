@@ -915,7 +915,6 @@ impl WcordApp {
             match kind {
                 MediaKind::Audio => self.toggle_audio(url, name),
                 MediaKind::Video => self.play_video(url, name),
-                MediaKind::External => self.open_external_media(url, name),
                 MediaKind::Other => {}
             }
             return;

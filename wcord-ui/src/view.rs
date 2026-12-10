@@ -474,11 +474,17 @@ impl WcordApp {
                     filename: attachment.filename.clone(),
                 });
             } else {
+                let media = media_kind(&attachment.filename, attachment.content_type.as_deref());
+                let label = match media {
+                    MediaKind::Audio => format!("[audio] {} ({})", attachment.filename, human_size(attachment.size)),
+                    MediaKind::Video => format!("[video] {} ({})", attachment.filename, human_size(attachment.size)),
+                    MediaKind::Other => format!("[file] {} ({})", attachment.filename, human_size(attachment.size)),
+                };
                 attachments.push(AttachmentPlan {
-                    label: format!("[file] {} ({})", attachment.filename, human_size(attachment.size)),
+                    label,
                     url: attachment.url.clone(),
                     filename: attachment.filename.clone(),
-                    media: media_kind(&attachment.filename, attachment.content_type.as_deref()),
+                    media,
                 });
             }
         }
@@ -2522,7 +2528,15 @@ impl WcordApp {
                     paint.text_clipped(
                         composer.x + 12.0,
                         y + 11.0,
-                        &format!("[file] {name} ({})", human_size(size)),
+                        &format!(
+                            "[{}] {name} ({})",
+                            match media_kind(&name, None) {
+                                MediaKind::Audio => "audio",
+                                MediaKind::Video => "video",
+                                MediaKind::Other => "file",
+                            },
+                            human_size(size)
+                        ),
                         11.0,
                         self.theme.text_link,
                         false,
@@ -3492,16 +3506,14 @@ fn url_host(url: &str) -> String {
 fn media_kind(filename: &str, content_type: Option<&str>) -> MediaKind {
     let content_type = content_type.unwrap_or("");
     let ext = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    if content_type.starts_with("audio/mpeg") || ext == "mp3" {
+    if content_type.starts_with("audio/")
+        || ["mp3", "m4a", "ogg", "wav", "flac", "opus"].contains(&ext.as_str())
+    {
         MediaKind::Audio
     } else if content_type.starts_with("video/")
         || ["mp4", "webm", "mkv", "mov"].contains(&ext.as_str())
     {
         MediaKind::Video
-    } else if content_type.starts_with("audio/")
-        || ["m4a", "ogg", "wav", "flac", "opus"].contains(&ext.as_str())
-    {
-        MediaKind::External
     } else {
         MediaKind::Other
     }

@@ -551,6 +551,81 @@ struct DecoderCleanup {
     audio_stream: Option<*mut crate::pulse::PaSimple>,
 }
 
+/// Decode and play any audio file with libavformat/libavcodec: voice
+/// messages, ogg, wav, m4a, flac - whatever ffmpeg can decode. Returns when
+/// the file ends or `stop` is set.
+pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), String> {
+    unsafe {
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "bad path".to_string())?;
+        let mut format: *mut AVFormatContext = std::ptr::null_mut();
+        let opened = avformat_open_input(&mut format, c_path.as_ptr(), std::ptr::null(), std::ptr::null_mut());
+        if opened < 0 || format.is_null() {
+            return Err(format!("could not open audio: {}", error_text(opened)));
+        }
+        let mut cleanup = DecoderCleanup {
+            format: Some(format),
+            context: None,
+            audio_context: None,
+            frame: None,
+            audio_frame: None,
+            packet: None,
+            sws: None,
+            swr: None,
+            audio_stream: None,
+        };
+        if avformat_find_stream_info(format, std::ptr::null_mut()) < 0 {
+            return Err("could not read audio info".into());
+        }
+        let mut codec: *const AVCodec = std::ptr::null();
+        let index = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, &mut codec, 0);
+        if index < 0 || codec.is_null() {
+            return Err("no audio stream found".into());
+        }
+        let stream = *(*format).streams.add(index as usize);
+        let context = avcodec_alloc_context3(codec);
+        if context.is_null() {
+            return Err("could not allocate the audio decoder".into());
+        }
+        cleanup.audio_context = Some(context);
+        if avcodec_parameters_to_context(context, (*stream).codecpar) < 0
+            || avcodec_open2(context, codec, std::ptr::null_mut()) < 0
+        {
+            return Err("could not open the audio decoder".into());
+        }
+        let frame = av_frame_alloc();
+        let packet = av_packet_alloc();
+        if frame.is_null() || packet.is_null() {
+            return Err("could not allocate audio buffers".into());
+        }
+        cleanup.audio_frame = Some(frame);
+        cleanup.packet = Some(packet);
+
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if av_read_frame(format, packet) < 0 {
+                break;
+            }
+            if (*packet).stream_index == index {
+                avcodec_send_packet(context, packet);
+                while avcodec_receive_frame(context, frame) >= 0 {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    play_audio_frame(&mut cleanup, frame)?;
+                }
+            }
+            av_packet_unref(packet);
+        }
+        avcodec_send_packet(context, std::ptr::null());
+        while avcodec_receive_frame(context, frame) >= 0 {
+            play_audio_frame(&mut cleanup, frame)?;
+        }
+        Ok(())
+    }
+}
+
 /// Decode one audio frame, resample it to 48 kHz stereo S16 and write it to
 /// PulseAudio. The stream is opened on the first frame.
 fn play_audio_frame(cleanup: &mut DecoderCleanup, frame: *mut AVFrame) -> Result<(), String> {

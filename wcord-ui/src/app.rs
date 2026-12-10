@@ -178,12 +178,10 @@ pub enum Pending {
 /// How an attachment can be opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
-    /// MP3: decoded and played inside wcord.
+    /// Audio (MP3, ogg/opus voice messages, wav...): played inside wcord.
     Audio,
     /// MP4 and friends: decoded into a texture inside wcord.
     Video,
-    /// Other audio: handed to a system player.
-    External,
     /// Plain file: shown as text only.
     Other,
 }

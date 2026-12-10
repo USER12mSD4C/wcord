@@ -115,7 +115,15 @@ fn run_worker(
                 let _ = events.send(PlayerEvent::Started { name: name.clone() });
                 waker();
                 let result = download(&url).and_then(|path| {
-                    let result = play_mp3(&path, &stop);
+                    // mpg123 is the light path for MP3; voice messages, ogg,
+                    // wav and m4a go through the ffmpeg decoder.
+                    let result = play_mp3(&path, &stop).or_else(|_| {
+                        if stop.load(Ordering::Relaxed) {
+                            Ok(())
+                        } else {
+                            crate::video::play_audio_file(&path, &stop)
+                        }
+                    });
                     let _ = std::fs::remove_file(&path);
                     result
                 });
@@ -153,7 +161,7 @@ fn download(url: &str) -> Result<PathBuf, String> {
     }
     let dir = crate::config::cache_dir().join("audio");
     std::fs::create_dir_all(&dir).map_err(|error| format!("cache dir: {error}"))?;
-    let path = dir.join(format!("{hash:08x}.mp3"));
+    let path = dir.join(format!("{hash:08x}.media"));
     let mut file = std::fs::File::create(&path).map_err(|error| format!("create: {error}"))?;
     std::io::copy(&mut response.into_reader(), &mut file).map_err(|error| format!("save: {error}"))?;
     Ok(path)
@@ -253,6 +261,15 @@ mod tests {
         let path = std::env::var("WCORD_AUDIO_FILE").expect("WCORD_AUDIO_FILE");
         let stop = AtomicBool::new(false);
         play_mp3(std::path::Path::new(&path), &stop).expect("playback");
+    }
+
+    /// `WCORD_AUDIO_FILE=voice.ogg cargo test -p wcord-core plays_a_real_audio_file -- --ignored`
+    #[test]
+    #[ignore = "needs an audio server and WCORD_AUDIO_FILE"]
+    fn plays_a_real_audio_file() {
+        let path = std::env::var("WCORD_AUDIO_FILE").expect("WCORD_AUDIO_FILE");
+        let stop = AtomicBool::new(false);
+        crate::video::play_audio_file(std::path::Path::new(&path), &stop).expect("audio playback");
     }
 
     #[test]
