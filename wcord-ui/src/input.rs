@@ -654,6 +654,11 @@ impl WcordApp {
                 self.settings_scroll = 0.0;
                 return;
             }
+            if let Some((index, _)) = self.hit.settings_account_remove.iter().find(|(_, rect)| rect.contains(position)) {
+                let index = *index;
+                self.remove_account(index);
+                return;
+            }
             if let Some((index, _)) = self.hit.settings_rows.iter().find(|(_, rect)| rect.contains(position)) {
                 if let Some(entry) = self.settings_entries.get(*index).cloned() {
                     self.activate_settings(entry);

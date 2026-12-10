@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use wcord_core::config::{config_dir, plugins_dir, themes_dir};
+use wcord_core::config::{config_dir, plugins_dir, themes_dir, Account};
 use wcord_core::discord::gateway::GatewayEvent;
 use wcord_core::discord::login::LoginEvent;
 use wcord_core::discord::model::*;
@@ -305,6 +305,7 @@ pub struct Hitboxes {
     pub settings_panel: Rect,
     pub settings_close: Rect,
     pub settings_tabs: Vec<(SettingsTab, Rect)>,
+    pub settings_account_remove: Vec<(usize, Rect)>,
     pub settings_rows: Vec<(usize, Rect)>,
     pub search_panel: Rect,
     pub search_input: Rect,
@@ -786,6 +787,51 @@ impl WcordApp {
     }
 
     /// Use a stored session (multi-account switcher).
+    /// Remove one saved session and fix up the active index. Returns whether
+    /// the removed account was the active one.
+    pub fn remove_account_entry(
+        accounts: &mut Vec<Account>,
+        active: &mut Option<usize>,
+        index: usize,
+    ) -> bool {
+        if index >= accounts.len() {
+            return false;
+        }
+        let was_active = *active == Some(index);
+        accounts.remove(index);
+        *active = match *active {
+            Some(current) if current == index => {
+                if accounts.is_empty() {
+                    None
+                } else {
+                    Some(current.min(accounts.len() - 1))
+                }
+            }
+            Some(current) if current > index => Some(current - 1),
+            other => other,
+        };
+        was_active
+    }
+
+    /// Remove a saved account from the settings list.
+    pub fn remove_account(&mut self, index: usize) {
+        let was_active = Self::remove_account_entry(&mut self.config.accounts, &mut self.config.active_account, index);
+        self.save_config();
+        if was_active {
+            match self.config.active_account {
+                Some(next) => self.connect_account(next),
+                None => {
+                    self.network.stop();
+                    self.active_token = None;
+                    self.screen = Screen::Login;
+                    self.reset_login_form();
+                }
+            }
+        }
+        self.toast_text("account removed");
+        self.dirty = true;
+    }
+
     pub fn connect_account(&mut self, index: usize) {
         let Some(account) = self.config.accounts.get(index).cloned() else { return };
         self.config.active_account = Some(index);

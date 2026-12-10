@@ -3304,10 +3304,16 @@ impl WcordApp {
                         paint.circle(Vec2::new(rect.x + 20.0, rect.y + 20.0), 13.0, avatar_color(id.unwrap_or(index as u64 + 1)));
                         let initials: String = label.chars().take(2).collect::<String>().to_uppercase();
                         paint.centered_text(rect.x + 20.0, rect.y + 15.0, &initials, 10.0, [1.0; 4], false);
-                        paint.text_in(Rect::new(rect.x + 42.0, rect.y, rect.w - 120.0, rect.h), &label, 13.0, self.theme.text_normal, false, rect.w - 120.0);
+                        paint.text_in(Rect::new(rect.x + 42.0, rect.y, rect.w - 150.0, rect.h), &label, 13.0, self.theme.text_normal, false, rect.w - 150.0);
                         if active {
-                            paint.text_top(rect.right() - 56.0, rect.y + 12.0, "active", 10.0, self.theme.accent, false);
+                            paint.text_top(rect.right() - 86.0, rect.y + 12.0, "active", 10.0, self.theme.accent, false);
                         }
+                        let remove = Rect::new(rect.right() - 30.0, rect.y + 11.0, 18.0, 18.0);
+                        if hovered(self.mouse, remove) {
+                            paint.rounded(remove, 4.0, with_alpha(self.theme.danger, 0.25));
+                        }
+                        icon(paint, remove, ICON_CLOSE, 12.0, self.theme.danger);
+                        self.hit.settings_account_remove.push((index, remove));
                         self.hit.settings_rows.push((row_index, rect));
                         self.settings_entries.push(SettingsEntry::SwitchAccount { index });
                         row_index += 1;

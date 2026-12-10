@@ -695,3 +695,21 @@ fn guild_order_can_be_rearranged_and_restored() {
     app.apply_guild_order();
     assert_eq!(app.state.guild_order, vec![30, 10, 20]);
 }
+
+#[test]
+fn removing_an_account_fixes_the_active_index() {
+    use wcord_core::config::Account;
+    let account = |id: u64| Account { id: Some(id), name: format!("a{id}"), token: "t".into(), ephemeral: false };
+    let mut accounts = vec![account(1), account(2), account(3)];
+    let mut active = Some(1);
+    // Removing below the active one shifts it down.
+    assert!(!WcordApp::remove_account_entry(&mut accounts, &mut active, 0));
+    assert_eq!(active, Some(0));
+    // Removing a different account leaves it alone.
+    assert!(!WcordApp::remove_account_entry(&mut accounts, &mut active, 1));
+    assert_eq!(active, Some(0));
+    // Removing the active one falls back to what remains.
+    assert!(WcordApp::remove_account_entry(&mut accounts, &mut active, 0));
+    assert_eq!(active, None);
+    assert!(accounts.is_empty());
+}
