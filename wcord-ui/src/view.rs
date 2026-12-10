@@ -26,6 +26,8 @@ const MSG_FONT: f32 = 15.0;
 const SMALL_FONT: f32 = 12.0;
 const AVATAR: f32 = 36.0;
 const ROW_H: f32 = 30.0;
+/// Height of a participant row nested under a voice channel.
+const VOICE_MEMBER_H: f32 = 22.0;
 /// Fraction of the font size from the top of the line box to the baseline
 /// (matches the ascent of the fonts yhandi resolves on Linux).
 const ASCENT: f32 = 0.93;
@@ -806,7 +808,27 @@ impl WcordApp {
         paint.layer = 2.0;
         self.draw_video(&mut paint, screen);
         self.draw_drop_overlay(&mut paint, screen);
-    }
+    
+        if std::env::var_os("WCORD_DEBUG_HITS").is_some() {
+            let rows: Vec<(u64, String, [f32; 4])> = self
+                .hit
+                .channel_rows
+                .iter()
+                .map(|(id, rect)| (*id, self.state.channel_name(*id), [rect.x, rect.y, rect.w, rect.h]))
+                .collect();
+            log::debug!("hit channel rows: {rows:?}");
+            let guilds: Vec<(u64, String, [f32; 4])> = self
+                .hit
+                .guild_buttons
+                .iter()
+                .filter_map(|(id, rect)| {
+                    let id = (*id)?;
+                    let name = self.state.guilds.get(&id).map(|g| g.name.clone()).unwrap_or_default();
+                    Some((id, name, [rect.x, rect.y, rect.w, rect.h]))
+                })
+                .collect();
+            log::debug!("hit guild rows: {guilds:?}");
+        }}
 
     /// Emoji grid for reactions or composer inserts.
     fn draw_emoji_picker(&mut self, paint: &mut Paint, screen: Rect) {
@@ -1803,6 +1825,38 @@ impl WcordApp {
                             self.hit.channel_rows.push((id, rect));
                             max_y = max_y.max(rect.bottom());
                             y += ROW_H;
+                            if is_voice {
+                                // Who is in the channel, like Discord's nested
+                                // member rows under a voice channel.
+                                for (user_id, name, initials, mute, deaf) in self.voice_participants(id) {
+                                    if y + VOICE_MEMBER_H > content_bottom {
+                                        break;
+                                    }
+                                    let dot = Vec2::new(sidebar.x + 50.0, y + VOICE_MEMBER_H / 2.0);
+                                    paint.circle(dot, 8.0, avatar_color(user_id));
+                                    paint.centered_text(dot.x, dot.y - 4.5, &initials, 9.0, [1.0; 4], false);
+                                    paint.text_in(
+                                        Rect::new(sidebar.x + 64.0, y, row_width - 112.0, VOICE_MEMBER_H),
+                                        &name,
+                                        12.0,
+                                        self.theme.text_normal,
+                                        false,
+                                        row_width - 112.0,
+                                    );
+                                    if mute || deaf {
+                                        let mark = Rect::new(sidebar.x + row_width - 24.0, y + 4.0, 14.0, 14.0);
+                                        icon(
+                                            paint,
+                                            mark,
+                                            if deaf { ICON_HEADPHONES } else { ICON_MIC_OFF },
+                                            11.0,
+                                            self.theme.danger,
+                                        );
+                                    }
+                                    y += VOICE_MEMBER_H;
+                                    max_y = max_y.max(y);
+                                }
+                            }
                         }
                     }
                 }
@@ -1909,11 +1963,19 @@ impl WcordApp {
             paint.circle(Vec2::new(panel.x + 27.0, panel.y + 27.0), 17.0, avatar_color(id));
             paint.centered_text(panel.x + 27.0, panel.y + 21.0, &initials, 12.0, [1.0; 4], false);
         }
-        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - 160.0, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - 160.0);
+        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - 196.0, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - 196.0);
         paint.circle(Vec2::new(panel.x + 56.0, panel.y + 36.0), 3.0, self.status_color(&self.config.status));
-        paint.text_in(Rect::new(panel.x + 64.0, panel.y + 27.0, panel.w - 172.0, 18.0), &self.config.status, 11.0, self.theme.text_muted, false, panel.w - 172.0);
+        paint.text_in(Rect::new(panel.x + 64.0, panel.y + 27.0, panel.w - 208.0, 18.0), &self.config.status, 11.0, self.theme.text_muted, false, panel.w - 208.0);
 
-        // Screen share / mic / deafen / settings, like Discord's user panel.
+        // Leave voice / screen share / mic / deafen / settings.
+        let leave = Rect::new(panel.right() - 186.0, panel.y + 14.0, 32.0, 26.0);
+        if self.voice_channel.is_some() {
+            if hovered(mouse, leave) {
+                paint.rounded(leave, 5.0, self.theme.background_hover);
+            }
+            icon(paint, leave, ICON_CALL_END, 17.0, self.theme.danger);
+            self.hit.voice_leave = leave;
+        }
         let screen = Rect::new(panel.right() - 150.0, panel.y + 14.0, 32.0, 26.0);
         let mic = Rect::new(panel.right() - 114.0, panel.y + 14.0, 32.0, 26.0);
         let deaf = Rect::new(panel.right() - 78.0, panel.y + 14.0, 32.0, 26.0);

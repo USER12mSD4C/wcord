@@ -762,8 +762,7 @@ impl ClientState {
                 }
             }
             // Voice state is tracked by the UI, not the message state.
-            GatewayEvent::VoiceState(_)
-            | GatewayEvent::VoiceServerUpdate { .. }
+            GatewayEvent::VoiceServerUpdate { .. }
             | GatewayEvent::RelationshipAdd(_)
             | GatewayEvent::RelationshipRemove { .. }
             | GatewayEvent::CallCreate(_)
@@ -773,6 +772,16 @@ impl ClientState {
             | GatewayEvent::StreamUpdate(_)
             | GatewayEvent::StreamServerUpdate { .. }
             | GatewayEvent::StreamDelete { .. } => {}
+            GatewayEvent::VoiceState(voice) => {
+                if let Some(guild_id) = voice.guild_id {
+                    if let Some(guild) = self.guilds.get_mut(&guild_id) {
+                        guild.voice_states.retain(|state| state.user_id != voice.user_id);
+                        if voice.channel_id.is_some() {
+                            guild.voice_states.push((**voice).clone());
+                        }
+                    }
+                }
+            }
             GatewayEvent::ReadySupplemental { guilds } => {
                 for guild in guilds {
                     for presence in &guild.presences {
@@ -946,6 +955,31 @@ mod tests {
         assert_eq!(state.guild_order, vec![10]);
         assert_eq!(state.guilds.get(&10).unwrap().name, "Test Guild");
         assert!(state.channel(11).is_some());
+    }
+
+    #[test]
+    fn voice_states_track_joins_and_leaves() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10", "name": "G", "channels": [{"id": "12", "type": 2, "name": "Voice"}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let voice: VoiceState = serde_json::from_value(json!({
+            "guild_id": "10", "channel_id": "12", "user_id": "5", "session_id": "s"
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::VoiceState(Box::new(voice.clone())));
+        assert_eq!(state.guilds.get(&10).unwrap().voice_states.len(), 1);
+        // Rejoining the same channel does not duplicate, leaving removes.
+        state.apply(&GatewayEvent::VoiceState(Box::new(voice)));
+        assert_eq!(state.guilds.get(&10).unwrap().voice_states.len(), 1);
+        let left: VoiceState = serde_json::from_value(json!({
+            "guild_id": "10", "channel_id": null, "user_id": "5", "session_id": "s"
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::VoiceState(Box::new(left)));
+        assert!(state.guilds.get(&10).unwrap().voice_states.is_empty());
     }
 
     #[test]

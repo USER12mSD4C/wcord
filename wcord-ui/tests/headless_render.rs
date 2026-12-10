@@ -245,6 +245,26 @@ fn friends_view_and_profile_panel_draw() {
 }
 
 #[test]
+fn voice_channel_lists_its_participants() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [{"id": "12", "type": 2, "name": "Voice"}],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "voice_states": [{"guild_id": "10", "channel_id": "12", "user_id": "1", "session_id": "s"}]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.active_guild = Some(10);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("alice"), "participant under the voice channel: {text}");
+}
+
+#[test]
 fn voice_video_frame_draws_a_tile() {
     let mut app = test_app();
     app.screen = Screen::Main;

@@ -237,6 +237,8 @@ pub struct Guild {
     #[serde(default)]
     pub presences: Vec<Presence>,
     #[serde(default)]
+    pub voice_states: Vec<VoiceState>,
+    #[serde(default)]
     pub threads: Vec<Channel>,
     #[serde(default)]
     pub unavailable: bool,
@@ -498,7 +500,7 @@ pub struct MutualGuild {
 }
 
 /// VOICE_STATE_UPDATE payload (only the fields a client needs).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct VoiceState {
     #[serde(default, with = "snowflake::option")]
     pub guild_id: Option<Snowflake>,

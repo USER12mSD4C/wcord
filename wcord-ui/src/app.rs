@@ -275,6 +275,7 @@ pub struct Hitboxes {
     pub voice_mute: Rect,
     pub voice_deaf: Rect,
     pub voice_screen: Rect,
+    pub voice_leave: Rect,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -1380,6 +1381,7 @@ impl WcordApp {
     }
 
     pub fn select_channel(&mut self, channel_id: Snowflake) {
+        log::debug!("select_channel {channel_id}");
         self.friends_open = false;
         self.active_channel = Some(channel_id);
         self.composer_focused = true;
@@ -2088,6 +2090,44 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Users connected to a voice channel as
+    /// (user id, display name, initials, self mute, self deaf).
+    pub fn voice_participants(&self, channel_id: Snowflake) -> Vec<(Snowflake, String, String, bool, bool)> {
+        let mut out: Vec<(Snowflake, String, String, bool, bool)> = Vec::new();
+        let mut add = |user_id: Snowflake, mute: bool, deaf: bool| {
+            if out.iter().any(|(id, ..)| *id == user_id) {
+                return;
+            }
+            let user = self.state.user(user_id);
+            let name = user.map(|u| u.display_name().to_string()).unwrap_or_else(|| user_id.to_string());
+            let initials = user.map(|u| u.initials()).unwrap_or_else(|| "?".into());
+            out.push((user_id, name, initials, mute, deaf));
+        };
+        if let Some(guild_id) = self.state.channel(channel_id).and_then(|channel| channel.guild_id) {
+            if let Some(guild) = self.state.guilds.get(&guild_id) {
+                for voice in &guild.voice_states {
+                    if voice.channel_id == Some(channel_id) {
+                        add(voice.user_id, voice.self_mute || voice.mute, voice.self_deaf || voice.deaf);
+                    }
+                }
+            }
+        } else if let Some(call) = &self.call {
+            if call.channel_id == channel_id {
+                for voice in &call.voice_states {
+                    if let Some(user) = &voice.user {
+                        add(user.id, voice.self_mute, voice.self_deaf);
+                    }
+                }
+            }
+        }
+        if self.voice_channel == Some(channel_id) {
+            if let Some(me) = &self.state.me {
+                add(me.id, self.self_mute, self.self_deaf);
+            }
+        }
+        out
+    }
+
     /// Debug aid: join the `WCORD_AUTOJOIN_VOICE` channel once it is known.
     fn maybe_autojoin_voice(&mut self) {
         if let Some(channel) = self.autojoin_voice {
@@ -2184,11 +2224,21 @@ impl WcordApp {
             VoiceEvent::Disconnected => {
                 self.voice_connected = false;
                 self.screen_sharing = false;
+                self.voice_channel = None;
+                self.voice_guild = None;
+                self.voice_session_id = None;
+                self.voice_server = None;
+                self.voice_started = false;
                 self.status_line = "voice disconnected".into();
             }
             VoiceEvent::Error(error) => {
                 self.voice_connected = false;
                 self.screen_sharing = false;
+                self.voice_channel = None;
+                self.voice_guild = None;
+                self.voice_session_id = None;
+                self.voice_server = None;
+                self.voice_started = false;
                 self.toast_text(format!("voice: {error}"));
             }
         }

@@ -633,6 +633,21 @@ fn voice_session(
             Ok(_) => {}
             Err(tungstenite::Error::Io(error))
                 if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            // The server dropping the connection without a TLS close_notify
+            // is a disconnect, not a user-facing error.
+            Err(tungstenite::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return SessionEnd::Disconnected;
+            }
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                return SessionEnd::Disconnected;
+            }
             Err(error) => return SessionEnd::Error(error.to_string()),
         }
 
