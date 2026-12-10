@@ -205,6 +205,26 @@ mod tests {
         assert_eq!(out, Some(vec![0, 0, 0, 1, 0x41, 1, 2, 3]));
     }
 
+    /// Captures the local X11 display through x11grab.
+    #[test]
+    #[ignore = "captures the local X11 display"]
+    fn captures_the_x11_screen() {
+        let display = std::env::var("DISPLAY").unwrap_or_default();
+        if display.is_empty() {
+            return;
+        }
+        let mut encoder =
+            H264Encoder::spawn(&x11_input(&display, (640, 480), 15), 15).expect("encoder");
+        let mut nals = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if encoder.next_nal().is_some() {
+                nals += 1;
+            }
+        }
+        assert!(nals > 0, "no NALs from x11 capture on {display}");
+    }
+
     /// Needs the ffmpeg binary with libx264; generates a test pattern so no
     /// display is required.
     #[test]

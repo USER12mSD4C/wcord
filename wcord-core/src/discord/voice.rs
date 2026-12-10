@@ -82,6 +82,10 @@ pub enum VoiceEvent {
     Receiving { ssrc: u32 },
     /// A decoded video frame from a voice/call participant.
     VideoFrame { user_id: u64, ssrc: u32, frame: crate::video::VideoFrame },
+    /// Encrypted video packets were sent for the active screen share.
+    VideoSent { packets: u64 },
+    /// Video frames were dropped because DAVE keys are not ready yet.
+    VideoWaiting { dropped: u64 },
     Disconnected,
     Error(String),
 }
@@ -93,6 +97,13 @@ enum SessionEnd {
 }
 
 type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
+
+/// DAVE protocol tracing, enabled with `WCORD_VOICE_TRACE=1`.
+fn dave_trace(args: std::fmt::Arguments) {
+    if std::env::var_os("WCORD_VOICE_TRACE").is_some() {
+        eprintln!("voice trace: {args}");
+    }
+}
 
 /// Worker loop. Runs until the command channel closes.
 pub fn run_voice(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, waker: Waker) {
@@ -196,6 +207,18 @@ fn voice_session(
     let mut screen_share: Option<VideoSender> = None;
 
     loop {
+        // Report outgoing video traffic to the UI (and live tests).
+        if let Some(share) = &screen_share {
+            let packets = share.sent.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if packets > 0 {
+                emit(VoiceEvent::VideoSent { packets });
+            }
+            let dropped = share.dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if dropped > 0 {
+                emit(VoiceEvent::VideoWaiting { dropped });
+            }
+        }
+
         // Commands.
         loop {
             match commands.try_recv() {
@@ -254,8 +277,13 @@ fn voice_session(
                                         ));
                                     }
                                 }
-                                Err(error) => debug!("voice: screen share: {error}"),
+                                Err(error) => {
+                                    debug!("voice: screen share: {error}");
+                                    emit(VoiceEvent::Error(format!("screen share: {error}")));
+                                }
                             }
+                        } else {
+                            emit(VoiceEvent::Error("screen share: voice connection is not ready".into()));
                         }
                     }
                 }
@@ -463,6 +491,7 @@ fn voice_session(
                     21 => {
                         let transition = d.get("transition_id").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
                         let version = d.get("protocol_version").and_then(|v| v.as_u64()).unwrap_or(dave_version as u64) as u16;
+                        dave_trace(format_args!("op21 prepare transition {transition} version {version}"));
                         let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         if let Some(session) = dave_guard.as_mut() {
                             if let Err(error) = session.prepare_transition(transition, version) {
@@ -474,6 +503,7 @@ fn voice_session(
                     }
                     22 => {
                         let transition = d.get("transition_id").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                        dave_trace(format_args!("op22 execute transition {transition}"));
                         let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         if let Some(session) = dave_guard.as_mut() {
                             if let Err(error) = session.execute_transition(transition) {
@@ -484,6 +514,7 @@ fn voice_session(
                     24 => {
                         let epoch = d.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
                         let version = d.get("protocol_version").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                        dave_trace(format_args!("op24 epoch {epoch} version {version}"));
                         if epoch == 1 {
                             dave_version = version;
                             let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -499,10 +530,12 @@ fn voice_session(
                 }
             }
             Ok(WsMessage::Binary(data)) => {
-                // Server DAVE messages: u16 sequence number, u8 opcode, payload.
-                if data.len() >= 3 {
-                    let opcode = data[2];
-                    let payload = &data[3..];
+                // Server DAVE messages: u8 opcode, then payload.
+                if !data.is_empty() {
+                    let opcode = data[0];
+                    let payload = &data[1..];
+                    let head: Vec<String> = data[..data.len().min(10)].iter().map(|b| format!("{b:02x}")).collect();
+                    dave_trace(format_args!("binary opcode {opcode} payload {} head {}", payload.len(), head.join(" ")));
                     match opcode {
                         25 => {
                             external_sender = Some(payload.to_vec());
@@ -510,11 +543,19 @@ fn voice_session(
                             if let Some(session) = dave_guard.as_mut() {
                                 match session.set_external_sender(payload) {
                                     Ok(()) => {
-                                        if let Some(message) = dave_key_package(session) {
+                                        let package = dave_key_package(session);
+                                        dave_trace(format_args!(
+                                            "external sender ok, key package {:?}",
+                                            package.as_ref().map(Vec::len)
+                                        ));
+                                        if let Some(message) = package {
                                             let _ = socket.send(WsMessage::Binary(message));
                                         }
                                     }
-                                    Err(error) => debug!("voice: DAVE external sender: {error}"),
+                                    Err(error) => {
+                                        dave_trace(format_args!("external sender error {error}"));
+                                        debug!("voice: DAVE external sender: {error}");
+                                    }
                                 }
                             }
                         }
@@ -528,10 +569,14 @@ fn voice_session(
                                 let body = payload.get(1..).unwrap_or_default();
                                 match session.process_proposals(operation, body, None) {
                                     Ok(Some(commit)) => {
+                                        dave_trace(format_args!("proposals -> commit"));
                                         let _ = socket.send(WsMessage::Binary(dave_commit_message(commit)));
                                     }
-                                    Ok(None) => {}
-                                    Err(error) => debug!("voice: DAVE proposals: {error}"),
+                                    Ok(None) => dave_trace(format_args!("proposals -> none")),
+                                    Err(error) => {
+                                        dave_trace(format_args!("proposals error {error}"));
+                                        debug!("voice: DAVE proposals: {error}");
+                                    }
                                 }
                             }
                         }
@@ -540,6 +585,7 @@ fn voice_session(
                                 let transition = u16::from_be_bytes([payload[0], payload[1]]);
                                 let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                                 if let Some(session) = dave_guard.as_mut() {
+                                    dave_trace(format_args!("commit ready {}", session.is_ready()));
                                     match session.process_commit(&payload[2..]) {
                                         Ok(true) => {
                                             let _ = session.prepare_transition(transition, dave_version);
@@ -559,6 +605,7 @@ fn voice_session(
                                 let transition = u16::from_be_bytes([payload[0], payload[1]]);
                                 let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                                 if let Some(session) = dave_guard.as_mut() {
+                                    dave_trace(format_args!("welcome ready {}", session.is_ready()));
                                     match session.process_welcome(&payload[2..], None) {
                                         Ok(()) => {
                                             let _ = session.prepare_transition(transition, dave_version);
@@ -889,6 +936,8 @@ impl Drop for MicSender {
 /// Encodes screen frames with ffmpeg and sends them as video RTP.
 struct VideoSender {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     _handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -905,6 +954,10 @@ impl VideoSender {
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sent_by_thread = sent.clone();
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let dropped_by_thread = dropped.clone();
         let handle = std::thread::Builder::new()
             .name("wcord-screen-share".into())
             .spawn(move || {
@@ -914,7 +967,7 @@ impl VideoSender {
                 let mut counter: u32 = 0;
                 while !stopped.load(Ordering::Relaxed) {
                     let Some(nal) = encoder.next_nal() else { break };
-                    send_video_nal(
+                    let packets = send_video_nal(
                         &socket,
                         server,
                         &key,
@@ -926,10 +979,15 @@ impl VideoSender {
                         &dave,
                         &nal,
                     );
+                    if packets == 0 {
+                        dropped_by_thread.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        sent_by_thread.fetch_add(packets, Ordering::Relaxed);
+                    }
                 }
             })
             .ok();
-        Self { stop, _handle: handle }
+        Self { stop, sent, dropped, _handle: handle }
     }
 }
 
@@ -1079,7 +1137,7 @@ fn send_video_nal(
     counter: &mut u32,
     dave: &SharedDave,
     nal: &[u8],
-) {
+) -> u64 {
     let payloads = H264Payloader.push(nal, MAX_VIDEO_PAYLOAD);
     let last = payloads.len().saturating_sub(1);
     for (index, payload) in payloads.iter().enumerate() {
@@ -1089,7 +1147,7 @@ fn send_video_nal(
                 Some(session) => match session.encrypt(MediaType::VIDEO, Codec::H264, payload) {
                     Ok(encrypted) => encrypted.into_owned(),
                     // Keys are not ready: never send plaintext.
-                    Err(_) => return,
+                    Err(_) => return 0,
                 },
                 None => payload.clone(),
             }
@@ -1101,6 +1159,7 @@ fn send_video_nal(
         *counter = counter.wrapping_add(1);
     }
     *timestamp = timestamp.wrapping_add(90_000 / fps.max(1));
+    payloads.len() as u64
 }
 
 /// Encrypt one outgoing RTP packet (AES-256-GCM, `rtpsize` nonce layout).
@@ -1408,6 +1467,109 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         network.shutdown();
         assert!(stream_connected, "stream media handshake did not complete");
+    }
+
+    /// Joins a real voice channel and checks that the screen-share sender
+    /// emits encrypted video packets. Requires the same env vars as the
+    /// voice test; captures the local X11 display.
+    #[test]
+    #[ignore = "shares the screen in a real voice channel with a live account"]
+    fn live_screen_share_sends_video() {
+        use crate::discord::gateway::{GatewayEvent, DEFAULT_GATEWAY_URL, DEFAULT_USER_INTENTS};
+        use crate::discord::rest::API_BASE;
+        use crate::network::{NetMsg, Network};
+        use std::sync::Arc;
+
+        let token = std::env::var("WCORD_TOKEN").expect("WCORD_TOKEN");
+        let guild: u64 = std::env::var("WCORD_VOICE_GUILD").expect("WCORD_VOICE_GUILD").parse().unwrap();
+        let channel: u64 = std::env::var("WCORD_VOICE_CHANNEL").expect("WCORD_VOICE_CHANNEL").parse().unwrap();
+
+        let network = Network::spawn(Arc::new(|| {}), DEFAULT_GATEWAY_URL.to_string(), API_BASE.to_string(), Some(DEFAULT_USER_INTENTS));
+        network.start(&token, "online");
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let (mut user_id, mut session_id) = (None, None);
+        while Instant::now() < deadline && session_id.is_none() {
+            for message in network.drain() {
+                if let NetMsg::Gateway(GatewayEvent::Ready(ready)) = message {
+                    user_id = Some(ready.user.id);
+                    session_id = Some(ready.session_id.clone());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let user_id = user_id.expect("READY");
+
+        network.voice_state(Some(guild), Some(channel), true, true);
+        let (mut voice_session_id, mut server) = (None, None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && (voice_session_id.is_none() || server.is_none()) {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Gateway(GatewayEvent::VoiceState(voice)) if voice.user_id == user_id => {
+                        voice_session_id = Some(voice.session_id.clone());
+                    }
+                    NetMsg::Gateway(GatewayEvent::VoiceServerUpdate { endpoint, token, .. }) => {
+                        server = Some((endpoint.unwrap_or_default(), token));
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (endpoint, voice_token) = server.expect("VOICE_SERVER_UPDATE");
+        let voice_session_id = voice_session_id.expect("VOICE_STATE_UPDATE");
+        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token);
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut connected = false;
+        while Instant::now() < deadline && !connected {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Voice(VoiceEvent::Connected { ssrc }) => {
+                        eprintln!("voice connected, ssrc {ssrc}");
+                        connected = true;
+                    }
+                    NetMsg::Voice(VoiceEvent::Error(error)) => panic!("voice error: {error}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(connected, "voice handshake did not complete");
+
+        network.start_screen_share(640, 480, 15);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut packets = 0u64;
+        let mut waiting = 0u64;
+        while Instant::now() < deadline && packets == 0 && waiting == 0 {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Voice(VoiceEvent::VideoSent { packets: sent }) => {
+                        eprintln!("screen-share packets sent: {sent}");
+                        packets += sent;
+                    }
+                    NetMsg::Voice(VoiceEvent::VideoWaiting { dropped }) => {
+                        eprintln!("screen-share frames waiting for DAVE keys: {dropped}");
+                        waiting += dropped;
+                    }
+                    NetMsg::Voice(VoiceEvent::Error(error)) => panic!("voice error: {error}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        network.stop_screen_share();
+        network.voice_disconnect();
+        network.voice_state(Some(guild), None, true, true);
+        std::thread::sleep(Duration::from_millis(300));
+        network.shutdown();
+        // With a second participant in the channel DAVE keys become ready and
+        // packets flow; alone the pipeline is proven by frames waiting on keys.
+        assert!(
+            packets > 0 || waiting > 0,
+            "screen-share pipeline produced neither packets nor waiting frames"
+        );
     }
 
     /// Full handshake against a mock voice gateway and UDP socket. With

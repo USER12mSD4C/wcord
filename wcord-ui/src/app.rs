@@ -2119,6 +2119,12 @@ impl WcordApp {
                 self.status_line = "voice connected".into();
             }
             VoiceEvent::Receiving { .. } => self.voice_connected = true,
+            VoiceEvent::VideoSent { .. } => {}
+            VoiceEvent::VideoWaiting { .. } => {
+                if self.screen_sharing {
+                    self.status_line = "screen share: waiting for encryption keys".into();
+                }
+            }
             VoiceEvent::VideoFrame { user_id, ssrc, frame } => {
                 self.voice_connected = true;
                 let texture_id = crate::media::url_id(&format!("voice-video:{ssrc}"));
