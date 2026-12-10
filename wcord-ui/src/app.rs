@@ -17,6 +17,7 @@ use wcord_core::discord::model::*;
 use wcord_core::discord::qr_login::QrEvent;
 use wcord_core::discord::rest::{RestOutcome, RestRequest};
 use wcord_core::discord::voice::VoiceEvent;
+use wcord_core::player::{AudioPlayer, PlayerEvent};
 use wcord_core::state::ClientState;
 use wcord_core::{Config, NetMsg, Network, Waker};
 use wcord_plugin_api::{ChannelView, MessageView, PluginEffect, PluginEvent};
@@ -173,6 +174,17 @@ pub enum Pending {
     Reaction,
 }
 
+/// How an attachment can be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    /// MP3: decoded and played inside wcord.
+    Audio,
+    /// Video or other audio: handed to a system player.
+    External,
+    /// Plain file: shown as text only.
+    Other,
+}
+
 /// What a button on a friend-list entry does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FriendAction {
@@ -245,6 +257,8 @@ pub struct Hitboxes {
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
     pub friend_add_button: Rect,
+    pub attachment_buttons: Vec<(String, String, MediaKind, Rect)>,
+    pub audio_stop: Rect,
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_message: Rect,
@@ -293,6 +307,9 @@ pub struct WcordApp {
     pub state: ClientState,
     pub network: Network,
     pub media: MediaCache,
+    pub player: AudioPlayer,
+    /// Name of the attachment currently playing, if any.
+    pub playing_audio: Option<String>,
     pub config: Config,
     pub theme: Theme,
     pub theme_base: Theme,
@@ -413,7 +430,9 @@ impl WcordApp {
         let mut app = Self {
             state: ClientState::new(config.max_messages_per_channel),
             network,
-            media: MediaCache::spawn(waker),
+            media: MediaCache::spawn(waker.clone()),
+            player: AudioPlayer::spawn(waker),
+            playing_audio: None,
             config,
             theme: base.clone(),
             theme_base: base,
@@ -1532,6 +1551,58 @@ impl WcordApp {
             FriendAction::Unblock => "user unblocked",
         });
         self.dirty = true;
+    }
+
+    /// Open the profile panel for a user.
+    /// Play or stop one MP3 attachment.
+    pub fn toggle_audio(&mut self, url: String, name: String) {
+        if self.playing_audio.as_deref() == Some(name.as_str()) {
+            self.stop_audio();
+        } else {
+            self.player.play(url, name.clone());
+            self.playing_audio = Some(name);
+            self.dirty = true;
+        }
+    }
+
+    pub fn stop_audio(&mut self) {
+        self.player.stop();
+        self.playing_audio = None;
+        self.dirty = true;
+    }
+
+    /// Hand video or unsupported audio to a system player.
+    pub fn open_external_media(&mut self, url: String, name: String) {
+        for program in ["ffplay", "vlc", "gst-play-1.0"] {
+            let mut command = std::process::Command::new(program);
+            match program {
+                "ffplay" => {
+                    command.args(["-autoexit", "-window_title", &name, &url]);
+                }
+                _ => {
+                    command.arg(&url);
+                }
+            }
+            if command.spawn().is_ok() {
+                return;
+            }
+        }
+        self.toast_text("no media player found (ffplay, vlc or gst-play)");
+    }
+
+    /// Drain finished playback events.
+    pub(crate) fn poll_player(&mut self) {
+        for event in self.player.events() {
+            match event {
+                PlayerEvent::Started { name } => self.playing_audio = Some(name),
+                PlayerEvent::Finished => self.playing_audio = None,
+                PlayerEvent::Error(error) => {
+                    self.playing_audio = None;
+                    self.toast_text(format!("audio: {error}"));
+                }
+            }
+            self.dirty = true;
+        }
     }
 
     /// Open the profile panel for a user.

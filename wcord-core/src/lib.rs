@@ -5,6 +5,8 @@
 pub mod config;
 pub mod discord;
 pub mod network;
+mod pulse;
+pub mod player;
 pub mod state;
 
 pub use config::Config;

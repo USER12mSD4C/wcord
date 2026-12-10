@@ -2,7 +2,7 @@
 //! exposes raw primitives), which keeps scrolling and clipping exact and
 //! avoids a retain-mode widget tree.
 
-use crate::app::{now_millis, AddServerTab, FriendAction, Hitboxes, LoginField, LoginMode, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
+use crate::app::{now_millis, AddServerTab, FriendAction, Hitboxes, LoginField, LoginMode, MediaKind, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
 use crate::theme::{Color, Theme};
 use crate::widgets::{
     display_text, display_text_keep_emoji, message_date, message_time, mix, qr_layout, role_color,
@@ -299,6 +299,14 @@ fn layout_reactions(reactions: &[Reaction], width: f32) -> Vec<Vec<Reaction>> {
 // ------------------------------------------------------------------ message
 
 #[derive(Clone)]
+struct AttachmentPlan {
+    label: String,
+    url: String,
+    filename: String,
+    media: MediaKind,
+}
+
+#[derive(Clone)]
 struct ImagePlan {
     id: u32,
     url: String,
@@ -320,7 +328,7 @@ pub struct MsgPlan {
     mentioned: bool,
     content: Vec<String>,
     reply: Option<String>,
-    attachments: Vec<String>,
+    attachments: Vec<AttachmentPlan>,
     images: Vec<ImagePlan>,
     reaction_rows: Vec<Vec<Reaction>>,
     embeds: Vec<(String, Vec<String>)>,
@@ -421,7 +429,7 @@ impl WcordApp {
             message.message_reference.as_ref().map(|_| "> replying to a message".to_string())
         });
 
-        let mut attachments: Vec<String> = Vec::new();
+        let mut attachments: Vec<AttachmentPlan> = Vec::new();
         let mut images: Vec<ImagePlan> = Vec::new();
         for attachment in message.attachments.iter().take(4) {
             if images.len() < 2
@@ -433,7 +441,12 @@ impl WcordApp {
                     filename: attachment.filename.clone(),
                 });
             } else {
-                attachments.push(format!("[file] {} ({})", attachment.filename, human_size(attachment.size)));
+                attachments.push(AttachmentPlan {
+                    label: format!("[file] {} ({})", attachment.filename, human_size(attachment.size)),
+                    url: attachment.url.clone(),
+                    filename: attachment.filename.clone(),
+                    media: media_kind(&attachment.filename, attachment.content_type.as_deref()),
+                });
             }
         }
         let embeds: Vec<(String, Vec<String>)> = message
@@ -690,6 +703,7 @@ pub fn strip_markdown(text: &str) -> String {
 impl WcordApp {
     pub fn draw(&mut self, canvas: &mut UiCanvas) {
         self.hit = Hitboxes::default();
+        self.poll_player();
         let screen = Rect::new(0.0, 0.0, canvas.screen_size.x, canvas.screen_size.y);
         let mut paint = Paint::new(canvas);
         match self.screen {
@@ -2028,7 +2042,26 @@ impl WcordApp {
             }
             for attachment in &plan.attachments {
                 if line_y >= area.y && line_y + 17.0 <= area.bottom() {
-                    paint.text_clipped(text_x, line_y + 12.0, attachment, SMALL_FONT, self.theme.text_link, false, width);
+                    let has_button = attachment.media != MediaKind::Other;
+                    let text_w = if has_button { width - 46.0 } else { width };
+                    paint.text_clipped(text_x, line_y + 12.0, &attachment.label, SMALL_FONT, self.theme.text_link, false, text_w);
+                    if has_button {
+                        let button = Rect::new(text_x + width - 40.0, line_y + 2.0, 36.0, 14.0);
+                        paint.rounded(button, 4.0, self.theme.background_selected);
+                        let playing = attachment.media == MediaKind::Audio
+                            && self.playing_audio.as_deref() == Some(attachment.filename.as_str());
+                        if playing {
+                            icon_stop(paint, button, self.theme.danger);
+                        } else {
+                            icon_play(paint, button, self.theme.success);
+                        }
+                        self.hit.attachment_buttons.push((
+                            attachment.url.clone(),
+                            attachment.filename.clone(),
+                            attachment.media,
+                            button,
+                        ));
+                    }
                 }
                 line_y += 17.0;
             }
@@ -2665,6 +2698,15 @@ impl WcordApp {
             self.plugin_count(),
             self.me_tag()
         );
+        if let Some(name) = &self.playing_audio {
+            let label = format!("playing {name}");
+            let label_w = text_width(&label, 11.0, false);
+            let x = area.right() - 16.0 - text_width(&right, 11.0, false) - 20.0 - label_w;
+            paint.text_top(x, area.y + 4.0, &label, 11.0, self.theme.accent, false);
+            let stop = Rect::new(x - 16.0, area.y + 4.0, 12.0, 12.0);
+            icon_stop(paint, stop, self.theme.danger);
+            self.hit.audio_stop = stop;
+        }
         paint.text_clipped(area.right() - 16.0 - text_width(&right, 11.0, false), area.y + 4.0 + 11.0 * 0.8, &right, 11.0, self.theme.text_muted, false, area.w * 0.5);
         self.hit.settings_buttons.push(Rect::new(area.right() - 70.0, area.y, 60.0, area.h));
         paint.clip = old_clip;
@@ -3142,6 +3184,23 @@ impl WcordApp {
 }
 
 // ---------------------------------------------------------------- icons
+/// How an attachment can be opened.
+fn media_kind(filename: &str, content_type: Option<&str>) -> MediaKind {
+    let content_type = content_type.unwrap_or("");
+    let ext = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if content_type.starts_with("audio/mpeg") || ext == "mp3" {
+        MediaKind::Audio
+    } else if content_type.starts_with("audio/")
+        || content_type.starts_with("video/")
+        || ["mp4", "webm", "mkv", "mov", "m4a", "ogg", "wav", "flac", "opus"]
+            .contains(&ext.as_str())
+    {
+        MediaKind::External
+    } else {
+        MediaKind::Other
+    }
+}
+
 // Tiny icons drawn with the engine's rect/circle primitives: no icon font,
 // no bundled assets, crisp at any UI scale.
 
@@ -3285,6 +3344,26 @@ fn icon_film(paint: &mut Paint, area: Rect, color: Color) {
     for index in 0..3 {
         paint.rect(Rect::new(frame.x + 4.0 + index as f32 * 5.0, frame.y + 3.0, 2.5, 2.5), color);
     }
+}
+
+fn icon_play(paint: &mut Paint, area: Rect, color: Color) {
+    let height = area.h * 0.5;
+    let width = area.w * 0.18;
+    let x = area.x + area.w / 2.0 - width / 2.0;
+    let y = area.y + area.h / 2.0;
+    for step in 0..5 {
+        let t = step as f32 / 4.0;
+        let bar_h = height * (1.0 - t * 0.75);
+        paint.rect(Rect::new(x + t * width, y - bar_h / 2.0, width / 5.0 + 0.6, bar_h), color);
+    }
+}
+
+fn icon_stop(paint: &mut Paint, area: Rect, color: Color) {
+    paint.rounded(
+        Rect::new(area.x + area.w / 2.0 - 4.0, area.y + area.h / 2.0 - 4.0, 8.0, 8.0),
+        1.5,
+        color,
+    );
 }
 
 fn icon_page(paint: &mut Paint, area: Rect, color: Color) {

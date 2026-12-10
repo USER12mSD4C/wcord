@@ -409,50 +409,8 @@ extern "C" {
     fn opus_decoder_destroy(decoder: *mut OpusDecoder);
 }
 
-#[repr(C)]
-struct PaSimple {
-    _private: [u8; 0],
-}
+use crate::pulse::{pa_simple_free, pa_simple_new, pa_simple_read, pa_simple_write, PaChannelMap, PaSampleSpec, PaSimple};
 
-#[repr(C)]
-struct PaSampleSpec {
-    format: u32,
-    rate: u32,
-    channels: u8,
-}
-
-#[repr(C)]
-struct PaChannelMap {
-    channels: u8,
-    map: [u32; 32],
-}
-
-#[repr(C)]
-struct PaBufferAttr {
-    maxlength: u32,
-    tlength: u32,
-    prebuf: u32,
-    minreq: u32,
-    fragsize: u32,
-}
-
-#[link(name = "pulse-simple")]
-extern "C" {
-    fn pa_simple_new(
-        server: *const i8,
-        name: *const i8,
-        dir: i32,
-        dev: *const i8,
-        stream_name: *const i8,
-        spec: *const PaSampleSpec,
-        map: *const PaChannelMap,
-        attr: *const PaBufferAttr,
-        error: *mut i32,
-    ) -> *mut PaSimple;
-    fn pa_simple_write(stream: *mut PaSimple, data: *const u8, bytes: usize, error: *mut i32) -> i32;
-    fn pa_simple_read(stream: *mut PaSimple, data: *mut u8, bytes: usize, error: *mut i32) -> i32;
-    fn pa_simple_free(stream: *mut PaSimple);
-}
 
 /// Playback of decoded voice audio (48 kHz stereo, 20 ms opus frames).
 struct AudioSink {

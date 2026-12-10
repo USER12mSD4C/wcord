@@ -552,3 +552,29 @@ fn message_layouts_are_cached_between_frames() {
     app.draw(&mut canvas);
     assert_eq!(app.plan_cache.borrow().len(), first, "same frame reuses entries");
 }
+
+#[test]
+fn media_attachments_get_play_buttons() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.active_channel = Some(11);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:52:20.123000+00:00",
+        "attachments": [
+            {"id": "1", "filename": "song.mp3", "size": 1234, "url": "http://127.0.0.1:1/song.mp3", "content_type": "audio/mpeg"},
+            {"id": "2", "filename": "clip.mp4", "size": 9999, "url": "http://127.0.0.1:1/clip.mp4", "content_type": "video/mp4"},
+            {"id": "3", "filename": "notes.txt", "size": 12, "url": "http://127.0.0.1:1/notes.txt", "content_type": "text/plain"}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert_eq!(app.hit.attachment_buttons.len(), 2, "mp3 and mp4 are playable");
+    assert!(all_text(&canvas).contains("song.mp3"));
+}

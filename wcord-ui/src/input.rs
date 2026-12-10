@@ -1,6 +1,6 @@
 //! winit event handling: keyboard, mouse, clipboard and the redraw loop.
 
-use crate::app::{AddServerTab, LoginField, LoginMode, Pending, Rect, Screen, SettingsEntry, SettingsTab, WcordApp};
+use crate::app::{AddServerTab, LoginField, LoginMode, MediaKind, Pending, Rect, Screen, SettingsEntry, SettingsTab, WcordApp};
 use glam::Vec2;
 use wcord_core::discord::rest::RestRequest;
 use winit::event::{ElementState, Event, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -853,6 +853,19 @@ impl WcordApp {
         if let Some((user, _)) = self.hit.friend_rows.iter().find(|(_, rect)| rect.contains(position)) {
             let user = *user;
             self.open_dm(user);
+            return;
+        }
+        if self.hit.audio_stop.contains(position) {
+            self.stop_audio();
+            return;
+        }
+        if let Some((url, name, kind, _)) = self.hit.attachment_buttons.iter().find(|(_, _, _, rect)| rect.contains(position)) {
+            let (url, name, kind) = (url.clone(), name.clone(), *kind);
+            match kind {
+                MediaKind::Audio => self.toggle_audio(url, name),
+                MediaKind::External => self.open_external_media(url, name),
+                MediaKind::Other => {}
+            }
             return;
         }
         if let Some((index, _)) = self.hit.attachment_remove.iter().find(|(_, rect)| rect.contains(position)) {
