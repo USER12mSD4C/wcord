@@ -524,6 +524,12 @@ impl ClientState {
 
     /// Merge one guild (from READY, GUILD_CREATE or a lazy load).
     fn merge_guild(&mut self, guild: &Guild) {
+        // The sidebar reads guild.channels directly, so drop Discord's
+        // internal "__hidden__" entries here as well as in insert_channel.
+        let mut guild = guild.clone();
+        guild.channels.retain(|channel| !is_hidden_channel(&channel.name));
+        guild.threads.retain(|channel| !is_hidden_channel(&channel.name));
+        let guild = &guild;
         for channel in &guild.channels {
             self.insert_channel(channel.clone());
         }
@@ -834,7 +840,7 @@ impl ClientState {
 
     pub fn insert_channel(&mut self, channel: Channel) {
         // Discord's internal "__hidden__" channels are not user-facing.
-        if channel.name.as_deref() == Some("__hidden__") {
+        if is_hidden_channel(&channel.name) {
             return;
         }
         let guild_id = channel.guild_id;
@@ -861,6 +867,13 @@ impl ClientState {
             }
         }
     }
+}
+
+/// Discord's internal channels are named "__hidden__" (any case).
+fn is_hidden_channel(name: &Option<String>) -> bool {
+    name.as_deref()
+        .map(|name| name.trim().eq_ignore_ascii_case("__hidden__"))
+        .unwrap_or(false)
 }
 
 fn status_rank(status: &str) -> u8 {
@@ -941,6 +954,27 @@ mod tests {
         .unwrap();
         state.apply(&GatewayEvent::ChannelCreate(Box::new(channel)));
         assert!(state.channel(5).is_none());
+
+        // The guild object keeps its own channel list; it must be filtered
+        // too or the sidebar still shows the hidden entry.
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [
+                {"id": "6", "type": 0, "name": "__HIDDEN__", "guild_id": "10"},
+                {"id": "7", "type": 4, "name": "__hidden__", "guild_id": "10"},
+                {"id": "8", "type": 0, "name": "visible", "guild_id": "10"}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let names: Vec<_> = state.guilds[&10]
+            .channels
+            .iter()
+            .filter_map(|channel| channel.name.clone())
+            .collect();
+        assert_eq!(names, vec!["visible".to_string()]);
+        assert!(state.channel(6).is_none() && state.channel(7).is_none());
     }
 
     #[test]

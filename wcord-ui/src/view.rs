@@ -1482,7 +1482,7 @@ impl WcordApp {
                 self.theme.background_secondary
             };
             paint.circle(Vec2::new(dm_rect.x + size / 2.0, dm_rect.y + size / 2.0), size / 2.0, bg);
-            icon_chat(paint, dm_rect, [1.0; 4]);
+            icon(paint, dm_rect, ICON_CHAT, 24.0, [1.0; 4]);
             if selected {
                 paint.rounded(Rect::new(rail.x, dm_rect.y + 12.0, 4.0, 24.0), 2.0, self.theme.text_bright);
             }
@@ -1785,9 +1785,21 @@ impl WcordApp {
                 paint.rounded(rect, 5.0, self.theme.background_hover);
             }
         }
-        icon_mic(paint, mic, if self.self_mute { self.theme.danger } else { self.theme.text_muted }, self.self_mute);
-        icon_headphones(paint, deaf, if self.self_deaf { self.theme.danger } else { self.theme.text_muted }, self.self_deaf);
-        icon_settings(paint, gear, self.theme.text_muted);
+        icon(
+            paint,
+            mic,
+            if self.self_mute { ICON_MIC_OFF } else { ICON_MIC },
+            18.0,
+            if self.self_mute { self.theme.danger } else { self.theme.text_muted },
+        );
+        icon(
+            paint,
+            deaf,
+            ICON_HEADPHONES,
+            18.0,
+            if self.self_deaf { self.theme.danger } else { self.theme.text_muted },
+        );
+        icon(paint, gear, ICON_SETTINGS, 18.0, self.theme.text_muted);
         self.hit.voice_mute = mic;
         self.hit.voice_deaf = deaf;
         self.hit.settings_buttons.push(gear);
@@ -1823,7 +1835,7 @@ impl WcordApp {
             5.0,
             if hover { self.theme.background_hover } else { with_alpha(self.theme.background_hover, 0.5) },
         );
-        icon_members(paint, toggle, self.theme.text_muted);
+        icon(paint, toggle, ICON_PEOPLE, 15.0, self.theme.text_muted);
         self.hit.member_toggle = toggle;
 
         if self.active_channel.is_none() {
@@ -2000,19 +2012,19 @@ impl WcordApp {
                     if hover {
                         let react = Rect::new(area.right() - 180.0, line_y, 40.0, 16.0);
                         paint.rounded(react, 4.0, self.theme.background_selected);
-                        icon_smiley(paint, react, self.theme.text_normal);
+                        icon(paint, react, ICON_REACT, 13.0, self.theme.text_normal);
                         self.hit.react_buttons.push((channel_id, plan.id, react));
                         let thread = Rect::new(area.right() - 134.0, line_y, 40.0, 16.0);
                         paint.rounded(thread, 4.0, self.theme.background_selected);
-                        icon_thread(paint, thread, self.theme.text_normal);
+                        icon(paint, thread, ICON_FORUM, 13.0, self.theme.text_normal);
                         self.hit.thread_buttons.push((channel_id, plan.id, thread));
                         if plan.author_id == me_id {
                             let edit = Rect::new(area.right() - 88.0, line_y, 34.0, 16.0);
                             let delete = Rect::new(area.right() - 46.0, line_y, 34.0, 16.0);
                             paint.rounded(edit, 4.0, self.theme.background_selected);
                             paint.rounded(delete, 4.0, self.theme.background_selected);
-                            icon_pencil(paint, edit, self.theme.text_normal);
-                            icon_trash(paint, delete, self.theme.danger);
+                            icon(paint, edit, ICON_EDIT, 13.0, self.theme.text_normal);
+                            icon(paint, delete, ICON_DELETE, 13.0, self.theme.danger);
                             self.hit.edit_buttons.push((channel_id, plan.id, edit));
                             self.hit.delete_buttons.push((channel_id, plan.id, delete));
                         }
@@ -2051,9 +2063,9 @@ impl WcordApp {
                         let playing = attachment.media == MediaKind::Audio
                             && self.playing_audio.as_deref() == Some(attachment.filename.as_str());
                         if playing {
-                            icon_stop(paint, button, self.theme.danger);
+                            icon(paint, button, ICON_STOP, 12.0, self.theme.danger);
                         } else {
-                            icon_play(paint, button, self.theme.success);
+                            icon(paint, button, ICON_PLAY, 12.0, self.theme.success);
                         }
                         self.hit.attachment_buttons.push((
                             attachment.url.clone(),
@@ -2341,19 +2353,19 @@ impl WcordApp {
         if hovered(self.mouse, emoji_button) {
             paint.rounded(emoji_button, 5.0, self.theme.background_hover);
         }
-        icon_smiley(paint, emoji_button, self.theme.text_muted);
+        icon(paint, emoji_button, ICON_EMOJI, 16.0, self.theme.text_muted);
         self.hit.composer_emoji = emoji_button;
         let gif_button = Rect::new(composer.right() - 70.0, composer.bottom() - 26.0, 28.0, 20.0);
         if hovered(self.mouse, gif_button) {
             paint.rounded(gif_button, 5.0, self.theme.background_hover);
         }
-        icon_film(paint, gif_button, self.theme.text_muted);
+        icon(paint, gif_button, ICON_GIF, 16.0, self.theme.text_muted);
         self.hit.composer_gif = gif_button;
         let file_button = Rect::new(composer.right() - 104.0, composer.bottom() - 26.0, 28.0, 20.0);
         if hovered(self.mouse, file_button) {
             paint.rounded(file_button, 5.0, self.theme.background_hover);
         }
-        icon_page(paint, file_button, self.theme.text_muted);
+        icon(paint, file_button, ICON_ATTACH, 16.0, self.theme.text_muted);
         self.hit.composer_file = file_button;
     }
 
@@ -2704,7 +2716,7 @@ impl WcordApp {
             let x = area.right() - 16.0 - text_width(&right, 11.0, false) - 20.0 - label_w;
             paint.text_top(x, area.y + 4.0, &label, 11.0, self.theme.accent, false);
             let stop = Rect::new(x - 16.0, area.y + 4.0, 12.0, 12.0);
-            icon_stop(paint, stop, self.theme.danger);
+            icon(paint, stop, ICON_STOP, 12.0, self.theme.danger);
             self.hit.audio_stop = stop;
         }
         paint.text_clipped(area.right() - 16.0 - text_width(&right, 11.0, false), area.y + 4.0 + 11.0 * 0.8, &right, 11.0, self.theme.text_muted, false, area.w * 0.5);
@@ -3184,6 +3196,39 @@ impl WcordApp {
 }
 
 // ---------------------------------------------------------------- icons
+// Monochrome glyphs from Material Symbols (a font fallback in yhandi), so
+// buttons show real icons instead of words or hand-stacked rectangles.
+
+const ICON_CHAT: char = '\u{e0cb}';
+const ICON_MIC: char = '\u{e31d}';
+const ICON_MIC_OFF: char = '\u{e02b}';
+const ICON_HEADPHONES: char = '\u{f01f}';
+const ICON_SETTINGS: char = '\u{e8b8}';
+const ICON_PEOPLE: char = '\u{ea21}';
+const ICON_EMOJI: char = '\u{ea22}';
+const ICON_GIF: char = '\u{e908}';
+const ICON_ATTACH: char = '\u{e226}';
+const ICON_EDIT: char = '\u{f097}';
+const ICON_DELETE: char = '\u{e92e}';
+const ICON_PLAY: char = '\u{e037}';
+const ICON_STOP: char = '\u{e047}';
+const ICON_REACT: char = '\u{e1d3}';
+const ICON_FORUM: char = '\u{e8af}';
+
+/// Center one icon glyph in a rectangle.
+fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {
+    let text = glyph.to_string();
+    let width = text_width(&text, size, false);
+    paint.text(
+        area.x + (area.w - width) / 2.0,
+        area.y + (area.h + size * 0.72) / 2.0,
+        &text,
+        size,
+        color,
+        false,
+    );
+}
+
 /// How an attachment can be opened.
 fn media_kind(filename: &str, content_type: Option<&str>) -> MediaKind {
     let content_type = content_type.unwrap_or("");
@@ -3201,187 +3246,25 @@ fn media_kind(filename: &str, content_type: Option<&str>) -> MediaKind {
     }
 }
 
-// Tiny icons drawn with the engine's rect/circle primitives: no icon font,
-// no bundled assets, crisp at any UI scale.
-
-/// A line made of small squares, for arcs, slashes and pencil strokes.
-fn icon_stroke(paint: &mut Paint, from: Vec2, to: Vec2, thickness: f32, color: Color, steps: usize) {
-    for step in 0..=steps {
-        let t = step as f32 / steps as f32;
-        let x = from.x + (to.x - from.x) * t;
-        let y = from.y + (to.y - from.y) * t;
-        paint.rect(Rect::new(x - thickness / 2.0, y - thickness / 2.0, thickness, thickness), color);
-    }
-}
-
-fn icon_slash(paint: &mut Paint, area: Rect, color: Color) {
-    icon_stroke(
-        paint,
-        Vec2::new(area.x + area.w * 0.22, area.y + area.h * 0.78),
-        Vec2::new(area.x + area.w * 0.78, area.y + area.h * 0.22),
-        1.6,
-        color,
-        9,
-    );
-}
-
-fn icon_mic(paint: &mut Paint, area: Rect, color: Color, off: bool) {
-    let cx = area.x + area.w / 2.0;
-    let top = area.y + area.h * 0.22;
-    paint.rounded(Rect::new(cx - 3.0, top, 6.0, 10.0), 3.0, color);
-    icon_stroke(paint, Vec2::new(cx - 6.0, top + 4.0), Vec2::new(cx - 6.0, top + 7.0), 1.5, color, 4);
-    icon_stroke(paint, Vec2::new(cx + 6.0, top + 4.0), Vec2::new(cx + 6.0, top + 7.0), 1.5, color, 4);
-    icon_stroke(paint, Vec2::new(cx - 6.0, top + 7.0), Vec2::new(cx + 6.0, top + 7.0), 1.5, color, 8);
-    icon_stroke(paint, Vec2::new(cx, top + 7.0), Vec2::new(cx, top + 12.0), 1.5, color, 5);
-    icon_stroke(paint, Vec2::new(cx - 4.0, top + 12.0), Vec2::new(cx + 4.0, top + 12.0), 1.5, color, 6);
-    if off {
-        icon_slash(paint, area, color);
-    }
-}
-
-fn icon_headphones(paint: &mut Paint, area: Rect, color: Color, off: bool) {
-    let cx = area.x + area.w / 2.0;
-    let cy = area.y + area.h / 2.0 + 1.0;
-    let radius = area.w.min(area.h) * 0.26;
-    for step in 0..=12 {
-        let angle = std::f32::consts::PI * (1.0 - step as f32 / 12.0);
-        let x = cx + angle.cos() * radius;
-        let y = cy - angle.sin() * radius;
-        paint.rect(Rect::new(x - 1.0, y - 1.0, 2.0, 2.0), color);
-    }
-    paint.rounded(Rect::new(cx - radius - 2.0, cy - 2.0, 4.5, 8.0), 2.0, color);
-    paint.rounded(Rect::new(cx + radius - 2.5, cy - 2.0, 4.5, 8.0), 2.0, color);
-    if off {
-        icon_slash(paint, area, color);
-    }
-}
-
-fn icon_settings(paint: &mut Paint, area: Rect, color: Color) {
-    let x = area.x + area.w * 0.28;
-    let width = area.w * 0.44;
-    for (index, fraction) in [0.3f32, 0.7, 0.45].into_iter().enumerate() {
-        let y = area.y + area.h * 0.3 + index as f32 * area.h * 0.2;
-        paint.rect(Rect::new(x, y, width, 1.5), color);
-        paint.circle(Vec2::new(x + width * fraction, y + 0.75), 2.2, color);
-    }
-}
-
-fn icon_members(paint: &mut Paint, area: Rect, color: Color) {
-    let cx = area.x + area.w / 2.0;
-    let cy = area.y + area.h / 2.0;
-    paint.circle(Vec2::new(cx - 4.0, cy - 3.5), 3.0, color);
-    paint.circle(Vec2::new(cx + 4.0, cy - 3.0), 2.5, color);
-    paint.rounded(Rect::new(cx - 9.0, cy + 0.5, 10.0, 6.0), 3.0, color);
-    paint.rounded(Rect::new(cx + 0.5, cy + 1.0, 8.0, 5.0), 2.5, color);
-}
-
-fn icon_chat(paint: &mut Paint, area: Rect, color: Color) {
-    let bubble = Rect::new(
-        area.x + area.w * 0.22,
-        area.y + area.h * 0.26,
-        area.w * 0.56,
-        area.h * 0.4,
-    );
-    paint.rounded(bubble, 4.0, color);
-    paint.rect(Rect::new(bubble.x + 7.0, bubble.bottom() - 1.0, 3.0, 3.0), color);
-    paint.rect(Rect::new(bubble.x + 5.0, bubble.bottom() + 2.0, 3.0, 2.0), color);
-}
-
-fn icon_smiley(paint: &mut Paint, area: Rect, color: Color) {
-    let center = Vec2::new(area.x + area.w / 2.0, area.y + area.h / 2.0);
-    let radius = area.w.min(area.h) * 0.3;
-    for step in 0..16 {
-        let angle = step as f32 / 16.0 * std::f32::consts::TAU;
-        let x = center.x + angle.cos() * radius;
-        let y = center.y + angle.sin() * radius;
-        paint.rect(Rect::new(x - 0.8, y - 0.8, 1.6, 1.6), color);
-    }
-    paint.circle(Vec2::new(center.x - radius * 0.4, center.y - radius * 0.25), 1.2, color);
-    paint.circle(Vec2::new(center.x + radius * 0.4, center.y - radius * 0.25), 1.2, color);
-    for step in 0..5 {
-        let angle = std::f32::consts::PI * (0.2 + 0.6 * step as f32 / 4.0);
-        let x = center.x + angle.cos() * radius * 0.65;
-        let y = center.y + angle.sin() * radius * 0.65;
-        paint.rect(Rect::new(x - 0.8, y - 0.8, 1.6, 1.6), color);
-    }
-}
-
-fn icon_thread(paint: &mut Paint, area: Rect, color: Color) {
-    let a = Vec2::new(area.x + area.w * 0.3, area.y + area.h * 0.68);
-    let b = Vec2::new(area.x + area.w * 0.42, area.y + area.h * 0.32);
-    let c = Vec2::new(area.x + area.w * 0.7, area.y + area.h * 0.52);
-    icon_stroke(paint, a, b, 1.2, color, 4);
-    icon_stroke(paint, b, c, 1.2, color, 4);
-    for point in [a, b, c] {
-        paint.circle(point, 1.8, color);
-    }
-}
-
-fn icon_pencil(paint: &mut Paint, area: Rect, color: Color) {
-    let tip = Vec2::new(area.x + area.w * 0.28, area.y + area.h * 0.74);
-    let end = Vec2::new(area.x + area.w * 0.72, area.y + area.h * 0.3);
-    icon_stroke(paint, tip, end, 2.6, color, 7);
-    paint.rect(Rect::new(tip.x - 1.5, tip.y - 1.0, 2.0, 2.0), color);
-}
-
-fn icon_trash(paint: &mut Paint, area: Rect, color: Color) {
-    let x = area.x + area.w * 0.3;
-    let width = area.w * 0.4;
-    let y = area.y + area.h * 0.32;
-    paint.rect(Rect::new(x - 1.0, y, width + 2.0, 1.5), color);
-    paint.rect(Rect::new(x + width * 0.3, y - 2.0, width * 0.4, 1.5), color);
-    paint.rounded(Rect::new(x, y + 3.0, width, area.h * 0.36), 1.0, color);
-}
-
-fn icon_film(paint: &mut Paint, area: Rect, color: Color) {
-    let frame = Rect::new(
-        area.x + area.w * 0.25,
-        area.y + area.h * 0.32,
-        area.w * 0.5,
-        area.h * 0.36,
-    );
-    paint.bordered(frame, 2.0, [0.0; 4], 1.2, color);
-    for index in 0..3 {
-        paint.rect(Rect::new(frame.x + 4.0 + index as f32 * 5.0, frame.y + 3.0, 2.5, 2.5), color);
-    }
-}
-
-fn icon_play(paint: &mut Paint, area: Rect, color: Color) {
-    let height = area.h * 0.5;
-    let width = area.w * 0.18;
-    let x = area.x + area.w / 2.0 - width / 2.0;
-    let y = area.y + area.h / 2.0;
-    for step in 0..5 {
-        let t = step as f32 / 4.0;
-        let bar_h = height * (1.0 - t * 0.75);
-        paint.rect(Rect::new(x + t * width, y - bar_h / 2.0, width / 5.0 + 0.6, bar_h), color);
-    }
-}
-
-fn icon_stop(paint: &mut Paint, area: Rect, color: Color) {
-    paint.rounded(
-        Rect::new(area.x + area.w / 2.0 - 4.0, area.y + area.h / 2.0 - 4.0, 8.0, 8.0),
-        1.5,
-        color,
-    );
-}
-
-fn icon_page(paint: &mut Paint, area: Rect, color: Color) {
-    let page = Rect::new(
-        area.x + area.w * 0.32,
-        area.y + area.h * 0.28,
-        area.w * 0.36,
-        area.h * 0.44,
-    );
-    paint.rounded(page, 1.5, color);
-    // Folded corner: cut it out with the composer background.
-    paint.rect(Rect::new(page.right() - 4.0, page.y, 4.0, 4.0), [0.0; 4]);
-    paint.rect(Rect::new(page.right() - 4.0, page.y, 4.0, 4.0), with_alpha([0.0; 4], 0.0));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_glyphs_come_from_the_font_atlas() {
+        let atlas = yhandi_engine::text::FontAtlas::load_system();
+        for glyph in [
+            ICON_CHAT, ICON_MIC, ICON_MIC_OFF, ICON_HEADPHONES, ICON_SETTINGS, ICON_PEOPLE,
+            ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
+            ICON_REACT, ICON_FORUM,
+        ] {
+            assert!(
+                atlas.glyphs.contains(glyph, FontType::SansSerif),
+                "icon {glyph:?} (U+{:04X}) is missing from the atlas",
+                glyph as u32
+            );
+        }
+    }
 
     #[test]
     fn markdown_is_stripped() {
