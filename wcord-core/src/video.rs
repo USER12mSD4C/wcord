@@ -138,6 +138,8 @@ extern "C" {
     fn av_packet_alloc() -> *mut AVPacket;
     fn av_packet_free(packet: *mut *mut AVPacket);
     fn av_packet_unref(packet: *mut AVPacket);
+    fn av_new_packet(packet: *mut AVPacket, size: i32) -> i32;
+    fn avcodec_find_decoder_by_name(name: *const i8) -> *const AVCodec;
 }
 
 #[link(name = "avutil")]
@@ -537,6 +539,138 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
     }
 }
 
+/// Decodes raw compressed video frames (VP8 or H264 from RTP) into RGBA,
+/// reusing yhandi's image-atlas texture path.
+pub struct RawVideoDecoder {
+    context: *mut AVCodecContext,
+    frame: *mut AVFrame,
+    packet: *mut AVPacket,
+    sws: *mut SwsContext,
+    sws_source: (i32, i32, i32),
+    generation: u64,
+}
+
+impl RawVideoDecoder {
+    pub fn new(codec: &str) -> Result<Self, String> {
+        unsafe {
+            let name = CString::new(codec).map_err(|_| "bad codec name".to_string())?;
+            let decoder = avcodec_find_decoder_by_name(name.as_ptr());
+            if decoder.is_null() {
+                return Err(format!("decoder {codec} not available"));
+            }
+            let context = avcodec_alloc_context3(decoder);
+            if context.is_null() || avcodec_open2(context, decoder, std::ptr::null_mut()) < 0 {
+                return Err(format!("could not open the {codec} decoder"));
+            }
+            let frame = av_frame_alloc();
+            let packet = av_packet_alloc();
+            if frame.is_null() || packet.is_null() {
+                return Err("could not allocate video decode buffers".into());
+            }
+            Ok(Self { context, frame, packet, sws: std::ptr::null_mut(), sws_source: (0, 0, 0), generation: 0 })
+        }
+    }
+
+    /// Feed one compressed frame; returns RGBA when the decoder emits one.
+    pub fn push(&mut self, data: &[u8]) -> Result<Option<VideoFrame>, String> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+        unsafe {
+            if av_new_packet(self.packet, data.len() as i32) < 0 {
+                return Err("could not allocate a video packet".into());
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), (*self.packet).data, data.len());
+            let sent = avcodec_send_packet(self.context, self.packet);
+            av_packet_unref(self.packet);
+            if sent < 0 {
+                return Err(format!("video decode: {}", error_text(sent)));
+            }
+            self.receive()
+        }
+    }
+
+    /// Flush buffered frames at end of stream.
+    pub fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
+        unsafe {
+            avcodec_send_packet(self.context, std::ptr::null());
+            let mut frames = Vec::new();
+            while let Some(frame) = self.receive()? {
+                frames.push(frame);
+            }
+            Ok(frames)
+        }
+    }
+
+    fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
+        unsafe {
+            let received = avcodec_receive_frame(self.context, self.frame);
+            if received < 0 {
+                return Ok(None);
+            }
+            let (width, height, format) = ((*self.frame).width, (*self.frame).height, (*self.frame).format);
+            if width <= 0 || height <= 0 {
+                return Ok(None);
+            }
+            if self.sws.is_null() || self.sws_source != (width, height, format) {
+                if !self.sws.is_null() {
+                    sws_freeContext(self.sws);
+                }
+                self.sws = sws_getContext(
+                    width,
+                    height,
+                    format,
+                    width,
+                    height,
+                    AV_PIX_FMT_RGBA,
+                    SWS_BILINEAR,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                self.sws_source = (width, height, format);
+            }
+            if self.sws.is_null() {
+                return Err("could not convert the video frame".into());
+            }
+            let mut rgba = vec![0u8; width as usize * height as usize * 4];
+            let mut destination = rgba.as_mut_ptr();
+            let mut destination_data = [destination as *mut u8; 4];
+            let destination_stride = [width * 4; 4];
+            sws_scale(
+                self.sws,
+                (*self.frame).data.as_ptr() as *const *const u8,
+                (*self.frame).linesize.as_ptr(),
+                0,
+                height,
+                destination_data.as_mut_ptr(),
+                destination_stride.as_ptr(),
+            );
+            let _ = &mut destination;
+            self.generation += 1;
+            Ok(Some(VideoFrame {
+                width: width as u32,
+                height: height as u32,
+                rgba: Arc::from(rgba),
+                generation: self.generation,
+            }))
+        }
+    }
+}
+
+impl Drop for RawVideoDecoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.sws.is_null() {
+                sws_freeContext(self.sws);
+            }
+            av_packet_free(&mut self.packet);
+            av_frame_free(&mut self.frame);
+            avcodec_free_context(&mut self.context);
+        }
+    }
+}
+
 /// Drop order matters: the decoder and frame must go before the format
 /// context they came from.
 struct DecoderCleanup {
@@ -744,6 +878,23 @@ mod tests {
         assert_eq!(fit_dimensions(640, 480), (640, 480));
         assert_eq!(fit_dimensions(100, 1000), (72, 720));
         assert_eq!(fit_dimensions(0, 10), (0, 0));
+    }
+
+    /// `WCORD_H264_FILE=frame.h264 cargo test -p wcord-core decodes_a_raw_h264_frame -- --ignored`
+    #[test]
+    #[ignore = "needs WCORD_H264_FILE with a raw Annex-B H264 access unit"]
+    fn decodes_a_raw_h264_frame() {
+        let path = std::env::var("WCORD_H264_FILE").expect("WCORD_H264_FILE");
+        let bytes = std::fs::read(&path).expect("read h264");
+        let mut decoder = RawVideoDecoder::new("h264").expect("decoder");
+        let mut frame = decoder.push(&bytes).expect("decode");
+        if frame.is_none() {
+            frame = decoder.flush().expect("flush").into_iter().next();
+        }
+        let frame = frame.expect("a decoded frame");
+        assert!(frame.width > 0 && frame.height > 0);
+        assert_eq!(frame.rgba.len(), frame.width as usize * frame.height as usize * 4);
+        assert!(frame.generation >= 1);
     }
 
     /// `WCORD_VIDEO_FILE=clip.mp4 cargo test -p wcord-core decodes_a_real_mp4 -- --ignored`
