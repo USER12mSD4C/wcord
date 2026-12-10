@@ -1,1 +1,18 @@
 /target
+**/target
+
+# Local configuration and secrets: sessions live outside the repo and must
+# never be committed.
+config.json
+.env
+.env.*
+*.pem
+*.key
+
+# Build/test artifacts
+*.log
+*.rs.bk
+*.profraw
+core
+.DS_Store
+Thumbs.db
