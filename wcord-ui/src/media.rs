@@ -536,6 +536,15 @@ mod tests {
     }
 
     #[test]
+    fn webp_images_decode() {
+        // Discord serves many attachments and embeds as WebP.
+        let bytes = include_bytes!("../tests/assets/tiny.webp");
+        let decoded = decode(bytes, 100).unwrap();
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        assert_eq!(decoded.rgba.len(), 16 * 16 * 4);
+    }
+
+    #[test]
     fn avatar_url_needs_a_hash() {
         let user: User = serde_json::from_str(r#"{"id":"5","username":"a"}"#).unwrap();
         assert!(avatar_url(&user, 96).is_none());
