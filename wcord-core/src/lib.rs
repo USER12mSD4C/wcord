@@ -6,6 +6,7 @@ pub mod config;
 pub mod discord;
 pub mod network;
 mod pulse;
+pub mod pipewire;
 pub mod player;
 pub mod rtp_video;
 pub mod video_rx;
