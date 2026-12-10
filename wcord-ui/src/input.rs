@@ -113,6 +113,14 @@ impl WcordApp {
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
 
+        // Video playback is modal: Esc stops it.
+        if self.video.is_some() {
+            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
+                self.stop_video();
+            }
+            self.dirty = true;
+            return;
+        }
         // The image viewer is modal: Esc closes it.
         if self.viewer.is_some() {
             if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
@@ -585,6 +593,11 @@ impl WcordApp {
     }
 
     fn on_click(&mut self, position: Vec2) {
+        // Video playback is modal: any click stops it.
+        if self.video.is_some() {
+            self.stop_video();
+            return;
+        }
         // The image viewer is modal: any click closes it.
         if self.viewer.is_some() {
             self.viewer = None;
@@ -863,6 +876,7 @@ impl WcordApp {
             let (url, name, kind) = (url.clone(), name.clone(), *kind);
             match kind {
                 MediaKind::Audio => self.toggle_audio(url, name),
+                MediaKind::Video => self.play_video(url, name),
                 MediaKind::External => self.open_external_media(url, name),
                 MediaKind::Other => {}
             }

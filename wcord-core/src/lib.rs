@@ -7,6 +7,7 @@ pub mod discord;
 pub mod network;
 mod pulse;
 pub mod player;
+pub mod video;
 pub mod state;
 
 pub use config::Config;

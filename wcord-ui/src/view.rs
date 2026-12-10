@@ -6,7 +6,7 @@ use crate::app::{now_millis, AddServerTab, FriendAction, Hitboxes, LoginField, L
 use crate::theme::{Color, Theme};
 use crate::widgets::{
     display_text, display_text_keep_emoji, message_date, message_time, mix, qr_layout, role_color,
-    text_width, truncate_width, with_alpha, wrap_text, lighten,
+    icon_baseline, text_width, truncate_width, with_alpha, wrap_text, lighten,
 };
 use glam::{Vec2, Vec4};
 use wcord_core::discord::model::{GifResult, Message, Reaction, Snowflake};
@@ -172,6 +172,23 @@ impl<'a> Paint<'a> {
         color: Color,
         radius: f32,
     ) {
+        self.image_frame(id, rect, width, height, rgba, color, radius, 0);
+    }
+
+    /// Like [`Paint::image`], but with a generation: when it changes the
+    /// backend re-uploads the pixels (used for video frames).
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_frame(
+        &mut self,
+        id: u32,
+        rect: Rect,
+        width: u32,
+        height: u32,
+        rgba: std::sync::Arc<[u8]>,
+        color: Color,
+        radius: f32,
+        generation: u64,
+    ) {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
@@ -194,7 +211,7 @@ impl<'a> Paint<'a> {
         let u1 = (visible.right() - rect.x) / rect.w;
         let v1 = (visible.bottom() - rect.y) / rect.h;
 
-        self.canvas.upload_image(id, width, height, rgba);
+        self.canvas.upload_image_frame(id, width, height, rgba, generation);
         self.canvas.primitives.push(UiPrimitive {
             rect: Vec4::new(visible.x, visible.y, visible.w, visible.h),
             uv_rect: Vec4::new(u0, v0, u1, v1),
@@ -307,6 +324,13 @@ struct AttachmentPlan {
 }
 
 #[derive(Clone)]
+struct EmbedPlan {
+    title: String,
+    lines: Vec<String>,
+    url: Option<String>,
+}
+
+#[derive(Clone)]
 struct ImagePlan {
     id: u32,
     url: String,
@@ -331,7 +355,7 @@ pub struct MsgPlan {
     attachments: Vec<AttachmentPlan>,
     images: Vec<ImagePlan>,
     reaction_rows: Vec<Vec<Reaction>>,
-    embeds: Vec<(String, Vec<String>)>,
+    embeds: Vec<EmbedPlan>,
     highlight: Option<Color>,
     height: f32,
     y: f32,
@@ -449,16 +473,20 @@ impl WcordApp {
                 });
             }
         }
-        let embeds: Vec<(String, Vec<String>)> = message
+        let embeds: Vec<EmbedPlan> = message
             .embeds
             .iter()
             .take(2)
             .map(|embed| {
-                let title = embed.title.clone().unwrap_or_default();
+                let title = embed
+                    .title
+                    .as_deref()
+                    .map(display_text_keep_emoji)
+                    .unwrap_or_default();
                 let description = embed.description.clone().unwrap_or_default();
-                let mut lines = wrap_text(&display_text(&description), width - 8.0, SMALL_FONT, false);
+                let mut lines = wrap_text(&display_text(&description), (width - 20.0).max(40.0), SMALL_FONT, false);
                 lines.truncate(3);
-                (display_text(&title), lines)
+                EmbedPlan { title, lines, url: embed.url.clone() }
             })
             .collect();
         // GIF and media embeds (Tenor/Klipy links unfurl into these).
@@ -513,11 +541,8 @@ impl WcordApp {
         height += attachments.len() as f32 * 17.0;
         height += images.len() as f32 * 184.0;
         height += reaction_rows.len() as f32 * 24.0;
-        for (title, desc) in &embeds {
-            height += 17.0 * (1.0 + desc.len() as f32);
-            if title.is_empty() {
-                height -= 17.0;
-            }
+        for embed in &embeds {
+            height += embed_card_height(embed);
         }
         if !compact {
             height = height.max(46.0);
@@ -704,6 +729,7 @@ impl WcordApp {
     pub fn draw(&mut self, canvas: &mut UiCanvas) {
         self.hit = Hitboxes::default();
         self.poll_player();
+        self.poll_video();
         let screen = Rect::new(0.0, 0.0, canvas.screen_size.x, canvas.screen_size.y);
         let mut paint = Paint::new(canvas);
         match self.screen {
@@ -740,6 +766,7 @@ impl WcordApp {
         self.draw_add_server(&mut paint, screen);
         self.draw_viewer(&mut paint, screen);
         paint.layer = 2.0;
+        self.draw_video(&mut paint, screen);
         self.draw_drop_overlay(&mut paint, screen);
     }
 
@@ -1110,6 +1137,47 @@ impl WcordApp {
             [0.85, 0.85, 0.9, 1.0],
             false,
         );
+    }
+
+    /// Video playback overlay: the newest decoded frame, drawn as a texture
+    /// that is re-uploaded whenever the decoder publishes a new generation.
+    fn draw_video(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(video) = &self.video else { return };
+        let (texture_id, name) = (video.texture_id, video.name.clone());
+        let frame = video.slot.lock().ok().and_then(|shared| shared.frame.clone());
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.92]);
+        if let Some(frame) = frame {
+            let area = screen.inset(56.0);
+            let scale = (area.w / frame.width as f32).min(area.h / frame.height as f32);
+            let draw = Rect::new(
+                area.x + (area.w - frame.width as f32 * scale) / 2.0,
+                area.y + (area.h - frame.height as f32 * scale) / 2.0,
+                frame.width as f32 * scale,
+                frame.height as f32 * scale,
+            );
+            // The generation lets the backend re-upload only when the
+            // decoder actually produced a new frame.
+            paint.image_frame(
+                texture_id,
+                draw,
+                frame.width,
+                frame.height,
+                frame.rgba,
+                [1.0; 4],
+                4.0,
+                frame.generation,
+            );
+            if let Some(video) = &mut self.video {
+                video.generation = frame.generation;
+            }
+        } else {
+            paint.centered_text(screen.x + screen.w / 2.0, screen.y + screen.h / 2.0, "loading video...", 14.0, [1.0; 4], false);
+        }
+        paint.text_top(16.0, 14.0, &name, 13.0, [1.0; 4], false);
+        let stop = Rect::new(screen.right() - 96.0, 14.0, 82.0, 26.0);
+        paint.rounded(stop, 5.0, with_alpha(self.theme.danger, 0.85));
+        paint.text_in(stop, "stop", 11.0, [1.0; 4], false, stop.w);
+        self.hit.video_stop = stop;
     }
 
     /// Highlight the whole window while files are dragged over it.
@@ -2097,19 +2165,27 @@ impl WcordApp {
                 }
                 line_y += 184.0;
             }
-            for (title, description) in &plan.embeds {
-                if !title.is_empty() {
-                    if line_y >= area.y && line_y + 17.0 <= area.bottom() {
-                        paint.text_clipped(text_x, line_y + 12.0, title, SMALL_FONT, self.theme.text_bright, false, width);
+            for embed in &plan.embeds {
+                let card = Rect::new(text_x, line_y, width.min(420.0), embed_card_height(embed));
+                if line_y >= area.y && card.bottom() <= area.bottom() {
+                    paint.rounded(card, 5.0, with_alpha(self.theme.background_secondary, 0.92));
+                    paint.rect(Rect::new(card.x, card.y, 3.0, card.h), self.theme.accent);
+                    let mut y = card.y + 3.0;
+                    let text_w = card.w - 16.0;
+                    if !embed.title.is_empty() {
+                        paint.text_clipped(card.x + 10.0, y + 12.0, &embed.title, 13.0, self.theme.text_link, false, text_w);
+                        y += 18.0;
                     }
-                    line_y += 17.0;
-                }
-                for line in description {
-                    if line_y >= area.y && line_y + 17.0 <= area.bottom() {
-                        paint.text_clipped(text_x, line_y + 12.0, line, SMALL_FONT, self.theme.text_muted, false, width);
+                    for line in &embed.lines {
+                        paint.text_clipped(card.x + 10.0, y + 11.0, line, 11.0, self.theme.text_muted, false, text_w);
+                        y += 15.0;
                     }
-                    line_y += 17.0;
+                    if let Some(url) = &embed.url {
+                        let host = url_host(url);
+                        paint.text_clipped(card.x + 10.0, y + 11.0, &host, 10.0, self.theme.text_link, false, text_w);
+                    }
                 }
+                line_y += card.h + 4.0;
             }
             for row in &plan.reaction_rows {
                 let mut x = text_x;
@@ -3219,14 +3295,25 @@ const ICON_FORUM: char = '\u{e8af}';
 fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {
     let text = glyph.to_string();
     let width = text_width(&text, size, false);
-    paint.text(
-        area.x + (area.w - width) / 2.0,
-        area.y + (area.h + size * 0.72) / 2.0,
-        &text,
-        size,
-        color,
-        false,
-    );
+    let baseline = icon_baseline(area.y + area.h / 2.0, glyph, size, false);
+    paint.text(area.x + (area.w - width) / 2.0, baseline, &text, size, color, false);
+}
+
+fn embed_card_height(embed: &EmbedPlan) -> f32 {
+    6.0
+        + if embed.title.is_empty() { 0.0 } else { 18.0 }
+        + embed.lines.len() as f32 * 15.0
+        + if embed.url.is_some() { 14.0 } else { 0.0 }
+}
+
+/// Host part of a URL, for the embed footer.
+fn url_host(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or(url)
+        .trim_start_matches("www.")
+        .to_string()
 }
 
 /// How an attachment can be opened.
@@ -3235,10 +3322,12 @@ fn media_kind(filename: &str, content_type: Option<&str>) -> MediaKind {
     let ext = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     if content_type.starts_with("audio/mpeg") || ext == "mp3" {
         MediaKind::Audio
+    } else if content_type.starts_with("video/")
+        || ["mp4", "webm", "mkv", "mov"].contains(&ext.as_str())
+    {
+        MediaKind::Video
     } else if content_type.starts_with("audio/")
-        || content_type.starts_with("video/")
-        || ["mp4", "webm", "mkv", "mov", "m4a", "ogg", "wav", "flac", "opus"]
-            .contains(&ext.as_str())
+        || ["m4a", "ogg", "wav", "flac", "opus"].contains(&ext.as_str())
     {
         MediaKind::External
     } else {

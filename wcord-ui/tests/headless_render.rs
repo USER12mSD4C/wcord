@@ -568,13 +568,42 @@ fn media_attachments_get_play_buttons() {
         "attachments": [
             {"id": "1", "filename": "song.mp3", "size": 1234, "url": "http://127.0.0.1:1/song.mp3", "content_type": "audio/mpeg"},
             {"id": "2", "filename": "clip.mp4", "size": 9999, "url": "http://127.0.0.1:1/clip.mp4", "content_type": "video/mp4"},
-            {"id": "3", "filename": "notes.txt", "size": 12, "url": "http://127.0.0.1:1/notes.txt", "content_type": "text/plain"}
+            {"id": "3", "filename": "voice.ogg", "size": 42, "url": "http://127.0.0.1:1/voice.ogg", "content_type": "audio/ogg"},
+            {"id": "4", "filename": "notes.txt", "size": 12, "url": "http://127.0.0.1:1/notes.txt", "content_type": "text/plain"}
         ]
     }))
     .unwrap();
     app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
-    assert_eq!(app.hit.attachment_buttons.len(), 2, "mp3 and mp4 are playable");
+    assert_eq!(app.hit.attachment_buttons.len(), 3, "mp3, mp4 and ogg are playable");
     assert!(all_text(&canvas).contains("song.mp3"));
+}
+
+#[test]
+fn video_overlay_publishes_frames_as_textures() {
+    use std::sync::Mutex;
+    use wcord_core::video::{VideoFrame, VideoShared, VideoSlot};
+    use wcord_ui::app::VideoView;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let slot: VideoSlot = Arc::new(Mutex::new(VideoShared {
+        frame: Some(VideoFrame {
+            width: 2,
+            height: 2,
+            rgba: Arc::from(vec![255u8; 16]),
+            generation: 5,
+        }),
+        finished: false,
+        error: None,
+    }));
+    app.video = Some(VideoView { name: "clip.mp4".into(), slot, texture_id: 777, generation: 0 });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(
+        canvas.images.iter().any(|image| image.id == 777 && image.generation == 5),
+        "the decoded frame is queued as a texture update"
+    );
+    assert!(all_text(&canvas).contains("clip.mp4"));
 }

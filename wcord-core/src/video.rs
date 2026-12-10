@@ -1,0 +1,530 @@
+//! Minimal video playback: libavformat demuxes, libavcodec decodes and
+//! libswscale converts frames to RGBA for yhandi's image atlas.
+//!
+//! Decoding runs on its own thread and publishes the newest frame into a
+//! shared slot; the UI reads whatever is current, so a slow frame never
+//! backs up the decoder.
+
+use crate::Waker;
+use std::ffi::{c_void, CString};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const AVMEDIA_TYPE_VIDEO: i32 = 0;
+const AV_PIX_FMT_RGBA: i32 = 26;
+const SWS_BILINEAR: i32 = 2;
+/// Frames are scaled to fit this; the image atlas holds them comfortably.
+const MAX_WIDTH: u32 = 1280;
+const MAX_HEIGHT: u32 = 720;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AVRational {
+    num: i32,
+    den: i32,
+}
+
+#[repr(C)]
+struct AVFormatContext {
+    av_class: *const c_void,
+    iformat: *const c_void,
+    oformat: *const c_void,
+    priv_data: *mut c_void,
+    pb: *mut c_void,
+    ctx_flags: i32,
+    nb_streams: u32,
+    streams: *mut *mut AVStream,
+}
+
+#[repr(C)]
+struct AVStream {
+    av_class: *const c_void,
+    index: i32,
+    id: i32,
+    codecpar: *mut AVCodecParameters,
+    priv_data: *mut c_void,
+    time_base: AVRational,
+}
+
+#[repr(C)]
+struct AVCodecParameters {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct AVCodec {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct AVCodecContext {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct AVFrame {
+    data: [*mut u8; 8],
+    linesize: [i32; 8],
+    extended_data: *mut *mut u8,
+    width: i32,
+    height: i32,
+    nb_samples: i32,
+    format: i32,
+}
+
+#[repr(C)]
+struct AVPacket {
+    buf: *mut c_void,
+    pts: i64,
+    dts: i64,
+    data: *mut u8,
+    size: i32,
+    stream_index: i32,
+}
+
+#[repr(C)]
+struct SwsContext {
+    _private: [u8; 0],
+}
+
+#[link(name = "avformat")]
+extern "C" {
+    fn avformat_open_input(
+        context: *mut *mut AVFormatContext,
+        url: *const i8,
+        format: *const c_void,
+        options: *mut *mut c_void,
+    ) -> i32;
+    fn avformat_find_stream_info(context: *mut AVFormatContext, options: *mut *mut c_void) -> i32;
+    fn av_find_best_stream(
+        context: *mut AVFormatContext,
+        kind: i32,
+        wanted: i32,
+        related: i32,
+        decoder: *mut *const AVCodec,
+        flags: i32,
+    ) -> i32;
+    fn av_read_frame(context: *mut AVFormatContext, packet: *mut AVPacket) -> i32;
+    fn avformat_close_input(context: *mut *mut AVFormatContext);
+    fn av_guess_frame_rate(context: *mut AVFormatContext, stream: *mut AVStream, frame: *mut AVFrame) -> AVRational;
+}
+
+#[link(name = "avcodec")]
+extern "C" {
+    fn avcodec_alloc_context3(codec: *const AVCodec) -> *mut AVCodecContext;
+    fn avcodec_parameters_to_context(context: *mut AVCodecContext, parameters: *const AVCodecParameters) -> i32;
+    fn avcodec_open2(context: *mut AVCodecContext, codec: *const AVCodec, options: *mut *mut c_void) -> i32;
+    fn avcodec_send_packet(context: *mut AVCodecContext, packet: *const AVPacket) -> i32;
+    fn avcodec_receive_frame(context: *mut AVCodecContext, frame: *mut AVFrame) -> i32;
+    fn avcodec_free_context(context: *mut *mut AVCodecContext);
+    fn av_packet_alloc() -> *mut AVPacket;
+    fn av_packet_free(packet: *mut *mut AVPacket);
+    fn av_packet_unref(packet: *mut AVPacket);
+}
+
+#[link(name = "avutil")]
+extern "C" {
+    fn av_frame_alloc() -> *mut AVFrame;
+    fn av_frame_free(frame: *mut *mut AVFrame);
+    fn av_strerror(error: i32, buffer: *mut i8, size: usize) -> i32;
+}
+
+#[link(name = "swscale")]
+extern "C" {
+    fn sws_getContext(
+        src_w: i32,
+        src_h: i32,
+        src_format: i32,
+        dst_w: i32,
+        dst_h: i32,
+        dst_format: i32,
+        flags: i32,
+        src_filter: *mut c_void,
+        dst_filter: *mut c_void,
+        param: *const f64,
+    ) -> *mut SwsContext;
+    fn sws_scale(
+        context: *mut SwsContext,
+        src_slice: *const *const u8,
+        src_stride: *const i32,
+        src_slice_y: i32,
+        src_slice_h: i32,
+        dst: *const *mut u8,
+        dst_stride: *const i32,
+    ) -> i32;
+    fn sws_freeContext(context: *mut SwsContext);
+}
+
+fn error_text(code: i32) -> String {
+    let mut buffer = [0i8; 256];
+    let text = unsafe {
+        if av_strerror(code, buffer.as_mut_ptr(), buffer.len()) == 0 {
+            std::ffi::CStr::from_ptr(buffer.as_ptr()).to_string_lossy().into_owned()
+        } else {
+            format!("ffmpeg error {code}")
+        }
+    };
+    text
+}
+
+#[derive(Clone)]
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+    /// Increases with every decoded frame.
+    pub generation: u64,
+}
+
+#[derive(Default)]
+pub struct VideoShared {
+    pub frame: Option<VideoFrame>,
+    pub finished: bool,
+    pub error: Option<String>,
+}
+
+pub type VideoSlot = Arc<Mutex<VideoShared>>;
+
+#[derive(Clone)]
+enum VideoCommand {
+    Play { url: String, name: String, slot: VideoSlot },
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum VideoEvent {
+    Started { name: String },
+    Finished,
+    Error(String),
+}
+
+/// Handle to the video decoding worker.
+pub struct VideoPlayer {
+    commands: Sender<VideoCommand>,
+    events: Receiver<VideoEvent>,
+    stop: Arc<AtomicBool>,
+}
+
+impl VideoPlayer {
+    pub fn spawn(waker: Waker) -> Self {
+        let (commands, command_rx) = channel();
+        let (event_tx, events) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        std::thread::Builder::new()
+            .name("wcord-video".into())
+            .spawn(move || run_worker(command_rx, event_tx, worker_stop, waker))
+            .expect("spawn video thread");
+        Self { commands, events, stop }
+    }
+
+    /// Start a video; returns the slot the decoder publishes frames into.
+    pub fn play(&self, url: String, name: String) -> VideoSlot {
+        self.stop.store(true, Ordering::Relaxed);
+        let slot: VideoSlot = Arc::new(Mutex::new(VideoShared::default()));
+        let _ = self.commands.send(VideoCommand::Play { url, name, slot: slot.clone() });
+        slot
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn events(&self) -> Vec<VideoEvent> {
+        let mut out = Vec::new();
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => out.push(event),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        out
+    }
+}
+
+impl Drop for VideoPlayer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.commands.send(VideoCommand::Shutdown);
+    }
+}
+
+fn run_worker(
+    commands: Receiver<VideoCommand>,
+    events: Sender<VideoEvent>,
+    stop: Arc<AtomicBool>,
+    waker: Waker,
+) {
+    while let Ok(command) = commands.recv() {
+        match command {
+            VideoCommand::Play { url, name, slot } => {
+                stop.store(false, Ordering::Relaxed);
+                let _ = events.send(VideoEvent::Started { name });
+                waker();
+                let result = download(&url).and_then(|path| {
+                    let result = decode_file(&path, &stop, &slot, &waker);
+                    let _ = std::fs::remove_file(&path);
+                    result
+                });
+                if let Some(shared) = slot.lock().ok().as_mut() {
+                    shared.finished = true;
+                }
+                match result {
+                    Ok(()) => {
+                        if !stop.load(Ordering::Relaxed) {
+                            let _ = events.send(VideoEvent::Finished);
+                        }
+                    }
+                    Err(error) => {
+                        if !stop.load(Ordering::Relaxed) {
+                            if let Ok(mut shared) = slot.lock() {
+                                shared.error = Some(error.clone());
+                            }
+                            let _ = events.send(VideoEvent::Error(error));
+                        }
+                    }
+                }
+                waker();
+            }
+            VideoCommand::Shutdown => break,
+        }
+    }
+}
+
+fn download(url: &str) -> Result<PathBuf, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent("wcord/0.1 (native Discord client)")
+        .build();
+    let response = agent.get(url).call().map_err(|error| format!("download: {error}"))?;
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in url.as_bytes() {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let dir = crate::config::cache_dir().join("video");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("cache dir: {error}"))?;
+    let path = dir.join(format!("{hash:08x}.mp4"));
+    let mut file = std::fs::File::create(&path).map_err(|error| format!("create: {error}"))?;
+    std::io::copy(&mut response.into_reader(), &mut file).map_err(|error| format!("save: {error}"))?;
+    Ok(path)
+}
+
+/// Fit a frame into the texture budget without changing its aspect.
+fn fit_dimensions(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    let scale = (MAX_WIDTH as f32 / width as f32)
+        .min(MAX_HEIGHT as f32 / height as f32)
+        .min(1.0);
+    (((width as f32 * scale) as u32).max(1), ((height as f32 * scale) as u32).max(1))
+}
+
+fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, waker: &Waker) -> Result<(), String> {
+    unsafe {
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "bad path".to_string())?;
+        let mut format: *mut AVFormatContext = std::ptr::null_mut();
+        let opened = avformat_open_input(&mut format, c_path.as_ptr(), std::ptr::null(), std::ptr::null_mut());
+        if opened < 0 || format.is_null() {
+            return Err(format!("could not open video: {}", error_text(opened)));
+        }
+        if avformat_find_stream_info(format, std::ptr::null_mut()) < 0 {
+            avformat_close_input(&mut format);
+            return Err("could not read video stream info".into());
+        }
+        let mut codec: *const AVCodec = std::ptr::null();
+        let index = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, &mut codec, 0);
+        if index < 0 || codec.is_null() {
+            avformat_close_input(&mut format);
+            return Err("no video stream found".into());
+        }
+        let stream = *(*format).streams.add(index as usize);
+        if stream.is_null() {
+            avformat_close_input(&mut format);
+            return Err("missing video stream".into());
+        }
+        let context = avcodec_alloc_context3(codec);
+        if context.is_null() {
+            avformat_close_input(&mut format);
+            return Err("could not allocate the decoder".into());
+        }
+        let mut cleanup = DecoderCleanup {
+            format: Some(format),
+            context: Some(context),
+            frame: None,
+            packet: None,
+            sws: None,
+        };
+        if avcodec_parameters_to_context(context, (*stream).codecpar) < 0 {
+            return Err("could not copy codec parameters".into());
+        }
+        if avcodec_open2(context, codec, std::ptr::null_mut()) < 0 {
+            return Err("could not open the video decoder".into());
+        }
+        let frame = av_frame_alloc();
+        let packet = av_packet_alloc();
+        if frame.is_null() || packet.is_null() {
+            return Err("could not allocate decode buffers".into());
+        }
+        cleanup.frame = Some(frame);
+        cleanup.packet = Some(packet);
+
+        let rate = av_guess_frame_rate(format, stream, std::ptr::null_mut());
+        let fps = if rate.num > 0 && rate.den > 0 {
+            rate.num as f32 / rate.den as f32
+        } else {
+            30.0
+        };
+        let interval = Duration::from_secs_f32(1.0 / fps.clamp(1.0, 120.0));
+        let started = Instant::now();
+        let mut next_frame_at = started;
+        let mut generation = 0u64;
+
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let read = av_read_frame(format, packet);
+            if read < 0 {
+                break;
+            }
+            if (*packet).stream_index == index {
+                avcodec_send_packet(context, packet);
+            }
+            av_packet_unref(packet);
+            loop {
+                let received = avcodec_receive_frame(context, frame);
+                if received < 0 {
+                    break;
+                }
+                let (source_w, source_h) = ((*frame).width.max(1), (*frame).height.max(1));
+                let (target_w, target_h) = fit_dimensions(source_w as u32, source_h as u32);
+                let scale = sws_getContext(
+                    source_w,
+                    source_h,
+                    (*frame).format,
+                    target_w as i32,
+                    target_h as i32,
+                    AV_PIX_FMT_RGBA,
+                    SWS_BILINEAR,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                if scale.is_null() {
+                    continue;
+                }
+                let mut rgba = vec![0u8; target_w as usize * target_h as usize * 4];
+                let mut destination = rgba.as_mut_ptr();
+                let mut destination_data = [destination as *mut u8; 4];
+                let destination_stride = [(target_w * 4) as i32; 4];
+                sws_scale(
+                    scale,
+                    (*frame).data.as_ptr() as *const *const u8,
+                    (*frame).linesize.as_ptr(),
+                    0,
+                    source_h,
+                    destination_data.as_mut_ptr(),
+                    destination_stride.as_ptr(),
+                );
+                sws_freeContext(scale);
+                let _ = &mut destination;
+                generation += 1;
+                if let Ok(mut shared) = slot.lock() {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    shared.frame = Some(VideoFrame {
+                        width: target_w,
+                        height: target_h,
+                        rgba: Arc::from(rgba),
+                        generation,
+                    });
+                }
+                waker();
+                // Pace to the stream's frame rate, but never fall behind.
+                next_frame_at += interval;
+                let now = Instant::now();
+                if next_frame_at > now {
+                    std::thread::sleep(next_frame_at - now);
+                } else if now - next_frame_at > Duration::from_millis(500) {
+                    next_frame_at = now;
+                }
+            }
+        }
+        // Flush the decoder.
+        avcodec_send_packet(context, std::ptr::null());
+        loop {
+            if avcodec_receive_frame(context, frame) < 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Drop order matters: the decoder and frame must go before the format
+/// context they came from.
+struct DecoderCleanup {
+    format: Option<*mut AVFormatContext>,
+    context: Option<*mut AVCodecContext>,
+    frame: Option<*mut AVFrame>,
+    packet: Option<*mut AVPacket>,
+    sws: Option<*mut SwsContext>,
+}
+
+impl Drop for DecoderCleanup {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(mut context) = self.context.take() {
+                avcodec_free_context(&mut context);
+            }
+            if let Some(mut frame) = self.frame.take() {
+                av_frame_free(&mut frame);
+            }
+            if let Some(mut packet) = self.packet.take() {
+                av_packet_free(&mut packet);
+            }
+            if let Some(context) = self.sws.take() {
+                sws_freeContext(context);
+            }
+            if let Some(mut format) = self.format.take() {
+                avformat_close_input(&mut format);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_fit_the_texture_budget() {
+        assert_eq!(fit_dimensions(1920, 1080), (1280, 720));
+        assert_eq!(fit_dimensions(640, 480), (640, 480));
+        assert_eq!(fit_dimensions(100, 1000), (72, 720));
+        assert_eq!(fit_dimensions(0, 10), (0, 0));
+    }
+
+    /// `WCORD_VIDEO_FILE=clip.mp4 cargo test -p wcord-core decodes_a_real_mp4 -- --ignored`
+    #[test]
+    #[ignore = "needs WCORD_VIDEO_FILE with a real MP4"]
+    fn decodes_a_real_mp4() {
+        let path = std::env::var("WCORD_VIDEO_FILE").expect("WCORD_VIDEO_FILE");
+        let slot: VideoSlot = Arc::new(Mutex::new(VideoShared::default()));
+        let stop = AtomicBool::new(false);
+        let waker: Waker = Arc::new(|| {});
+        decode_file(std::path::Path::new(&path), &stop, &slot, &waker).expect("decode");
+        let shared = slot.lock().unwrap();
+        let frame = shared.frame.as_ref().expect("at least one frame");
+        assert!(frame.width > 0 && frame.height > 0);
+        assert_eq!(frame.rgba.len(), frame.width as usize * frame.height as usize * 4);
+        assert!(frame.generation >= 1);
+    }
+}

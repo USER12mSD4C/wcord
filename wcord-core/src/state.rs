@@ -869,10 +869,16 @@ impl ClientState {
     }
 }
 
-/// Discord's internal channels are named "__hidden__" (any case).
+/// Discord's internal channels are named "__hidden__", "___hidden___" and
+/// similar underscore-wrapped variants.
 fn is_hidden_channel(name: &Option<String>) -> bool {
     name.as_deref()
-        .map(|name| name.trim().eq_ignore_ascii_case("__hidden__"))
+        .map(|name| {
+            name.trim()
+                .trim_matches('_')
+                .to_ascii_lowercase()
+                .starts_with("hidden")
+        })
         .unwrap_or(false)
 }
 
@@ -961,7 +967,7 @@ mod tests {
             "id": "10",
             "name": "G",
             "channels": [
-                {"id": "6", "type": 0, "name": "__HIDDEN__", "guild_id": "10"},
+                {"id": "6", "type": 0, "name": "___HIDDEN___", "guild_id": "10"},
                 {"id": "7", "type": 4, "name": "__hidden__", "guild_id": "10"},
                 {"id": "8", "type": 0, "name": "visible", "guild_id": "10"}
             ]

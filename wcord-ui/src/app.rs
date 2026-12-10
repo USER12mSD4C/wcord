@@ -18,6 +18,7 @@ use wcord_core::discord::qr_login::QrEvent;
 use wcord_core::discord::rest::{RestOutcome, RestRequest};
 use wcord_core::discord::voice::VoiceEvent;
 use wcord_core::player::{AudioPlayer, PlayerEvent};
+use wcord_core::video::{VideoEvent, VideoPlayer, VideoSlot};
 use wcord_core::state::ClientState;
 use wcord_core::{Config, NetMsg, Network, Waker};
 use wcord_plugin_api::{ChannelView, MessageView, PluginEffect, PluginEvent};
@@ -179,10 +180,22 @@ pub enum Pending {
 pub enum MediaKind {
     /// MP3: decoded and played inside wcord.
     Audio,
-    /// Video or other audio: handed to a system player.
+    /// MP4 and friends: decoded into a texture inside wcord.
+    Video,
+    /// Other audio: handed to a system player.
     External,
     /// Plain file: shown as text only.
     Other,
+}
+
+/// An in-app video playback session.
+pub struct VideoView {
+    pub name: String,
+    pub slot: VideoSlot,
+    /// Stable image-atlas id for this video's frames.
+    pub texture_id: u32,
+    /// Last frame generation handed to the renderer.
+    pub generation: u64,
 }
 
 /// What a button on a friend-list entry does.
@@ -259,6 +272,7 @@ pub struct Hitboxes {
     pub friend_add_button: Rect,
     pub attachment_buttons: Vec<(String, String, MediaKind, Rect)>,
     pub audio_stop: Rect,
+    pub video_stop: Rect,
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_message: Rect,
@@ -310,6 +324,8 @@ pub struct WcordApp {
     pub player: AudioPlayer,
     /// Name of the attachment currently playing, if any.
     pub playing_audio: Option<String>,
+    pub video_player: VideoPlayer,
+    pub video: Option<VideoView>,
     pub config: Config,
     pub theme: Theme,
     pub theme_base: Theme,
@@ -431,8 +447,10 @@ impl WcordApp {
             state: ClientState::new(config.max_messages_per_channel),
             network,
             media: MediaCache::spawn(waker.clone()),
-            player: AudioPlayer::spawn(waker),
+            player: AudioPlayer::spawn(waker.clone()),
             playing_audio: None,
+            video_player: VideoPlayer::spawn(waker),
+            video: None,
             config,
             theme: base.clone(),
             theme_base: base,
@@ -1571,7 +1589,44 @@ impl WcordApp {
         self.dirty = true;
     }
 
-    /// Hand video or unsupported audio to a system player.
+    /// Play an MP4 in the in-app video overlay.
+    pub fn play_video(&mut self, url: String, name: String) {
+        let slot = self.video_player.play(url.clone(), name.clone());
+        self.video = Some(VideoView {
+            name,
+            slot,
+            texture_id: crate::media::url_id(&format!("video:{url}")),
+            generation: 0,
+        });
+        self.dirty = true;
+    }
+
+    pub fn stop_video(&mut self) {
+        self.video_player.stop();
+        self.video = None;
+        self.dirty = true;
+    }
+
+    /// Drain decoder events.
+    pub(crate) fn poll_video(&mut self) {
+        for event in self.video_player.events() {
+            match event {
+                VideoEvent::Started { name } => {
+                    if let Some(video) = &mut self.video {
+                        video.name = name;
+                    }
+                }
+                VideoEvent::Finished => self.video = None,
+                VideoEvent::Error(error) => {
+                    self.video = None;
+                    self.toast_text(format!("video: {error}"));
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Hand unsupported audio to a system player.
     pub fn open_external_media(&mut self, url: String, name: String) {
         for program in ["ffplay", "vlc", "gst-play-1.0"] {
             let mut command = std::process::Command::new(program);

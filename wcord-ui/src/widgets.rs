@@ -170,6 +170,19 @@ pub fn text_width(text: &str, size: f32, mono: bool) -> f32 {
     width
 }
 
+/// Baseline that vertically centres a glyph's ink in a box. Uses the real
+/// font bounds when the atlas measured the glyph, so icons sit centered.
+pub fn icon_baseline(center_y: f32, c: char, size: f32, mono: bool) -> f32 {
+    if let Some(measurer) = MEASURER.get() {
+        let font = if mono { FontType::Monospace } else { FontType::SansSerif };
+        if let Some((ymin, height)) = measurer.bounds(c, font) {
+            let scale = size / 32.0;
+            return center_y + (ymin + height / 2.0) * scale;
+        }
+    }
+    center_y + size * 0.36
+}
+
 fn char_width(c: char, size: f32, mono: bool) -> f32 {
     if let Some(measurer) = MEASURER.get() {
         let font = if mono { FontType::Monospace } else { FontType::SansSerif };
