@@ -2721,6 +2721,12 @@ impl WcordApp {
                 _ => self.theme.text_muted,
             };
             paint.text_top(chat.x + 16.0, y, &format!("{title} - {}", entries.len()), 12.0, color, false);
+            if kind == RELATIONSHIP_INCOMING {
+                let accept_all = Rect::new(chat.right() - 92.0, y - 2.0, 78.0, 18.0);
+                paint.rounded(accept_all, 5.0, with_alpha(self.theme.success, if hovered(self.mouse, accept_all) { 0.42 } else { 0.22 }));
+                paint.text_in(accept_all, "Accept all", 10.0, self.theme.success, false, 78.0);
+                self.hit.friend_accept_all = accept_all;
+            }
             y += 22.0;
             for relationship in entries {
                 let rect = Rect::new(chat.x + 8.0, y, chat.w - 16.0, 44.0);
@@ -2754,18 +2760,24 @@ impl WcordApp {
                 };
                 let mut x = rect.right() - 8.0;
                 for (label, action) in actions.iter().rev() {
-                    let width = text_width(label, 10.0, false) + 16.0;
+                    let is_icon = matches!(action, FriendAction::Accept | FriendAction::Ignore);
+                    let width = if is_icon { 24.0 } else { text_width(label, 10.0, false) + 16.0 };
                     x -= width;
                     let button = Rect::new(x, rect.y + 12.0, width, 20.0);
                     let color = match action {
                         FriendAction::Accept => self.theme.success,
-                        FriendAction::Block | FriendAction::Remove => self.theme.danger,
+                        FriendAction::Block | FriendAction::Remove | FriendAction::Ignore => self.theme.danger,
                         FriendAction::Unblock => self.theme.warning,
                         _ => self.theme.text_muted,
                     };
                     let alpha = if hovered(self.mouse, button) { 0.45 } else { 0.22 };
                     paint.rounded(button, 5.0, with_alpha(color, alpha));
-                    paint.text_in(button, label, 10.0, color, false, width);
+                    if is_icon {
+                        let glyph = if *action == FriendAction::Accept { ICON_CHECK } else { ICON_CLOSE };
+                        icon(paint, button, glyph, 12.0, color);
+                    } else {
+                        paint.text_in(button, label, 10.0, color, false, width);
+                    }
                     self.hit.friend_actions.push((user.id, *action, button));
                     x -= 4.0;
                 }
@@ -3444,6 +3456,8 @@ const ICON_STOP: char = '\u{e047}';
 const ICON_REACT: char = '\u{e1d3}';
 const ICON_FORUM: char = '\u{e8af}';
 const ICON_REPLY: char = '\u{e15e}';
+const ICON_CHECK: char = '\u{e668}';
+const ICON_CLOSE: char = '\u{e5cd}';
 const ICON_ADD: char = '\u{e145}';
 const ICON_CALL: char = '\u{f0d4}';
 const ICON_CALL_END: char = '\u{f0bc}';
@@ -3504,7 +3518,7 @@ mod tests {
             ICON_CHAT, ICON_MIC, ICON_MIC_OFF, ICON_HEADPHONES, ICON_SETTINGS, ICON_PEOPLE,
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
-            ICON_REPLY,
+            ICON_REPLY, ICON_CHECK, ICON_CLOSE,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

@@ -888,6 +888,10 @@ impl WcordApp {
             self.open_friends();
             return;
         }
+        if self.hit.friend_accept_all.contains(position) {
+            self.accept_all_friend_requests();
+            return;
+        }
         if self.hit.friend_add_button.contains(position) {
             self.send_friend_request();
             return;

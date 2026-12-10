@@ -271,6 +271,7 @@ pub struct Hitboxes {
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
     pub friend_add_button: Rect,
+    pub friend_accept_all: Rect,
     pub attachment_buttons: Vec<(String, String, MediaKind, Rect)>,
     pub audio_stop: Rect,
     pub video_stop: Rect,
@@ -1563,6 +1564,27 @@ impl WcordApp {
         self.friends_open = true;
         self.active_channel = None;
         self.request(Pending::Relationships, RestRequest::FetchRelationships);
+        self.dirty = true;
+    }
+
+    /// Accept every incoming friend request.
+    pub fn accept_all_friend_requests(&mut self) {
+        let pending: Vec<Snowflake> = self
+            .relationships
+            .iter()
+            .filter(|relationship| relationship.kind == RELATIONSHIP_INCOMING)
+            .map(|relationship| relationship.id)
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        for user_id in &pending {
+            self.request(
+                Pending::FriendAction { action: FriendAction::Accept },
+                RestRequest::AddFriend { user_id: *user_id },
+            );
+        }
+        self.toast_text(format!("accepted {}", pending.len()));
         self.dirty = true;
     }
 

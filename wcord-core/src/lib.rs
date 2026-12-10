@@ -7,6 +7,7 @@ pub mod discord;
 pub mod network;
 mod pulse;
 pub mod player;
+pub mod rtp_video;
 pub mod video;
 pub mod state;
 
