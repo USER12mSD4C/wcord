@@ -40,6 +40,36 @@ pub fn audio_inputs() -> Vec<String> {
     pactl("sources")
 }
 
+/// The sound server's default recording device, if it has one.
+///
+/// `pa_simple_new` with a NULL device name fails on some PipeWire setups
+/// ("No such entity"), so callers resolve the default explicitly.
+pub fn default_input() -> Option<String> {
+    pactl_default("Default Source")
+}
+
+/// The sound server's default playback device, if it has one.
+pub fn default_output() -> Option<String> {
+    pactl_default("Default Sink")
+}
+
+fn pactl_default(key: &str) -> Option<String> {
+    let output = Command::new("pactl").arg("info").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_pactl_default(&String::from_utf8_lossy(&output.stdout), key)
+}
+
+/// Read `Key: value` from `pactl info` output.
+pub fn parse_pactl_default(output: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}: ");
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(|value| value.trim().to_string()))
+        .filter(|value| !value.is_empty())
+}
+
 /// Next entry in a device cycle: system default (None) -> each name -> None.
 pub fn next_device(options: &[String], current: Option<&str>) -> Option<String> {
     match current {
@@ -85,6 +115,15 @@ mod tests {
         eprintln!("inputs: {inputs:?}");
         eprintln!("cameras: {:?}", cameras());
         assert!(!outputs.is_empty(), "no playback devices");
+    }
+
+    #[test]
+    fn pactl_info_yields_default_devices() {
+        let info = "Server Name: PulseAudio (on PipeWire 1.6.12)\nDefault Sink: alsa_output.speakers\nDefault Source: alsa_input.mic\n";
+        assert_eq!(parse_pactl_default(info, "Default Sink"), Some("alsa_output.speakers".into()));
+        assert_eq!(parse_pactl_default(info, "Default Source"), Some("alsa_input.mic".into()));
+        assert_eq!(parse_pactl_default(info, "Default Video"), None);
+        assert_eq!(parse_pactl_default("Default Source: \n", "Default Source"), None);
     }
 
     #[test]

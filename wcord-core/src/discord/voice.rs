@@ -942,6 +942,8 @@ impl AudioSink {
             let mut map = PaChannelMap { channels: 2, map: [0; 32] };
             map.map[0] = 1; // front left
             map.map[1] = 2; // front right
+            // A NULL device fails on some PipeWire servers; resolve the default.
+            let device = device.map(str::to_string).or_else(crate::devices::default_output);
             let device = device.and_then(|name| std::ffi::CString::new(name).ok());
             let device = device.as_ref().map(|name| name.as_ptr()).unwrap_or(std::ptr::null());
             let stream = pa_simple_new(
@@ -1163,6 +1165,8 @@ fn mic_loop(
         let mut map = PaChannelMap { channels: 2, map: [0; 32] };
         map.map[0] = 1;
         map.map[1] = 2;
+        // A NULL device fails on some PipeWire servers; resolve the default.
+        let device = device.or_else(crate::devices::default_input);
         let device = device.and_then(|name| std::ffi::CString::new(name).ok());
         let device = device.as_ref().map(|name| name.as_ptr()).unwrap_or(std::ptr::null());
         let stream = pa_simple_new(
@@ -1372,7 +1376,11 @@ mod tests {
                 std::ptr::null(),
                 b"wcord\0".as_ptr() as *const i8,
                 2,
-                std::ptr::null(),
+                crate::devices::default_input()
+                    .and_then(|name| std::ffi::CString::new(name).ok())
+                    .as_ref()
+                    .map(|name| name.as_ptr())
+                    .unwrap_or(std::ptr::null()),
                 b"voice-test\0".as_ptr() as *const i8,
                 &spec,
                 &map,
