@@ -226,6 +226,9 @@ impl WcordApp {
                             self.open_quick_switcher();
                         }
                     }
+                    // Discord's global call shortcuts.
+                    "m" if shift => self.toggle_mute(),
+                    "d" if shift => self.toggle_deafen(),
                     "," => {
                         self.search_open = false;
                         self.screen = match self.screen {
