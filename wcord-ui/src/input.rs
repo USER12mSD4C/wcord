@@ -34,6 +34,13 @@ impl WcordApp {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     self.mouse = Some(Vec2::new(position.x as f32 / self.scale, position.y as f32 / self.scale));
+                    if self.mouse_down {
+                        if let (Some((_, start)), Some(now)) = (self.drag_guild, self.mouse) {
+                            if now.distance(start) > 6.0 {
+                                self.dragging_guild = true;
+                            }
+                        }
+                    }
                     self.dirty = true;
                 }
                 WindowEvent::CursorLeft { .. } => {
@@ -45,6 +52,10 @@ impl WcordApp {
                     if pressed && !self.mouse_down {
                         if let Some(position) = self.mouse {
                             self.on_click(position);
+                        }
+                    } else if !pressed && self.mouse_down {
+                        if let Some(position) = self.mouse {
+                            self.finish_guild_drag(position);
                         }
                     }
                     self.mouse_down = pressed;
@@ -593,6 +604,8 @@ impl WcordApp {
     }
 
     fn on_click(&mut self, position: Vec2) {
+        self.drag_guild = None;
+        self.dragging_guild = false;
         // Video playback is modal: any click stops it.
         if self.video.is_some() {
             self.stop_video();
@@ -760,6 +773,9 @@ impl WcordApp {
         }
         if let Some((guild, _)) = self.hit.guild_buttons.iter().find(|(_, rect)| rect.contains(position)) {
             let guild = *guild;
+            if let Some(guild_id) = guild {
+                self.drag_guild = Some((guild_id, position));
+            }
             self.select_guild(guild);
             return;
         }
@@ -839,7 +855,7 @@ impl WcordApp {
             self.request(Pending::Reaction, request);
             return;
         }
-        if let Some((channel, message, _)) = self.hit.message_rows.iter().find(|(_, _, rect)| rect.contains(position)) {
+        if let Some((channel, message, _)) = self.hit.reply_buttons.iter().find(|(_, _, rect)| rect.contains(position)) {
             let (channel, message) = (*channel, *message);
             let author = self
                 .state

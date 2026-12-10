@@ -9,7 +9,7 @@ use wcord_core::discord::login::LoginEvent;
 use wcord_core::discord::model::GifResult;
 use wcord_core::discord::model::{Call, Channel, Guild, Invite, InviteGuild, Message, User};
 use wcord_core::{Config, Network};
-use wcord_ui::app::{invite_code, toggle_gif, GifPicker, LoginField, Pending, Screen, WcordApp};
+use wcord_ui::app::{invite_code, reorder_guilds, toggle_gif, GifPicker, LoginField, Pending, Screen, WcordApp};
 use yhandi_engine::ui::{TextMeasurer, UiCanvas};
 
 fn test_app() -> WcordApp {
@@ -645,4 +645,53 @@ fn dm_call_rings_accepts_and_hangs_up() {
     app.hang_up_call();
     assert_eq!(app.voice_channel, None);
     assert!(app.call.is_none());
+}
+
+#[test]
+fn replies_render_their_own_content_and_a_preview() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.active_channel = Some(11);
+    let referenced: Message = serde_json::from_value(serde_json::json!({
+        "id": "19", "channel_id": "11", "content": "",
+        "author": {"id": "2", "username": "sccz"},
+        "timestamp": "2026-12-08T15:50:00.000000+00:00"
+    }))
+    .unwrap();
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "22", "channel_id": "11", "content": "plain text that must show",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:53:00.000000+00:00",
+        "message_reference": {"message_id": "19", "channel_id": "11"},
+        "referenced_message": referenced
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("plain text that must show"), "{text}");
+    assert!(text.contains("> sccz:"), "{text}");
+    assert!(text.contains("(no text)"), "empty reference gets a placeholder: {text}");
+}
+
+#[test]
+fn guild_order_can_be_rearranged_and_restored() {
+    let mut order = vec![1u64, 2, 3, 4];
+    // Drag 1 down onto 2: lands after it.
+    reorder_guilds(&mut order, 1, 2);
+    assert_eq!(order, vec![2, 1, 3, 4]);
+    // Drag 4 up onto 2: lands before it.
+    reorder_guilds(&mut order, 4, 2);
+    assert_eq!(order, vec![4, 2, 1, 3]);
+
+    // A saved order is applied to the live guild list on login.
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.state.guild_order = vec![10, 20, 30];
+    app.config.guild_order = vec![30, 10];
+    app.apply_guild_order();
+    assert_eq!(app.state.guild_order, vec![30, 10, 20]);
 }

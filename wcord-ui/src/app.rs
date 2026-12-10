@@ -251,6 +251,7 @@ pub struct Hitboxes {
     pub edit_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub delete_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub thread_buttons: Vec<(Snowflake, Snowflake, Rect)>,
+    pub reply_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub attachment_remove: Vec<(usize, Rect)>,
     pub image_buttons: Vec<(u32, String, String, Rect)>,
     pub react_buttons: Vec<(Snowflake, Snowflake, Rect)>,
@@ -367,6 +368,9 @@ pub struct WcordApp {
     pub call: Option<Call>,
     /// A ringing call the user dismissed.
     pub call_dismissed: bool,
+    /// Guild under the mouse button, and where the press started.
+    pub drag_guild: Option<(Snowflake, Vec2)>,
+    pub dragging_guild: bool,
     pub self_mute: bool,
     pub self_deaf: bool,
     pub relationships: Vec<Relationship>,
@@ -490,6 +494,8 @@ impl WcordApp {
             voice_connected: false,
             call: None,
             call_dismissed: false,
+            drag_guild: None,
+            dragging_guild: false,
             self_mute: false,
             self_deaf: false,
             relationships: Vec::new(),
@@ -954,6 +960,7 @@ impl WcordApp {
                     }
                     self.save_config();
                 }
+                self.apply_guild_order();
                 if self.active_guild.is_none() && self.active_channel.is_none() {
                     self.auto_select();
                 }
@@ -977,6 +984,7 @@ impl WcordApp {
             GatewayEvent::GuildCreate(_) => {
                 // Guilds arrive after READY; let auto-select run again so
                 // the first server opens instead of a DM.
+                self.apply_guild_order();
                 if self.active_guild.is_none() {
                     self.auto_selected = false;
                 }
@@ -1786,6 +1794,48 @@ impl WcordApp {
 
     // --------------------------------------------------------------- voice
 
+    /// Sort the guild rail by the saved manual order.
+    pub fn apply_guild_order(&mut self) {
+        if self.config.guild_order.is_empty() {
+            return;
+        }
+        let rank: HashMap<Snowflake, usize> = self
+            .config
+            .guild_order
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index))
+            .collect();
+        // Stable: guilds without a saved position keep their relative order.
+        self.state
+            .guild_order
+            .sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
+    }
+
+    /// Finish a drag: move the dragged guild to the hovered slot.
+    pub fn finish_guild_drag(&mut self, position: Vec2) {
+        let Some((guild_id, _)) = self.drag_guild.take() else { return };
+        let was_dragging = self.dragging_guild;
+        self.dragging_guild = false;
+        if !was_dragging {
+            return;
+        }
+        let target = self
+            .hit
+            .guild_buttons
+            .iter()
+            .find(|(id, rect)| id.is_some() && rect.contains(position))
+            .and_then(|(id, _)| *id);
+        let Some(target) = target else { return };
+        if target == guild_id {
+            return;
+        }
+        reorder_guilds(&mut self.state.guild_order, guild_id, target);
+        self.config.guild_order = self.state.guild_order.clone();
+        self.save_config();
+        self.dirty = true;
+    }
+
     /// Caller of an unanswered incoming call.
     pub fn incoming_caller(&self) -> Option<User> {
         let call = self.call.as_ref()?;
@@ -2230,6 +2280,20 @@ pub fn toggle_gif(list: &mut Vec<GifResult>, gif: GifResult) -> bool {
         list.push(gif);
         true
     }
+}
+
+/// Move `guild_id` to `target`'s slot. Dropping downward lands after the
+/// target, dropping upward lands before it, like dragging icons.
+pub fn reorder_guilds(order: &mut Vec<Snowflake>, guild_id: Snowflake, target: Snowflake) {
+    let Some(from) = order.iter().position(|id| *id == guild_id) else { return };
+    let Some(target_index) = order.iter().position(|id| *id == target) else { return };
+    if from == target_index {
+        return;
+    }
+    let moved = order.remove(from);
+    // target_index was measured before the removal: it is exactly the slot
+    // that gives the direction-aware result described above.
+    order.insert(target_index.min(order.len()), moved);
 }
 
 /// Extract the invite code from a link (`discord.gg/x`, `discord.com/invite/x`)

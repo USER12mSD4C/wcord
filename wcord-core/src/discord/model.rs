@@ -638,6 +638,18 @@ pub struct GifResult {
     pub height: u32,
 }
 
+/// One sticker attached to a message.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StickerItem {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    /// 1 PNG, 2 APNG, 3 Lottie, 4 GIF.
+    #[serde(default)]
+    pub format_type: u8,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Message {
     #[serde(with = "snowflake")]
@@ -658,6 +670,8 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub embeds: Vec<Embed>,
+    #[serde(default)]
+    pub sticker_items: Vec<StickerItem>,
     #[serde(default)]
     pub reactions: Vec<Reaction>,
     #[serde(default)]

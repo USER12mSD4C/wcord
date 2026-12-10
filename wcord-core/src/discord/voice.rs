@@ -24,6 +24,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
+use davey::{DaveSession, ProposalsOperationType};
 use tungstenite::{Message as WsMessage, WebSocket};
 
 /// Voice gateway version used by the official client.
@@ -119,6 +120,11 @@ fn voice_session(
     let mut server_addr: Option<SocketAddr> = None;
     let muted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut _microphone: Option<MicSender> = None;
+    // DAVE (E2EE) state: the MLS session, the negotiated protocol version
+    // and the external sender package needed to (re)create it.
+    let mut dave: Option<DaveSession> = None;
+    let mut dave_version: u16 = 0;
+    let mut external_sender: Option<Vec<u8>> = None;
 
     loop {
         // Commands.
@@ -178,6 +184,7 @@ fn voice_session(
                                 "user_id": user_id.to_string(),
                                 "session_id": session_id,
                                 "token": token,
+                                "max_dave_protocol_version": 1,
                             }
                         });
                         if let Err(error) = send_json(&mut socket, &identify) {
@@ -245,18 +252,156 @@ fn voice_session(
                         let mut key_bytes = [0u8; 32];
                         key_bytes.copy_from_slice(&key);
                         secret_key = Some(key_bytes);
+                        // DAVE/E2EE: Discord refuses media without it.
+                        dave_version = d
+                            .get("dave_protocol_version")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as u16;
+                        if dave_version > 0 {
+                            let channel = channel_id.or(guild_id).unwrap_or(0);
+                            match std::num::NonZeroU16::new(dave_version)
+                                .ok_or_else(|| "zero DAVE version".to_string())
+                                .and_then(|version| {
+                                    DaveSession::new(version, user_id, channel, None)
+                                        .map_err(|error| format!("DAVE init: {error}"))
+                                }) {
+                                Ok(mut session) => {
+                                    if let Some(external) = external_sender.as_ref() {
+                                        if session.set_external_sender(external).is_ok() {
+                                            if let Some(message) = dave_key_package(&mut session) {
+                                                let _ = socket.send(WsMessage::Binary(message));
+                                            }
+                                        }
+                                    }
+                                    dave = Some(session);
+                                }
+                                Err(error) => debug!("voice: {error}"),
+                            }
+                        }
                         sink = AudioSink::new();
                         // Announce that we speak, then start the microphone.
                         let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }));
-                        if let (Some(socket_udp), Some(server)) = (udp.as_ref(), server_addr) {
-                            if let Ok(send_socket) = socket_udp.try_clone() {
-                                _microphone = MicSender::start(send_socket, server, key_bytes, ssrc, muted.clone());
+                        // Until DAVE media encryption is wired, only start the
+                        // microphone when the session does not require it.
+                        let media_ready = dave.as_ref().map(|session| session.can_encrypt()).unwrap_or(true);
+                        if media_ready {
+                            if let (Some(socket_udp), Some(server)) = (udp.as_ref(), server_addr) {
+                                if let Ok(send_socket) = socket_udp.try_clone() {
+                                    _microphone = MicSender::start(send_socket, server, key_bytes, ssrc, muted.clone());
+                                }
                             }
                         }
                         emit(VoiceEvent::Connected { ssrc });
                     }
                     6 => {} // heartbeat ack
+                    // DAVE protocol transitions (JSON form).
+                    21 => {
+                        let transition = d.get("transition_id").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                        let version = d.get("protocol_version").and_then(|v| v.as_u64()).unwrap_or(dave_version as u64) as u16;
+                        if let Some(session) = dave.as_mut() {
+                            if let Err(error) = session.prepare_transition(transition, version) {
+                                debug!("voice: DAVE prepare transition: {error}");
+                            } else if transition == 0 {
+                                let _ = session.execute_transition(0);
+                            }
+                        }
+                    }
+                    22 => {
+                        let transition = d.get("transition_id").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                        if let Some(session) = dave.as_mut() {
+                            if let Err(error) = session.execute_transition(transition) {
+                                debug!("voice: DAVE execute transition: {error}");
+                            }
+                        }
+                    }
+                    24 => {
+                        let epoch = d.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let version = d.get("protocol_version").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                        if epoch == 1 {
+                            dave_version = version;
+                            if let Some(session) = dave.as_mut() {
+                                if let Some(version) = std::num::NonZeroU16::new(version) {
+                                    let channel = channel_id.or(guild_id).unwrap_or(0);
+                                    let _ = session.reinit(version, user_id, channel, None);
+                                }
+                            }
+                        }
+                    }
                     _ => debug!("voice: unhandled op {op}"),
+                }
+            }
+            Ok(WsMessage::Binary(data)) => {
+                // Server DAVE messages: u16 sequence number, u8 opcode, payload.
+                if data.len() >= 3 {
+                    let opcode = data[2];
+                    let payload = &data[3..];
+                    match opcode {
+                        25 => {
+                            external_sender = Some(payload.to_vec());
+                            if let Some(session) = dave.as_mut() {
+                                match session.set_external_sender(payload) {
+                                    Ok(()) => {
+                                        if let Some(message) = dave_key_package(session) {
+                                            let _ = socket.send(WsMessage::Binary(message));
+                                        }
+                                    }
+                                    Err(error) => debug!("voice: DAVE external sender: {error}"),
+                                }
+                            }
+                        }
+                        27 => {
+                            if let Some(session) = dave.as_mut() {
+                                let operation = match payload.first() {
+                                    Some(1) => ProposalsOperationType::REVOKE,
+                                    _ => ProposalsOperationType::APPEND,
+                                };
+                                let body = payload.get(1..).unwrap_or_default();
+                                match session.process_proposals(operation, body, None) {
+                                    Ok(Some(commit)) => {
+                                        let _ = socket.send(WsMessage::Binary(dave_commit_message(commit)));
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => debug!("voice: DAVE proposals: {error}"),
+                                }
+                            }
+                        }
+                        29 => {
+                            if payload.len() >= 2 {
+                                let transition = u16::from_be_bytes([payload[0], payload[1]]);
+                                if let Some(session) = dave.as_mut() {
+                                    match session.process_commit(&payload[2..]) {
+                                        Ok(true) => {
+                                            let _ = session.prepare_transition(transition, dave_version);
+                                            let _ = send_json(&mut socket, &json!({ "op": 23, "d": { "transition_id": transition } }));
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            debug!("voice: DAVE commit: {error}");
+                                            let _ = send_json(&mut socket, &json!({ "op": 31, "d": { "transition_id": transition } }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        30 => {
+                            if payload.len() >= 2 {
+                                let transition = u16::from_be_bytes([payload[0], payload[1]]);
+                                if let Some(session) = dave.as_mut() {
+                                    match session.process_welcome(&payload[2..], None) {
+                                        Ok(()) => {
+                                            let _ = session.prepare_transition(transition, dave_version);
+                                            let _ = send_json(&mut socket, &json!({ "op": 23, "d": { "transition_id": transition } }));
+                                        }
+                                        Err(error) => {
+                                            debug!("voice: DAVE welcome: {error}");
+                                            let _ = send_json(&mut socket, &json!({ "op": 31, "d": { "transition_id": transition } }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => debug!("voice: unhandled DAVE opcode {opcode}"),
+                    }
                 }
             }
             Ok(WsMessage::Ping(data)) => {
@@ -582,6 +727,33 @@ fn mic_loop(
         pa_simple_free(stream);
         opus_encoder_destroy(encoder);
     }
+}
+
+/// DAVE key package message (opcode 26 + serialized KeyPackage).
+fn dave_key_package(session: &mut DaveSession) -> Option<Vec<u8>> {
+    match session.create_key_package() {
+        Ok(package) => {
+            let mut message = Vec::with_capacity(package.len() + 1);
+            message.push(26);
+            message.extend_from_slice(&package);
+            Some(message)
+        }
+        Err(error) => {
+            debug!("voice: DAVE key package: {error}");
+            None
+        }
+    }
+}
+
+/// DAVE commit/welcome message (opcode 28 + MLSMessage + optional Welcome).
+fn dave_commit_message(commit: davey::CommitWelcome) -> Vec<u8> {
+    let mut message = Vec::with_capacity(1 + commit.commit.len() + commit.welcome.as_ref().map(Vec::len).unwrap_or(0));
+    message.push(28);
+    message.extend_from_slice(&commit.commit);
+    if let Some(welcome) = commit.welcome {
+        message.extend_from_slice(&welcome);
+    }
+    message
 }
 
 fn rtp_header(sequence: u16, timestamp: u32, ssrc: u32) -> [u8; 12] {

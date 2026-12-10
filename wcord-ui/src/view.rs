@@ -442,12 +442,21 @@ impl WcordApp {
         }
 
         let reply = message.referenced_message.as_ref().map(|referenced| {
-            let text = truncate_width(
-                &self.render_content(referenced),
-                width - 30.0,
-                SMALL_FONT,
-                false,
-            );
+            // Media-only messages have no text; say what they contain instead
+            // of leaving an empty "> author:" line.
+            let mut text = self.render_content(referenced);
+            if text.trim().is_empty() {
+                text = if let Some(attachment) = referenced.attachments.first() {
+                    format!("[file] {}", attachment.filename)
+                } else if let Some(sticker) = referenced.sticker_items.first() {
+                    format!("[sticker] {}", sticker.name)
+                } else if !referenced.embeds.is_empty() {
+                    "[embed]".to_string()
+                } else {
+                    "(no text)".to_string()
+                };
+            }
+            let text = truncate_width(&text, width - 30.0, SMALL_FONT, false);
             format!("> {}: {}", referenced.author.display_name(), text)
         }).or_else(|| {
             message.message_reference.as_ref().map(|_| "> replying to a message".to_string())
@@ -489,6 +498,28 @@ impl WcordApp {
                 EmbedPlan { title, lines, url: embed.url.clone() }
             })
             .collect();
+        // Stickers render like small images; Lottie ones cannot.
+        for sticker in message.sticker_items.iter().take(2) {
+            if sticker.format_type == 3 {
+                attachments.push(AttachmentPlan {
+                    label: format!("[sticker] {}", sticker.name),
+                    url: String::new(),
+                    filename: sticker.name.clone(),
+                    media: MediaKind::Other,
+                });
+                continue;
+            }
+            if images.len() >= 2 {
+                break;
+            }
+            let extension = if sticker.format_type == 4 { "gif" } else { "png" };
+            let url = format!("https://media.discordapp.net/stickers/{}.{extension}?size=160", sticker.id);
+            images.push(ImagePlan {
+                id: crate::media::url_id(&url),
+                url,
+                filename: sticker.name.clone(),
+            });
+        }
         // GIF and media embeds (Tenor/Klipy links unfurl into these).
         for embed in message.embeds.iter().take(2) {
             if images.len() >= 2 {
@@ -1598,7 +1629,27 @@ impl WcordApp {
                 paint.rounded(badge, 8.0, self.theme.danger);
                 paint.centered_text(badge.x + badge.w / 2.0, badge.y + 3.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
             }
+            if self.dragging_guild && hovered(mouse, rect) {
+                paint.bordered(rect, size / 2.0, [0.0; 4], 2.0, self.theme.accent);
+            }
             self.hit.guild_buttons.push((Some(guild_id), rect));
+        }
+
+        // Ghost of the server being dragged.
+        if self.dragging_guild {
+            if let (Some((guild_id, _)), Some(mouse)) = (self.drag_guild, self.mouse) {
+                let ghost = self.state.guilds.get(&guild_id).map(|guild| {
+                    (guild.initials(), crate::media::guild_icon_url(guild, crate::media::AVATAR_SIZE))
+                });
+                if let Some((initials, icon_url)) = ghost {
+                    let rect = Rect::new(mouse.x - size / 2.0, mouse.y - size / 2.0, size, size);
+                    paint.circle(Vec2::new(mouse.x, mouse.y), size / 2.0, self.theme.background_selected);
+                    let inner = rect.inset(2.0);
+                    if !self.try_draw_avatar_image(paint, inner, icon_url, inner.w / 2.0) {
+                        paint.centered_text(mouse.x, mouse.y - 7.0, &initials, 15.0, [1.0; 4], false);
+                    }
+                }
+            }
         }
 
         // Add-server button, like Discord's green plus.
@@ -2158,6 +2209,10 @@ impl WcordApp {
                     // Hover actions: threads for every message, edit/delete
                     // only for the account's own messages.
                     if hover {
+                        let reply = Rect::new(area.right() - 226.0, line_y, 40.0, 16.0);
+                        paint.rounded(reply, 4.0, self.theme.background_selected);
+                        icon(paint, reply, ICON_REPLY, 13.0, self.theme.text_normal);
+                        self.hit.reply_buttons.push((channel_id, plan.id, reply));
                         let react = Rect::new(area.right() - 180.0, line_y, 40.0, 16.0);
                         paint.rounded(react, 4.0, self.theme.background_selected);
                         icon(paint, react, ICON_REACT, 13.0, self.theme.text_normal);
@@ -2184,7 +2239,17 @@ impl WcordApp {
             }
             if let Some(reply) = &plan.reply {
                 if line_y >= area.y && line_y + 17.0 <= area.bottom() {
-                    paint.text_clipped(avatar_x + AVATAR + 12.0, line_y + 11.0, reply, 11.0, self.theme.text_muted, false, width);
+                    let reply = reply.clone();
+                    self.draw_emoji_text(
+                        paint,
+                        avatar_x + AVATAR + 12.0,
+                        line_y + 11.0,
+                        &reply,
+                        11.0,
+                        self.theme.text_muted,
+                        false,
+                        width,
+                    );
                 }
                 line_y += 17.0;
             }
@@ -2363,18 +2428,26 @@ impl WcordApp {
                 if let Some(url) = crate::media::twemoji_url(&c.to_string()) {
                     let id = crate::media::url_id(&url);
                     self.media.request(id, url, 36);
-                    if let Some(image) = self.media.get(id) {
-                        let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
-                        paint.image(
-                            id,
-                            Rect::new(cursor, baseline - size * 0.92, size, size),
-                            w,
-                            h,
-                            rgba,
-                            [1.0; 4],
-                            0.0,
-                        );
+                    match self.media.get(id) {
+                        Some(image) => {
+                            let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
+                            paint.image(
+                                id,
+                                Rect::new(cursor, baseline - size * 0.92, size, size),
+                                w,
+                                h,
+                                rgba,
+                                [1.0; 4],
+                                0.0,
+                            );
+                        }
+                        // No Twemoji asset (new emoji, failed fetch): draw the
+                        // character itself rather than leaving a blank hole.
+                        // Paint::text drops emoji, so use a visible marker.
+                        None => paint.text(cursor, baseline, "?", size, color, mono),
                     }
+                } else {
+                    paint.text(cursor, baseline, "?", size, color, mono);
                 }
                 cursor += advance;
                 run_x = cursor;
@@ -3370,6 +3443,7 @@ const ICON_PLAY: char = '\u{e037}';
 const ICON_STOP: char = '\u{e047}';
 const ICON_REACT: char = '\u{e1d3}';
 const ICON_FORUM: char = '\u{e8af}';
+const ICON_REPLY: char = '\u{e15e}';
 const ICON_ADD: char = '\u{e145}';
 const ICON_CALL: char = '\u{f0d4}';
 const ICON_CALL_END: char = '\u{f0bc}';
@@ -3430,6 +3504,7 @@ mod tests {
             ICON_CHAT, ICON_MIC, ICON_MIC_OFF, ICON_HEADPHONES, ICON_SETTINGS, ICON_PEOPLE,
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
+            ICON_REPLY,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

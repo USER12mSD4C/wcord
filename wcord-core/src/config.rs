@@ -63,6 +63,9 @@ pub struct Config {
     /// account settings, which are not exposed through the public API.
     #[serde(default)]
     pub saved_gifs: Vec<crate::discord::model::GifResult>,
+    /// Manual guild-rail order (server ids); empty means Discord's order.
+    #[serde(default)]
+    pub guild_order: Vec<u64>,
 }
 
 impl Default for Config {
@@ -81,6 +84,7 @@ impl Default for Config {
             notifications: true,
             ui_scale: 1.15,
             saved_gifs: Vec::new(),
+            guild_order: Vec::new(),
         }
     }
 }

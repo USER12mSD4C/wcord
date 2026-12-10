@@ -225,10 +225,7 @@ pub fn run_gateway(
         match outcome {
             Ok(()) => {}
             Err(outcome) => match outcome {
-                RunOutcome::Stopped => {
-                    session = None;
-                    continue 'outer;
-                }
+                RunOutcome::Stopped => return,
                 RunOutcome::Fatal { code, reason } => {
                     emit(GatewayEvent::Fatal { code, reason });
                     session = None;
