@@ -1918,7 +1918,8 @@ impl WcordApp {
             return;
         }
         self.voice_started = true;
-        self.network.voice_connect(self.voice_guild, me.id, &session, &endpoint, &token);
+        self.network
+            .voice_connect(self.voice_guild, self.voice_channel, me.id, &session, &endpoint, &token);
     }
 
     fn handle_voice(&mut self, event: VoiceEvent) {

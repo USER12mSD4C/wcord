@@ -1714,8 +1714,13 @@ impl WcordApp {
                                 // distinguishable from real channels.
                                 paint.text_top(sidebar.x + 12.0, y + 8.0, ">", 12.0, with_alpha(color, 0.7), false);
                             }
-                            let marker = if is_dm { "@" } else if is_voice { "♪" } else { "#" };
-                            paint.text_top(sidebar.x + 18.0 + indent, y + 8.0, marker, 14.0, if in_voice { self.theme.success } else { color }, false);
+                            if is_voice {
+                                let mark = Rect::new(sidebar.x + 14.0 + indent, y + 7.0, 16.0, 16.0);
+                                icon(paint, mark, ICON_VOLUME, 15.0, if in_voice { self.theme.success } else { color });
+                            } else {
+                                let marker = if is_dm { "@" } else { "#" };
+                                paint.text_top(sidebar.x + 18.0 + indent, y + 8.0, marker, 14.0, color, false);
+                            }
                             paint.text_in(
                                 Rect::new(sidebar.x + 32.0 + indent, y, row_width - 60.0 - indent, ROW_H),
                                 &name,
@@ -3368,6 +3373,7 @@ const ICON_FORUM: char = '\u{e8af}';
 const ICON_ADD: char = '\u{e145}';
 const ICON_CALL: char = '\u{f0d4}';
 const ICON_CALL_END: char = '\u{f0bc}';
+const ICON_VOLUME: char = '\u{e050}';
 
 /// Center one icon glyph in a rectangle.
 fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {
@@ -3423,7 +3429,7 @@ mod tests {
         for glyph in [
             ICON_CHAT, ICON_MIC, ICON_MIC_OFF, ICON_HEADPHONES, ICON_SETTINGS, ICON_PEOPLE,
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
-            ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END,
+            ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

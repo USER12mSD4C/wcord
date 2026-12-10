@@ -34,6 +34,7 @@ pub enum VoiceCommand {
     /// Join a voice connection.
     Connect {
         guild_id: Option<Snowflake>,
+        channel_id: Option<Snowflake>,
         user_id: Snowflake,
         session_id: String,
         /// Voice server host from `VOICE_SERVER_UPDATE`.
@@ -71,7 +72,7 @@ type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
 /// Worker loop. Runs until the command channel closes.
 pub fn run_voice(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, waker: Waker) {
     while let Ok(command) = commands.recv() {
-        let VoiceCommand::Connect { guild_id, user_id, session_id, endpoint, token } = command else {
+        let VoiceCommand::Connect { guild_id, channel_id, user_id, session_id, endpoint, token } = command else {
             if matches!(command, VoiceCommand::Stop) {
                 return;
             }
@@ -82,7 +83,7 @@ pub fn run_voice(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, w
             waker();
         };
         emit(VoiceEvent::Connecting);
-        match voice_session(&commands, &emit, guild_id, user_id, &session_id, &endpoint, &token) {
+        match voice_session(&commands, &emit, guild_id, channel_id, user_id, &session_id, &endpoint, &token) {
             SessionEnd::Disconnected => emit(VoiceEvent::Disconnected),
             SessionEnd::Error(error) => emit(VoiceEvent::Error(error)),
             SessionEnd::Stopped => return,
@@ -95,6 +96,7 @@ fn voice_session(
     commands: &Receiver<VoiceCommand>,
     emit: &dyn Fn(VoiceEvent),
     guild_id: Option<Snowflake>,
+    channel_id: Option<Snowflake>,
     user_id: Snowflake,
     session_id: &str,
     endpoint: &str,
@@ -171,7 +173,8 @@ fn voice_session(
                         let identify = json!({
                             "op": 0,
                             "d": {
-                                "server_id": guild_id.map(|id| id.to_string()),
+                                // DM calls identify by channel id instead.
+                                "server_id": guild_id.or(channel_id).map(|id| id.to_string()),
                                 "user_id": user_id.to_string(),
                                 "session_id": session_id,
                                 "token": token,
@@ -731,7 +734,7 @@ mod tests {
         }
         let (endpoint, voice_token) = server.expect("VOICE_SERVER_UPDATE");
         let voice_session_id = voice_session_id.expect("VOICE_STATE_UPDATE");
-        network.voice_connect(Some(guild), user_id, &voice_session_id, &endpoint, &voice_token);
+        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token);
 
         let deadline = Instant::now() + Duration::from_secs(25);
         let mut connected = false;
@@ -841,6 +844,7 @@ mod tests {
                 &commands,
                 &emit,
                 Some(10),
+                Some(11),
                 1,
                 "sess",
                 &format!("ws://127.0.0.1:{ws_port}"),

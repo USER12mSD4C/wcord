@@ -143,9 +143,10 @@ impl Network {
 
     /// Answer an MFA challenge from a previous login attempt.
     /// Start a voice connection (after VOICE_SERVER_UPDATE + VOICE_STATE_UPDATE).
-    pub fn voice_connect(&self, guild_id: Option<u64>, user_id: u64, session_id: &str, endpoint: &str, token: &str) {
+    pub fn voice_connect(&self, guild_id: Option<u64>, channel_id: Option<u64>, user_id: u64, session_id: &str, endpoint: &str, token: &str) {
         let _ = self.voice_tx.send(VoiceCommand::Connect {
             guild_id,
+            channel_id,
             user_id,
             session_id: session_id.to_string(),
             endpoint: endpoint.to_string(),
