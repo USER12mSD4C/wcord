@@ -220,6 +220,11 @@ impl Network {
         let _ = self.voice_tx.send(VoiceCommand::StopScreenShare);
     }
 
+    /// Watch a Go Live stream (gateway op 20).
+    pub fn stream_watch(&self, stream_key: String) {
+        let _ = self.gateway_tx.send(GatewayCommand::StreamWatch { stream_key });
+    }
+
     /// Leave the Go Live stream's media server.
     pub fn stream_disconnect(&self) {
         let _ = self.stream_tx.send(VoiceCommand::Disconnect);

@@ -562,6 +562,21 @@ impl Stream {
             _ => None,
         }
     }
+
+    /// The voice channel the stream runs in.
+    pub fn channel_id(&self) -> Option<Snowflake> {
+        let parts: Vec<&str> = self.stream_key.split(':').collect();
+        match parts.first() {
+            Some(&"guild") => parts.get(2).and_then(|id| id.parse().ok()),
+            Some(&"call") => parts.get(1).and_then(|id| id.parse().ok()),
+            _ => None,
+        }
+    }
+
+    /// The user broadcasting the stream.
+    pub fn owner_id(&self) -> Option<Snowflake> {
+        self.stream_key.split(':').next_back().and_then(|id| id.parse().ok())
+    }
 }
 
 /// A private (DM) voice call, from CALL_CREATE / CALL_UPDATE.
@@ -806,6 +821,10 @@ mod tests {
         assert_eq!(guild.guild_id(), Some(10));
         let call = Stream { stream_key: "call:30:12".into(), ..Default::default() };
         assert_eq!(call.guild_id(), None);
+        assert_eq!(guild.channel_id(), Some(11));
+        assert_eq!(guild.owner_id(), Some(12));
+        assert_eq!(call.channel_id(), Some(30));
+        assert_eq!(call.owner_id(), Some(12));
     }
 
     #[test]

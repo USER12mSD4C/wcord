@@ -276,6 +276,8 @@ pub struct Hitboxes {
     pub voice_deaf: Rect,
     pub voice_screen: Rect,
     pub voice_leave: Rect,
+    /// "Watch" buttons for live streams, by stream key.
+    pub stream_watch: Vec<(String, Rect)>,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -342,7 +344,11 @@ pub struct WcordApp {
     pub playing_audio: Option<String>,
     pub video_player: VideoPlayer,
     pub video: Option<VideoView>,
-    /// Active Go Live stream (signaling only for now).
+    /// Go Live streams known in the current guilds, by stream key.
+    pub streams: HashMap<String, Stream>,
+    /// Stream the user asked to watch.
+    pub watching_stream: Option<String>,
+    /// Stream whose media connection is active.
     pub stream: Option<Stream>,
     /// Decoded video frames from voice/call participants, keyed by user.
     pub voice_video: HashMap<u64, VoiceVideo>,
@@ -485,6 +491,8 @@ impl WcordApp {
             playing_audio: None,
             video_player: VideoPlayer::spawn(waker),
             video: None,
+            streams: HashMap::new(),
+            watching_stream: None,
             stream: None,
             voice_video: HashMap::new(),
             config,
@@ -1096,6 +1104,7 @@ impl WcordApp {
                 self.invalidate_plan(*channel_id, *message_id);
             }
             GatewayEvent::StreamCreate(stream) | GatewayEvent::StreamUpdate(stream) => {
+                self.streams.insert(stream.stream_key.clone(), (**stream).clone());
                 self.stream = Some((**stream).clone());
             }
             GatewayEvent::StreamServerUpdate { stream_key, endpoint, token } => {
@@ -1104,6 +1113,10 @@ impl WcordApp {
                         stream.endpoint = Some(endpoint.clone());
                         stream.token = Some(token.clone());
                     }
+                }
+                if let Some(stream) = self.streams.get_mut(stream_key.as_str()) {
+                    stream.endpoint = Some(endpoint.clone());
+                    stream.token = Some(token.clone());
                 }
                 // Join the stream's media server (the socket that carries its
                 // video tracks) once the gateway hands out endpoint + token.
@@ -1125,7 +1138,11 @@ impl WcordApp {
                 }
             }
             GatewayEvent::StreamDelete { stream_key } => {
-                if self.stream.as_ref().map(|stream| &stream.stream_key) == Some(stream_key) {
+                self.streams.remove(stream_key.as_str());
+                if self.watching_stream.as_deref() == Some(stream_key.as_str()) {
+                    self.watching_stream = None;
+                }
+                if self.stream.as_ref().map(|stream| &stream.stream_key) == Some(&stream_key) {
                     self.stream = None;
                     self.network.stream_disconnect();
                 }

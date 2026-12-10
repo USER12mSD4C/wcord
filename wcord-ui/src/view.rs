@@ -1833,8 +1833,15 @@ impl WcordApp {
                                         break;
                                     }
                                     let dot = Vec2::new(sidebar.x + 50.0, y + VOICE_MEMBER_H / 2.0);
-                                    paint.circle(dot, 8.0, avatar_color(user_id));
-                                    paint.centered_text(dot.x, dot.y - 4.5, &initials, 9.0, [1.0; 4], false);
+                                    let avatar_rect = Rect::new(dot.x - 8.0, dot.y - 8.0, 16.0, 16.0);
+                                    let avatar = self
+                                        .state
+                                        .user(user_id)
+                                        .and_then(|user| crate::media::avatar_url(user, crate::media::AVATAR_SIZE));
+                                    if !self.try_draw_avatar_image(paint, avatar_rect, avatar, 8.0) {
+                                        paint.circle(dot, 8.0, avatar_color(user_id));
+                                        paint.centered_text(dot.x, dot.y - 4.5, &initials, 9.0, [1.0; 4], false);
+                                    }
                                     paint.text_in(
                                         Rect::new(sidebar.x + 64.0, y, row_width - 112.0, VOICE_MEMBER_H),
                                         &name,
@@ -1853,6 +1860,52 @@ impl WcordApp {
                                             self.theme.danger,
                                         );
                                     }
+                                    y += VOICE_MEMBER_H;
+                                    max_y = max_y.max(y);
+                                }
+                                // Live streams running in this channel.
+                                let me = self.state.me.as_ref().map(|user| user.id);
+                                let mut live: Vec<(String, String)> = self
+                                    .streams
+                                    .values()
+                                    .filter(|stream| {
+                                        stream.channel_id() == Some(id) && stream.owner_id() != me
+                                    })
+                                    .map(|stream| {
+                                        let name = stream
+                                            .owner_id()
+                                            .and_then(|owner| self.state.user(owner))
+                                            .map(|user| user.display_name().to_string())
+                                            .unwrap_or_else(|| "someone".into());
+                                        (stream.stream_key.clone(), name)
+                                    })
+                                    .collect();
+                                live.sort();
+                                for (key, name) in live {
+                                    if y + VOICE_MEMBER_H > content_bottom {
+                                        break;
+                                    }
+                                    let chip = Rect::new(sidebar.x + 44.0, y + 2.0, row_width - 60.0, 18.0);
+                                    paint.rounded(chip, 4.0, with_alpha(self.theme.danger, 0.22));
+                                    paint.text_in(
+                                        chip,
+                                        &format!("LIVE - {name}"),
+                                        10.0,
+                                        self.theme.danger,
+                                        false,
+                                        chip.w - 54.0,
+                                    );
+                                    let watch = Rect::new(chip.right() - 50.0, chip.y + 2.0, 46.0, 14.0);
+                                    paint.rounded(watch, 3.0, self.theme.danger);
+                                    paint.centered_text(
+                                        watch.x + watch.w / 2.0,
+                                        watch.y + 1.0,
+                                        "watch",
+                                        9.0,
+                                        [1.0; 4],
+                                        false,
+                                    );
+                                    self.hit.stream_watch.push((key, watch));
                                     y += VOICE_MEMBER_H;
                                     max_y = max_y.max(y);
                                 }
@@ -1969,7 +2022,8 @@ impl WcordApp {
 
         // Leave voice / screen share / mic / deafen / settings.
         let leave = Rect::new(panel.right() - 186.0, panel.y + 14.0, 32.0, 26.0);
-        if self.voice_channel.is_some() {
+        let in_call = self.voice_channel.is_some();
+        if in_call {
             if hovered(mouse, leave) {
                 paint.rounded(leave, 5.0, self.theme.background_hover);
             }
@@ -1999,15 +2053,17 @@ impl WcordApp {
             18.0,
             if self.self_deaf { self.theme.danger } else { self.theme.text_muted },
         );
-        icon(
-            paint,
-            screen,
-            ICON_SCREEN_SHARE,
-            18.0,
-            if self.screen_sharing { self.theme.success } else { self.theme.text_muted },
-        );
+        if in_call {
+            icon(
+                paint,
+                screen,
+                ICON_SCREEN_SHARE,
+                18.0,
+                if self.screen_sharing { self.theme.success } else { self.theme.text_muted },
+            );
+            self.hit.voice_screen = screen;
+        }
         icon(paint, gear, ICON_SETTINGS, 18.0, self.theme.text_muted);
-        self.hit.voice_screen = screen;
         self.hit.voice_mute = mic;
         self.hit.voice_deaf = deaf;
         self.hit.settings_buttons.push(gear);

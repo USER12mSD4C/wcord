@@ -70,6 +70,8 @@ pub enum GatewayCommand {
     StreamCreate { guild_id: Option<Snowflake>, channel_id: Snowflake },
     /// Stop a Go Live stream (op 19).
     StreamDelete { stream_key: String },
+    /// Watch a Go Live stream (op 20).
+    StreamWatch { stream_key: String },
     /// Disconnect the current session and stay idle (a later Start
     /// reconnects). Unlike `Shutdown` this keeps the gateway thread alive.
     Stop,
@@ -197,7 +199,9 @@ pub fn run_gateway(
                 }
                 Ok(GatewayCommand::Presence { .. }) => continue,
                 Ok(GatewayCommand::VoiceState { .. }) => continue,
-                Ok(GatewayCommand::StreamCreate { .. }) | Ok(GatewayCommand::StreamDelete { .. }) => continue,
+                Ok(GatewayCommand::StreamCreate { .. })
+                | Ok(GatewayCommand::StreamDelete { .. })
+                | Ok(GatewayCommand::StreamWatch { .. }) => continue,
                 Ok(GatewayCommand::Stop) => continue,
                 Ok(GatewayCommand::Shutdown) => return,
                 Err(_) => return,
@@ -326,7 +330,9 @@ fn sleep_interruptible(
                 }
             }
             Ok(GatewayCommand::VoiceState { .. }) => {}
-            Ok(GatewayCommand::StreamCreate { .. }) | Ok(GatewayCommand::StreamDelete { .. }) => {}
+            Ok(GatewayCommand::StreamCreate { .. })
+            | Ok(GatewayCommand::StreamDelete { .. })
+            | Ok(GatewayCommand::StreamWatch { .. }) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 *session = None;
@@ -499,6 +505,9 @@ fn run_socket(
                 }
                 Ok(GatewayCommand::StreamDelete { stream_key }) => {
                     let _ = send_json(socket, &json!({ "op": 19, "d": { "stream_key": stream_key } }));
+                }
+                Ok(GatewayCommand::StreamWatch { stream_key }) => {
+                    let _ = send_json(socket, &json!({ "op": 20, "d": { "stream_key": stream_key } }));
                 }
                 Ok(GatewayCommand::VoiceState { guild_id, channel_id, self_mute, self_deaf }) => {
                     let d = json!({

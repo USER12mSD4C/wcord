@@ -793,6 +793,14 @@ impl WcordApp {
             }
             return;
         }
+        if let Some((key, _)) = self.hit.stream_watch.iter().find(|(_, rect)| rect.contains(position)) {
+            let key = key.clone();
+            self.network.stream_watch(key.clone());
+            self.watching_stream = Some(key);
+            self.toast_text("joining stream...");
+            self.dirty = true;
+            return;
+        }
         if self.hit.voice_leave.contains(position) {
             self.leave_voice();
             return;
