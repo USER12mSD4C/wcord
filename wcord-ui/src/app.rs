@@ -411,6 +411,8 @@ pub struct Hitboxes {
     pub server_settings_rows: Vec<(ServerSettingsAction, Rect)>,
     pub server_name_input: Rect,
     pub server_channel_input: Rect,
+    pub quick_panel: Rect,
+    pub quick_rows: Vec<(usize, Rect)>,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -538,6 +540,11 @@ pub struct WcordApp {
     pub context_menu: Option<ContextMenu>,
     /// Server settings for a guild, when open.
     pub server_settings: Option<ServerSettings>,
+    /// Quick switcher (Ctrl+K): a filtered jump list of channels.
+    pub quick_open: bool,
+    pub quick: crate::widgets::TextInput,
+    pub quick_results: Vec<(Snowflake, String)>,
+    pub quick_selected: usize,
     /// Last drawn canvas size, used to size the screen capture.
     pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
@@ -694,6 +701,10 @@ impl WcordApp {
             screen_picker: None,
             context_menu: None,
             server_settings: None,
+            quick_open: false,
+            quick: crate::widgets::TextInput::default(),
+            quick_results: Vec::new(),
+            quick_selected: 0,
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,
@@ -2129,6 +2140,70 @@ impl WcordApp {
             Pending::Pin { channel_id, message_id },
             RestRequest::UnpinMessage { channel_id, message_id },
         );
+    }
+
+    /// Open the quick switcher (Ctrl+K).
+    pub fn open_quick_switcher(&mut self) {
+        self.quick_open = true;
+        self.quick.clear();
+        self.quick_selected = 0;
+        self.refresh_quick_switcher();
+        self.dirty = true;
+    }
+
+    pub fn close_quick_switcher(&mut self) {
+        self.quick_open = false;
+        self.dirty = true;
+    }
+
+    /// Rebuild the jump list: guild channels, then DMs, filtered by input.
+    pub fn refresh_quick_switcher(&mut self) {
+        let query = self.quick.text.to_lowercase();
+        let mut results: Vec<(Snowflake, String)> = Vec::new();
+        for guild_id in &self.state.guild_order {
+            let guild = self.state.guilds.get(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+            for channel_id in self.state.guild_channels(*guild_id) {
+                let Some(channel) = self.state.channel(channel_id) else { continue };
+                if channel.kind == 4 {
+                    continue;
+                }
+                let name = channel.name.clone().unwrap_or_default();
+                results.push((channel_id, format!("#{name} - {guild}")));
+            }
+        }
+        for channel in self.state.channels.values() {
+            if channel.is_dm() {
+                let name = channel.display_name(self.state.me.as_ref());
+                results.push((channel.id, format!("@ {name}")));
+            }
+        }
+        if !query.is_empty() {
+            results.retain(|(_, label)| label.to_lowercase().contains(&query));
+        }
+        results.truncate(12);
+        self.quick_results = results;
+        self.quick_selected = self.quick_selected.min(self.quick_results.len().saturating_sub(1));
+    }
+
+    pub fn move_quick_selection(&mut self, delta: isize) {
+        if self.quick_results.is_empty() {
+            return;
+        }
+        let len = self.quick_results.len() as isize;
+        self.quick_selected = ((self.quick_selected as isize + delta).rem_euclid(len)) as usize;
+        self.dirty = true;
+    }
+
+    /// Jump to the channel at `index` and close the switcher.
+    pub fn quick_choose(&mut self, index: usize) {
+        let Some((channel_id, _)) = self.quick_results.get(index).cloned() else { return };
+        let dm = self.state.channel(channel_id).map(|channel| channel.is_dm()).unwrap_or(false);
+        self.quick_open = false;
+        if dm {
+            self.active_guild = None;
+            self.friends_open = false;
+        }
+        self.select_channel(channel_id);
     }
 
     /// Open server settings for a guild.

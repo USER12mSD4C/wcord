@@ -219,6 +219,13 @@ impl WcordApp {
                             self.open_search();
                         }
                     }
+                    "k" => {
+                        if self.quick_open {
+                            self.close_quick_switcher();
+                        } else if self.screen == Screen::Main {
+                            self.open_quick_switcher();
+                        }
+                    }
                     "," => {
                         self.search_open = false;
                         self.screen = match self.screen {
@@ -279,6 +286,37 @@ impl WcordApp {
                     if let Some(text) = &key.text {
                         if !text.chars().any(|c| c.is_control()) {
                             if let Some(panel) = &mut self.add_server { panel.invite.insert(text); }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
+        if self.quick_open {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.close_quick_switcher(),
+                Key::Named(NamedKey::Enter) => self.quick_choose(self.quick_selected),
+                Key::Named(NamedKey::ArrowDown) => self.move_quick_selection(1),
+                Key::Named(NamedKey::ArrowUp) => self.move_quick_selection(-1),
+                Key::Named(NamedKey::Backspace) => {
+                    self.quick.backspace();
+                    self.refresh_quick_switcher();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.quick.delete();
+                    self.refresh_quick_switcher();
+                }
+                Key::Named(NamedKey::ArrowLeft) => self.quick.left(),
+                Key::Named(NamedKey::ArrowRight) => self.quick.right(),
+                Key::Named(NamedKey::Home) => self.quick.home(),
+                Key::Named(NamedKey::End) => self.quick.end(),
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            self.quick.insert(text);
+                            self.refresh_quick_switcher();
                         }
                     }
                 }
@@ -666,6 +704,16 @@ impl WcordApp {
                 // A click on the panel background drops input focus.
                 settings.name_focused = false;
                 settings.channel_focused = false;
+            }
+            return;
+        }
+        if self.quick_open {
+            if let Some((index, _)) =
+                self.hit.quick_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                self.quick_choose(index);
+            } else if !self.hit.quick_panel.contains(position) {
+                self.close_quick_switcher();
             }
             return;
         }
@@ -1734,6 +1782,26 @@ mod tests {
                 "settings tab is missing a device row"
             );
         }
+    }
+
+    #[test]
+    fn the_quick_switcher_filters_and_jumps() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        app.open_quick_switcher();
+        assert!(app.quick_open);
+        // The seeded guild channel is listed.
+        assert!(app.quick_results.iter().any(|(id, label)| *id == 11 && label.contains("general")));
+        // Filtering narrows the list.
+        app.quick.insert("general");
+        app.refresh_quick_switcher();
+        assert!(app.quick_results.iter().all(|(_, label)| label.to_lowercase().contains("general")));
+        app.draw(&mut canvas);
+        let (index, row) = app.hit.quick_rows.first().cloned().expect("quick row");
+        app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        assert!(!app.quick_open);
+        assert_eq!(app.active_channel, Some(app.quick_results.get(index).map(|(id, _)| *id).unwrap_or(11)));
     }
 
     #[test]

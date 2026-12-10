@@ -775,7 +775,14 @@ impl WcordApp {
         match self.screen {
             Screen::Login => self.draw_login(&mut paint, screen),
             Screen::Main => {
-                if self.server_settings.is_some() {
+                if self.quick_open {
+                    paint.text_enabled = false;
+                    self.draw_main(&mut paint, screen);
+                    paint.text_enabled = true;
+                    paint.layer = 1.0;
+                    self.draw_quick_switcher(&mut paint, screen);
+                    paint.layer = 0.0;
+                } else if self.server_settings.is_some() {
                     // Text is drawn in a separate pass by yhandi; suppress the
                     // background's text so it cannot bleed over the panel.
                     paint.text_enabled = false;
@@ -917,7 +924,7 @@ impl WcordApp {
         if hovered(self.mouse, close) {
             paint.rounded(close, 5.0, self.theme.background_hover);
         }
-        paint.centered_text(close.x + close.w / 2.0, close.y + 4.0, "x", 13.0, self.theme.text_normal, false);
+        icon(paint, close, ICON_CLOSE, 13.0, self.theme.text_normal);
         self.hit.gif_close = close;
 
         // Trending / Saved tabs.
@@ -1019,7 +1026,7 @@ impl WcordApp {
         if hovered(self.mouse, close) {
             paint.rounded(close, 5.0, self.theme.background_hover);
         }
-        paint.centered_text(close.x + close.w / 2.0, close.y + 5.0, "x", 14.0, self.theme.text_normal, false);
+        icon(paint, close, ICON_CLOSE, 14.0, self.theme.text_normal);
         self.hit.add_server_close = close;
 
         // Invite / Discover tabs.
@@ -2320,6 +2327,46 @@ impl WcordApp {
         self.hit.pins_panel = panel;
     }
 
+    /// Quick switcher: a floating jump list with a filter field.
+    fn draw_quick_switcher(&mut self, paint: &mut Paint, screen: Rect) {
+        if !self.quick_open {
+            return;
+        }
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.45]);
+        let width = (screen.w * 0.42).clamp(320.0, 560.0);
+        let rows = self.quick_results.len() as f32;
+        let height = 60.0 + rows * 30.0;
+        let panel = Rect::new((screen.w - width) / 2.0, 80.0, width, height);
+        self.hit.quick_panel = panel;
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        let input = Rect::new(panel.x + 12.0, panel.y + 12.0, panel.w - 24.0, 34.0);
+        paint.rounded(input, 6.0, self.theme.background_input);
+        paint.bordered(input, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.accent, 0.6));
+        if self.quick.text.is_empty() {
+            paint.text_in(input, "Where would you like to go?", 13.0, with_alpha(self.theme.text_muted, 0.8), false, input.w - 16.0);
+        } else {
+            paint.text_in(input, &self.quick.text, 13.0, self.theme.text_normal, false, input.w - 16.0);
+        }
+        self.hit.quick_rows.clear();
+        let mut y = input.bottom() + 6.0;
+        for (index, (_, label)) in self.quick_results.clone().iter().enumerate() {
+            let row = Rect::new(panel.x + 8.0, y, panel.w - 16.0, 28.0);
+            if index == self.quick_selected {
+                paint.rounded(row, 5.0, with_alpha(self.theme.accent, 0.3));
+            } else if hovered(self.mouse, row) {
+                paint.rounded(row, 5.0, self.theme.background_hover);
+            }
+            let color = if index == self.quick_selected { self.theme.text_bright } else { self.theme.text_normal };
+            paint.text_in(Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h), label, 12.0, color, false, row.w - 20.0);
+            self.hit.quick_rows.push((index, row));
+            y += 30.0;
+        }
+        if self.quick_results.is_empty() {
+            paint.text_top(panel.x + 18.0, y + 4.0, "Nothing matches.", 12.0, self.theme.text_muted, false);
+        }
+    }
+
     /// Server settings overlay: overview, channels and invites.
     fn draw_server_settings(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(settings) = self.server_settings.clone() else { return };
@@ -3144,7 +3191,7 @@ impl WcordApp {
                         inner_width - 30.0,
                     );
                     let remove = Rect::new(composer.right() - 30.0, y, 18.0, 16.0);
-                    paint.centered_text(remove.x + 9.0, remove.y + 2.0, "x", 11.0, self.theme.danger, false);
+                    icon(paint, remove, ICON_CLOSE, 11.0, self.theme.danger);
                     self.hit.attachment_remove.push((index, remove));
                     y += 18.0;
                 }
@@ -3418,7 +3465,7 @@ impl WcordApp {
         if hovered(self.mouse, close) {
             paint.rounded(close, 5.0, self.theme.background_hover);
         }
-        paint.centered_text(close.x + close.w / 2.0, close.y + 4.0, "x", 13.0, self.theme.text_normal, false);
+        icon(paint, close, ICON_CLOSE, 13.0, self.theme.text_normal);
         self.hit.profile_close = close;
         paint.rect(
             Rect::new(area.x, area.y + HEADER_H - 1.0, area.w, 1.0),
@@ -3685,7 +3732,7 @@ impl WcordApp {
         if hovered(self.mouse, close) {
             paint.rounded(close, 6.0, self.theme.background_hover);
         }
-        paint.centered_text(close.x + close.w / 2.0, close.y + 6.0, "x", 15.0, self.theme.text_normal, false);
+        icon(paint, close, ICON_CLOSE, 15.0, self.theme.text_normal);
         self.hit.settings_close = close;
 
         let tabs = [
