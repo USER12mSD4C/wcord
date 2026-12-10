@@ -550,6 +550,18 @@ pub struct Stream {
     pub token: Option<String>,
 }
 
+impl Stream {
+    /// The guild this stream belongs to, parsed from the stream key
+    /// (`guild:<guild>:<channel>:<owner>`; call streams have no guild).
+    pub fn guild_id(&self) -> Option<Snowflake> {
+        let mut parts = self.stream_key.split(':');
+        match parts.next() {
+            Some("guild") => parts.next().and_then(|id| id.parse().ok()),
+            _ => None,
+        }
+    }
+}
+
 /// A private (DM) voice call, from CALL_CREATE / CALL_UPDATE.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Call {
@@ -784,6 +796,14 @@ mod tests {
     fn snowflake_is_parsed_from_string() {
         let user: User = serde_json::from_str(r#"{"id":"123456789012345678","username":"a"}"#).unwrap();
         assert_eq!(user.id, 123456789012345678);
+    }
+
+    #[test]
+    fn stream_guild_comes_from_the_stream_key() {
+        let guild = Stream { stream_key: "guild:10:11:12".into(), ..Default::default() };
+        assert_eq!(guild.guild_id(), Some(10));
+        let call = Stream { stream_key: "call:30:12".into(), ..Default::default() };
+        assert_eq!(call.guild_id(), None);
     }
 
     #[test]

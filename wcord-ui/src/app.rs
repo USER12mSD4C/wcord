@@ -1071,10 +1071,25 @@ impl WcordApp {
                         stream.token = Some(token.clone());
                     }
                 }
+                // Join the stream's media server (the socket that carries its
+                // video tracks) once the gateway hands out endpoint + token.
+                let channel = self
+                    .stream
+                    .as_ref()
+                    .and_then(|stream| stream.rtc_channel_id)
+                    .or(self.voice_channel);
+                if let (Some(channel), Some(session), Some(me)) =
+                    (channel, self.voice_session_id.clone(), self.state.me.clone())
+                {
+                    let guild = self.stream.as_ref().and_then(|stream| stream.guild_id());
+                    self.network
+                        .stream_connect(stream_key.clone(), guild, channel, me.id, &session, &endpoint, &token);
+                }
             }
             GatewayEvent::StreamDelete { stream_key } => {
                 if self.stream.as_ref().map(|stream| &stream.stream_key) == Some(stream_key) {
                     self.stream = None;
+                    self.network.stream_disconnect();
                 }
             }
             GatewayEvent::CallCreate(call) | GatewayEvent::CallUpdate(call) => {

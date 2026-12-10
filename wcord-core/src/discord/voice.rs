@@ -48,6 +48,17 @@ pub enum VoiceCommand {
         /// Voice token from `VOICE_SERVER_UPDATE`.
         token: String,
     },
+    /// Join a Go Live stream's media connection (viewer or broadcaster).
+    /// The stream server comes from `STREAM_SERVER_UPDATE`.
+    StreamConnect {
+        stream_key: String,
+        guild_id: Option<Snowflake>,
+        channel_id: Snowflake,
+        user_id: Snowflake,
+        session_id: String,
+        endpoint: String,
+        token: String,
+    },
     /// Mute or unmute the microphone.
     SetMute { muted: bool },
     /// Leave the current connection.
@@ -91,7 +102,44 @@ pub fn run_voice(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, w
             waker();
         };
         emit(VoiceEvent::Connecting);
-        match voice_session(&commands, &emit, guild_id, channel_id, user_id, &session_id, &endpoint, &token) {
+        match voice_session(&commands, &emit, guild_id, channel_id, user_id, &session_id, &endpoint, &token, None) {
+            SessionEnd::Disconnected => emit(VoiceEvent::Disconnected),
+            SessionEnd::Error(error) => emit(VoiceEvent::Error(error)),
+            SessionEnd::Stopped => return,
+        }
+    }
+}
+
+/// Stream media worker: one connection per Go Live stream. Uses the same
+/// RTC session code as voice, but identifies with video stream parameters and
+/// never opens the microphone.
+pub fn run_stream(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, waker: Waker) {
+    while let Ok(command) = commands.recv() {
+        let VoiceCommand::StreamConnect { guild_id, channel_id, user_id, session_id, endpoint, token, .. } = command else {
+            if matches!(command, VoiceCommand::Stop) {
+                return;
+            }
+            continue;
+        };
+        let emit = |event: VoiceEvent| {
+            let _ = events.send(event);
+            waker();
+        };
+        emit(VoiceEvent::Connecting);
+        // The official client asks for one screen track (rid "100"); the
+        // server assigns its SSRC in the session description.
+        let streams = json!([{ "type": "screen", "rid": "100", "quality": 100 }]);
+        match voice_session(
+            &commands,
+            &emit,
+            guild_id,
+            Some(channel_id),
+            user_id,
+            &session_id,
+            &endpoint,
+            &token,
+            Some(streams),
+        ) {
             SessionEnd::Disconnected => emit(VoiceEvent::Disconnected),
             SessionEnd::Error(error) => emit(VoiceEvent::Error(error)),
             SessionEnd::Stopped => return,
@@ -109,6 +157,7 @@ fn voice_session(
     session_id: &str,
     endpoint: &str,
     token: &str,
+    streams: Option<Value>,
 ) -> SessionEnd {
     let url = voice_ws_url(endpoint);
     let mut socket = match connect_socket(&url) {
@@ -153,7 +202,7 @@ fn voice_session(
                 Ok(VoiceCommand::SetMute { muted: muted_now }) => {
                     muted.store(muted_now, std::sync::atomic::Ordering::Relaxed);
                 }
-                Ok(VoiceCommand::Connect { .. }) => {}
+                Ok(VoiceCommand::Connect { .. }) | Ok(VoiceCommand::StreamConnect { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return SessionEnd::Stopped,
             }
@@ -188,19 +237,20 @@ fn voice_session(
                         let interval = d.get("heartbeat_interval").and_then(|v| v.as_u64()).unwrap_or(41_250).max(1_000);
                         heartbeat_interval = Some(Duration::from_millis(interval));
                         next_heartbeat = Instant::now() + Duration::from_millis(interval);
-                        let identify = json!({
-                            "op": 0,
-                            "d": {
-                                // DM calls identify by channel id instead.
-                                "server_id": guild_id.or(channel_id).map(|id| id.to_string()),
-                                "channel_id": channel_id.map(|id| id.to_string()),
-                                "user_id": user_id.to_string(),
-                                "session_id": session_id,
-                                "token": token,
-                                "max_dave_protocol_version": 1,
-                                "video": false,
-                            }
+                        let mut data = json!({
+                            // DM calls identify by channel id instead.
+                            "server_id": guild_id.or(channel_id).map(|id| id.to_string()),
+                            "channel_id": channel_id.map(|id| id.to_string()),
+                            "user_id": user_id.to_string(),
+                            "session_id": session_id,
+                            "token": token,
+                            "max_dave_protocol_version": 1,
+                            "video": streams.is_some(),
                         });
+                        if let Some(streams) = streams.clone() {
+                            data["streams"] = streams;
+                        }
+                        let identify = json!({ "op": 0, "d": data });
                         if let Err(error) = send_json(&mut socket, &identify) {
                             return SessionEnd::Error(error);
                         }
@@ -300,18 +350,20 @@ fn voice_session(
                             }
                         }
                         sink = AudioSink::new();
-                        // Announce that we speak, then start the microphone.
-                        let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }));
-                        if let (Some(socket_udp), Some(server)) = (udp.as_ref(), server_addr) {
-                            if let Ok(send_socket) = socket_udp.try_clone() {
-                                _microphone = MicSender::start(
-                                    send_socket,
-                                    server,
-                                    key_bytes,
-                                    ssrc,
-                                    muted.clone(),
-                                    dave.clone(),
-                                );
+                        if streams.is_none() {
+                            // Announce that we speak, then start the microphone.
+                            let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }));
+                            if let (Some(socket_udp), Some(server)) = (udp.as_ref(), server_addr) {
+                                if let Ok(send_socket) = socket_udp.try_clone() {
+                                    _microphone = MicSender::start(
+                                        send_socket,
+                                        server,
+                                        key_bytes,
+                                        ssrc,
+                                        muted.clone(),
+                                        dave.clone(),
+                                    );
+                                }
                             }
                         }
                         emit(VoiceEvent::Connected { ssrc });
@@ -1038,9 +1090,9 @@ mod tests {
         network.shutdown();
     }
 
-    /// Full handshake against a mock voice gateway and UDP socket.
-    #[test]
-    fn voice_handshake_against_mock_server() {
+    /// Full handshake against a mock voice gateway and UDP socket. With
+    /// `streams` set it runs as a Go Live media connection instead of voice.
+    fn mock_handshake(streams: Option<Value>) {
         // UDP: discovery reply, then one audio packet.
         let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
         let udp_port = udp_server.local_addr().unwrap().port();
@@ -1069,6 +1121,7 @@ mod tests {
         // Voice websocket.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let ws_port = listener.local_addr().unwrap().port();
+        let streams_for_ws = streams.clone();
         let ws_thread = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1088,6 +1141,16 @@ mod tests {
             assert_eq!(identify["d"]["server_id"], "10");
             assert_eq!(identify["d"]["session_id"], "sess");
             assert_eq!(identify["d"]["token"], "vtoken");
+            match &streams_for_ws {
+                Some(expected) => {
+                    assert_eq!(&identify["d"]["streams"], expected);
+                    assert_eq!(identify["d"]["video"], true);
+                }
+                None => {
+                    assert!(identify["d"].get("streams").is_none());
+                    assert_eq!(identify["d"]["video"], false);
+                }
+            }
             send(
                 &mut ws,
                 json!({ "op": 2, "d": { "ssrc": 42, "ip": "127.0.0.1", "port": udp_port, "modes": ["aead_aes256_gcm_rtpsize"] } }),
@@ -1099,18 +1162,25 @@ mod tests {
                 &mut ws,
                 json!({ "op": 4, "d": { "mode": "aead_aes256_gcm_rtpsize", "secret_key": secret.to_vec() } }),
             );
-            // Sit until the client disconnects.
+            // Sit until the client disconnects, recording what it sent.
+            let mut ops = Vec::new();
             loop {
                 match ws.read() {
+                    Ok(WsMessage::Text(text)) => {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        ops.push(value["op"].as_u64().unwrap_or(0));
+                    }
                     Ok(WsMessage::Close(_)) | Err(_) => break,
                     Ok(_) => {}
                 }
             }
+            ops
         });
 
         let (command_tx, commands) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let events_for_client = event_tx.clone();
+        let streams_for_client = streams.clone();
         let client = std::thread::spawn(move || {
             let emit = move |event: VoiceEvent| {
                 let _ = events_for_client.send(event);
@@ -1124,6 +1194,7 @@ mod tests {
                 "sess",
                 &format!("ws://127.0.0.1:{ws_port}"),
                 "vtoken",
+                streams_for_client,
             )
         });
 
@@ -1146,7 +1217,22 @@ mod tests {
         let _ = command_tx.send(VoiceCommand::Disconnect);
         let end = client.join().unwrap();
         assert!(matches!(end, SessionEnd::Disconnected), "unexpected end");
-        let _ = ws_thread.join();
+        let ops = ws_thread.join().unwrap();
         let _ = udp_thread.join();
+        if streams.is_some() {
+            assert!(!ops.contains(&5), "a stream connection must not open the microphone");
+        } else {
+            assert!(ops.contains(&5), "voice announces its speaking SSRC");
+        }
+    }
+
+    #[test]
+    fn voice_handshake_against_mock_server() {
+        mock_handshake(None);
+    }
+
+    #[test]
+    fn stream_handshake_identifies_with_video_parameters() {
+        mock_handshake(Some(json!([{ "type": "screen", "rid": "100", "quality": 100 }])));
     }
 }

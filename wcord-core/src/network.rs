@@ -31,6 +31,7 @@ pub struct Network {
     qr_tx: Sender<QrCommand>,
     auth_tx: Sender<LoginCommand>,
     voice_tx: Sender<VoiceCommand>,
+    stream_tx: Sender<VoiceCommand>,
     gateway_rx: Receiver<GatewayEvent>,
     rest_rx: Receiver<RestEvent>,
     qr_rx: Receiver<QrEvent>,
@@ -51,6 +52,8 @@ impl Network {
         let (auth_events, auth_rx) = mpsc::channel();
         let (voice_tx, voice_cmds) = mpsc::channel();
         let (voice_events, voice_rx) = mpsc::channel();
+        let (stream_tx, stream_cmds) = mpsc::channel();
+        let stream_events = voice_events.clone();
 
         let waker_gw = waker.clone();
         let gateway_handle = std::thread::Builder::new()
@@ -84,18 +87,25 @@ impl Network {
             .spawn(move || voice::run_voice(voice_cmds, voice_events, waker_voice))
             .expect("spawn voice thread");
 
+        let waker_stream = waker.clone();
+        let stream_handle = std::thread::Builder::new()
+            .name("wcord-stream".into())
+            .spawn(move || voice::run_stream(stream_cmds, stream_events, waker_stream))
+            .expect("spawn stream thread");
+
         Self {
             gateway_tx,
             rest_tx,
             qr_tx,
             auth_tx,
             voice_tx,
+            stream_tx,
             gateway_rx,
             rest_rx,
             qr_rx,
             auth_rx,
             voice_rx,
-            handles: vec![gateway_handle, rest_handle, qr_handle, auth_handle, voice_handle],
+            handles: vec![gateway_handle, rest_handle, qr_handle, auth_handle, voice_handle, stream_handle],
         }
     }
 
@@ -175,6 +185,34 @@ impl Network {
     /// Stop a Go Live stream (gateway op 19).
     pub fn stream_delete(&self, stream_key: String) {
         let _ = self.gateway_tx.send(crate::discord::gateway::GatewayCommand::StreamDelete { stream_key });
+    }
+
+    /// Join a Go Live stream's media server after `STREAM_SERVER_UPDATE`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_connect(
+        &self,
+        stream_key: String,
+        guild_id: Option<u64>,
+        channel_id: u64,
+        user_id: u64,
+        session_id: &str,
+        endpoint: &str,
+        token: &str,
+    ) {
+        let _ = self.stream_tx.send(VoiceCommand::StreamConnect {
+            stream_key,
+            guild_id,
+            channel_id,
+            user_id,
+            session_id: session_id.to_string(),
+            endpoint: endpoint.to_string(),
+            token: token.to_string(),
+        });
+    }
+
+    /// Leave the Go Live stream's media server.
+    pub fn stream_disconnect(&self) {
+        let _ = self.stream_tx.send(VoiceCommand::Disconnect);
     }
 
     pub fn voice_disconnect(&self) {
