@@ -1,8 +1,8 @@
 # wcord
 
-A native Discord client written in Rust on top of [yhandi](../yhandi) - the
-immediate-mode UI engine in `~/Projects/yhandi` - with a focus on **speed and
-low memory**.
+A native Discord client written in Rust on top of
+[yhandi](https://github.com/USER12mSD4C/yhandi) - an immediate-mode UI engine -
+with a focus on **speed and low memory**.
 
 No Electron, no browser, no JavaScript runtime, no async runtime. One UI
 thread, one gateway thread, one REST thread, one image thread.
