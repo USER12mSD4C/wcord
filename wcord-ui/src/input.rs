@@ -793,6 +793,10 @@ impl WcordApp {
             }
             return;
         }
+        if self.hit.voice_screen.contains(position) {
+            self.toggle_screen_share();
+            return;
+        }
         if self.hit.voice_mute.contains(position) {
             self.toggle_mute();
             return;

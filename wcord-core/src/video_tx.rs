@@ -1,0 +1,227 @@
+//! Outgoing video: screen capture, H264 encoding and NAL extraction.
+//!
+//! Capture and encoding run in an `ffmpeg` child process (x11grab or any
+//! other input); its Annex-B H264 output is split into NAL units here and
+//! handed to the RTP payloader in [`crate::rtp_video`].
+
+use std::collections::VecDeque;
+use std::io::Read;
+use std::process::{Child, ChildStdout, Command, Stdio};
+
+/// The 3-byte Annex-B start code `00 00 01` (a 4-byte code is the same with
+/// one extra leading zero).
+fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
+    let mut index = from;
+    while index + 3 <= data.len() {
+        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Incremental Annex-B splitter: feed arbitrary byte chunks, get complete
+/// NAL units (without start codes) back.
+#[derive(Default)]
+pub struct AnnexBSplitter {
+    buffer: Vec<u8>,
+}
+
+impl AnnexBSplitter {
+    pub fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        self.buffer.extend_from_slice(data);
+        let mut units = Vec::new();
+        loop {
+            let Some(start) = find_start_code(&self.buffer, 0) else { break };
+            let body = start + 3;
+            let Some(next) = find_start_code(&self.buffer, body) else { break };
+            // Trailing zero bytes belong to the next start code.
+            let mut end = next;
+            while end > body && self.buffer[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > body {
+                units.push(self.buffer[body..end].to_vec());
+            }
+            self.buffer.drain(..next);
+        }
+        units
+    }
+
+    /// The last NAL unit when the stream ends without a following start code.
+    pub fn flush(&mut self) -> Option<Vec<u8>> {
+        let start = find_start_code(&self.buffer, 0)?;
+        let mut end = self.buffer.len();
+        while end > start + 3 && self.buffer[end - 1] == 0 {
+            end -= 1;
+        }
+        let unit = (end > start + 3).then(|| self.buffer[start + 3..end].to_vec());
+        self.buffer.clear();
+        unit
+    }
+}
+
+/// An ffmpeg process encoding H264 (Annex-B) to stdout.
+pub struct H264Encoder {
+    child: Child,
+    stdout: ChildStdout,
+    splitter: AnnexBSplitter,
+    pending: VecDeque<Vec<u8>>,
+}
+
+impl H264Encoder {
+    /// Spawn ffmpeg with `input` arguments (for example [`x11_input`]).
+    /// `fps` sets the keyframe interval to two seconds.
+    pub fn spawn(input: &[String], fps: u32) -> Result<Self, String> {
+        let gop = (fps.max(1) * 2).to_string();
+        let mut command = Command::new("ffmpeg");
+        command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        command.args(input);
+        command.args([
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-profile:v",
+            "baseline",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            &gop,
+            "-keyint_min",
+            &gop,
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-f",
+            "h264",
+            "pipe:1",
+        ]);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("ffmpeg: {error}"))?;
+        let stdout = child.stdout.take().ok_or("ffmpeg: no stdout")?;
+        Ok(Self { child, stdout, splitter: AnnexBSplitter::default(), pending: VecDeque::new() })
+    }
+
+    /// The next complete NAL unit, blocking until the encoder produces one.
+    pub fn next_nal(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(unit) = self.pending.pop_front() {
+                return Some(unit);
+            }
+            let mut chunk = [0u8; 8192];
+            match self.stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => {
+                    self.pending.extend(self.splitter.flush());
+                    return self.pending.pop_front();
+                }
+                Ok(len) => self.pending.extend(self.splitter.push(&chunk[..len])),
+            }
+        }
+    }
+}
+
+impl Drop for H264Encoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// ffmpeg input arguments capturing an X11 screen.
+pub fn x11_input(display: &str, size: (u32, u32), fps: u32) -> Vec<String> {
+    [
+        "-f",
+        "x11grab",
+        "-framerate",
+        &fps.to_string(),
+        "-video_size",
+        &format!("{}x{}", size.0, size.1),
+        "-i",
+        &format!("{display}+0,0"),
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtp_video::{H264Depacketizer, H264Payloader};
+
+    #[test]
+    fn splitter_handles_chunked_annex_b() {
+        let stream = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5];
+        let mut splitter = AnnexBSplitter::default();
+        let mut units = Vec::new();
+        // Feed one byte at a time: start codes span chunks.
+        for byte in stream {
+            units.extend(splitter.push(&[byte]));
+        }
+        units.extend(splitter.flush());
+        assert_eq!(units, vec![vec![0x67, 1, 2], vec![0x68, 3], vec![0x65, 4, 5]]);
+    }
+
+    #[test]
+    fn splitter_keeps_an_incomplete_unit_buffered() {
+        let mut splitter = AnnexBSplitter::default();
+        assert!(splitter.push(&[0, 0, 1, 0x41, 9]).is_empty());
+        assert_eq!(splitter.flush(), Some(vec![0x41, 9]));
+    }
+
+    #[test]
+    fn x11_input_has_capture_arguments() {
+        let args = x11_input(":1", (1280, 720), 30);
+        assert_eq!(args[0..2], ["-f".to_string(), "x11grab".to_string()]);
+        assert!(args.contains(&"1280x720".to_string()));
+        assert!(args.contains(&":1+0,0".to_string()));
+        assert!(args.contains(&"30".to_string()));
+    }
+
+    #[test]
+    fn splitter_output_feeds_the_rtp_payloader() {
+        let stream = [0, 0, 1, 0x41, 1, 2, 3];
+        let mut splitter = AnnexBSplitter::default();
+        let mut units = splitter.push(&stream);
+        units.extend(splitter.flush());
+        assert_eq!(units.len(), 1);
+        let payloads = H264Payloader.push(&units[0], 1200);
+        let mut depacketizer = H264Depacketizer::default();
+        let mut out = None;
+        let last = payloads.len() - 1;
+        for (index, payload) in payloads.iter().enumerate() {
+            out = depacketizer.push(payload, index == last);
+        }
+        assert_eq!(out, Some(vec![0, 0, 0, 1, 0x41, 1, 2, 3]));
+    }
+
+    /// Needs the ffmpeg binary with libx264; generates a test pattern so no
+    /// display is required.
+    #[test]
+    fn encoder_produces_sps_and_an_idr() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let input: Vec<String> = ["-f", "lavfi", "-i", "testsrc=size=160x120:rate=15:duration=1"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let mut encoder = H264Encoder::spawn(&input, 15).expect("encoder");
+        let mut units = Vec::new();
+        while let Some(unit) = encoder.next_nal() {
+            units.push(unit);
+        }
+        assert!(units.iter().any(|unit| unit[0] & 0x1F == 7), "SPS");
+        assert!(units.iter().any(|unit| unit[0] & 0x1F == 5), "IDR");
+    }
+}

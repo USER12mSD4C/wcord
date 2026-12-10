@@ -114,6 +114,69 @@ impl H264Depacketizer {
     }
 }
 
+/// VP8 packetizer: splits an encoded frame into RTP payloads with the
+/// minimal payload descriptor (S on the first packet, no extensions).
+#[derive(Default)]
+pub struct Vp8Payloader;
+
+impl Vp8Payloader {
+    /// Packetize one VP8 frame. `max` is the largest RTP payload to emit.
+    pub fn push(&mut self, frame: &[u8], max: usize) -> Vec<Vec<u8>> {
+        let chunk = max.saturating_sub(1).max(1);
+        let mut out = Vec::new();
+        for (index, part) in frame.chunks(chunk).enumerate() {
+            let mut payload = Vec::with_capacity(part.len() + 1);
+            payload.push(if index == 0 { 0x10 } else { 0x00 });
+            payload.extend_from_slice(part);
+            out.push(payload);
+        }
+        out
+    }
+}
+
+/// H264 packetizer: single NAL units when they fit, FU-A fragments otherwise
+/// (RFC 6184). Input may be Annex-B (a start code is stripped).
+#[derive(Default)]
+pub struct H264Payloader;
+
+impl H264Payloader {
+    /// Packetize one NAL unit. `max` is the largest RTP payload to emit.
+    pub fn push(&mut self, nal: &[u8], max: usize) -> Vec<Vec<u8>> {
+        let nal = nal.strip_prefix(&START_CODE[..]).unwrap_or(nal);
+        let nal = nal.strip_prefix(&START_CODE[1..]).unwrap_or(nal);
+        if nal.is_empty() {
+            return Vec::new();
+        }
+        if nal.len() <= max {
+            return vec![nal.to_vec()];
+        }
+        let header = nal[0];
+        let indicator = (header & 0xE0) | 28;
+        let body = &nal[1..];
+        let chunk = max.saturating_sub(2).max(1);
+        let parts: Vec<&[u8]> = body.chunks(chunk).collect();
+        let count = parts.len();
+        parts
+            .into_iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let mut fragment = (header & 0x1F) as u8;
+                if index == 0 {
+                    fragment |= 0x80;
+                }
+                if index + 1 == count {
+                    fragment |= 0x40;
+                }
+                let mut payload = Vec::with_capacity(part.len() + 2);
+                payload.push(indicator);
+                payload.push(fragment);
+                payload.extend_from_slice(part);
+                payload
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +213,53 @@ mod tests {
         let mut depacketizer = H264Depacketizer::default();
         let out = depacketizer.push(&[0x41, 9, 9], true).unwrap();
         assert_eq!(out, vec![0, 0, 0, 1, 0x41, 9, 9]);
+    }
+
+    #[test]
+    fn vp8_payloader_round_trips_a_frame() {
+        // Big enough to need several packets.
+        let frame: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        let payloads = Vp8Payloader.push(&frame, 1200);
+        assert_eq!(payloads.len(), 3);
+        assert!(payloads.iter().all(|payload| payload.len() <= 1200));
+        let mut depacketizer = Vp8Depacketizer::default();
+        let last = payloads.len() - 1;
+        let mut out = None;
+        for (index, payload) in payloads.iter().enumerate() {
+            out = depacketizer.push(payload, index == last);
+        }
+        assert_eq!(out, Some(frame));
+    }
+
+    #[test]
+    fn h264_small_nal_stays_single() {
+        let nal = [0x41, 1, 2, 3];
+        let payloads = H264Payloader.push(&nal, 1200);
+        assert_eq!(payloads, vec![nal.to_vec()]);
+    }
+
+    #[test]
+    fn h264_fu_a_round_trips_a_large_nal() {
+        // IDR slice header (type 5) plus 3000 bytes of body.
+        let mut nal = vec![0x65];
+        nal.extend((0..3000).map(|i| (i % 253) as u8));
+        let payloads = H264Payloader.push(&nal, 1200);
+        assert!(payloads.len() >= 3);
+        assert!(payloads.iter().all(|payload| payload.len() <= 1200));
+        let mut depacketizer = H264Depacketizer::default();
+        let last = payloads.len() - 1;
+        let mut out = None;
+        for (index, payload) in payloads.iter().enumerate() {
+            out = depacketizer.push(payload, index == last);
+        }
+        let mut expected = START_CODE.to_vec();
+        expected.extend_from_slice(&nal);
+        assert_eq!(out, Some(expected));
+    }
+
+    #[test]
+    fn h264_payloader_accepts_annex_b() {
+        let payloads = H264Payloader.push(&[0, 0, 0, 1, 0x41, 7], 1200);
+        assert_eq!(payloads, vec![vec![0x41, 7]]);
     }
 }

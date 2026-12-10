@@ -274,6 +274,7 @@ pub struct Hitboxes {
     pub composer_file: Rect,
     pub voice_mute: Rect,
     pub voice_deaf: Rect,
+    pub voice_screen: Rect,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -386,6 +387,10 @@ pub struct WcordApp {
     pub dragging_guild: bool,
     pub self_mute: bool,
     pub self_deaf: bool,
+    /// Whether the current voice connection is sharing the screen.
+    pub screen_sharing: bool,
+    /// Last drawn canvas size, used to size the screen capture.
+    pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
     pub friends_open: bool,
     /// Wrapped message layouts, keyed by channel/message/previous/width.
@@ -513,6 +518,8 @@ impl WcordApp {
             dragging_guild: false,
             self_mute: false,
             self_deaf: false,
+            screen_sharing: false,
+            viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,
             plan_cache: RefCell::new(HashMap::new()),
@@ -2046,6 +2053,21 @@ impl WcordApp {
         self.sync_voice_flags();
     }
 
+    /// Start or stop sharing the screen over the current voice connection.
+    pub fn toggle_screen_share(&mut self) {
+        self.screen_sharing = !self.screen_sharing;
+        if self.screen_sharing {
+            // Capture at the window's logical size, 30 fps.
+            let (width, height) = (self.viewport.0.max(320.0) as u32, self.viewport.1.max(240.0) as u32);
+            self.network.start_screen_share(width, height, 30);
+            self.status_line = "sharing screen".into();
+        } else {
+            self.network.stop_screen_share();
+            self.status_line = "screen share stopped".into();
+        }
+        self.dirty = true;
+    }
+
     pub fn toggle_deafen(&mut self) {
         self.self_deaf = !self.self_deaf;
         // Deafening implies being muted, like in Discord.
@@ -2100,10 +2122,12 @@ impl WcordApp {
             }
             VoiceEvent::Disconnected => {
                 self.voice_connected = false;
+                self.screen_sharing = false;
                 self.status_line = "voice disconnected".into();
             }
             VoiceEvent::Error(error) => {
                 self.voice_connected = false;
+                self.screen_sharing = false;
                 self.toast_text(format!("voice: {error}"));
             }
         }

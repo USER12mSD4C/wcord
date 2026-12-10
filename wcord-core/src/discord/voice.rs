@@ -24,8 +24,10 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
+use crate::rtp_video::H264Payloader;
 use crate::video_rx::{VideoCodec, VideoReceiver};
-use davey::{DaveSession, MediaType, ProposalsOperationType};
+use crate::video_tx::{x11_input, H264Encoder};
+use davey::{Codec, DaveSession, MediaType, ProposalsOperationType};
 
 /// The MLS session is used by the voice loop (handshake, receive) and the
 /// microphone thread (encrypt), so it lives behind a mutex.
@@ -59,6 +61,10 @@ pub enum VoiceCommand {
         endpoint: String,
         token: String,
     },
+    /// Start sharing the screen (capture, H264 encode, RTP send).
+    StartScreenShare { width: u32, height: u32, fps: u32 },
+    /// Stop sharing the screen.
+    StopScreenShare,
     /// Mute or unmute the microphone.
     SetMute { muted: bool },
     /// Leave the current connection.
@@ -186,6 +192,8 @@ fn voice_session(
     // Video tracks: codec from the session description, one receiver per SSRC.
     let mut video_codec: Option<VideoCodec> = None;
     let mut video_receivers: std::collections::HashMap<u32, VideoReceiver> = std::collections::HashMap::new();
+    // Outgoing screen share: encoder process + sending thread.
+    let mut screen_share: Option<VideoSender> = None;
 
     loop {
         // Commands.
@@ -202,6 +210,56 @@ fn voice_session(
                 Ok(VoiceCommand::SetMute { muted: muted_now }) => {
                     muted.store(muted_now, std::sync::atomic::Ordering::Relaxed);
                 }
+                Ok(VoiceCommand::StartScreenShare { width, height, fps }) => {
+                    if screen_share.is_none() {
+                        if let (Some(socket_udp), Some(server), Some(key)) =
+                            (udp.as_ref(), server_addr, secret_key)
+                        {
+                            let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+                            match H264Encoder::spawn(&x11_input(&display, (width, height), fps), fps) {
+                                Ok(encoder) => {
+                                    if let Ok(send_socket) = socket_udp.try_clone() {
+                                        let video_ssrc = ssrc.wrapping_add(1);
+                                        let rtx_ssrc = video_ssrc.wrapping_add(1);
+                                        let _ = send_json(
+                                            &mut socket,
+                                            &json!({
+                                                "op": 12,
+                                                "d": {
+                                                    "audio_ssrc": ssrc,
+                                                    "video_ssrc": video_ssrc,
+                                                    "rtx_ssrc": rtx_ssrc,
+                                                    "streams": [{
+                                                        "type": "screen",
+                                                        "rid": "100",
+                                                        "ssrc": video_ssrc,
+                                                        "rtx_ssrc": rtx_ssrc,
+                                                        "active": true,
+                                                        "quality": 100,
+                                                        "max_bitrate": 2_500_000,
+                                                        "max_framerate": fps,
+                                                        "max_resolution": { "type": "fixed", "width": width, "height": height },
+                                                    }],
+                                                }
+                                            }),
+                                        );
+                                        screen_share = Some(VideoSender::start(
+                                            send_socket,
+                                            server,
+                                            key,
+                                            video_ssrc,
+                                            dave.clone(),
+                                            fps,
+                                            encoder,
+                                        ));
+                                    }
+                                }
+                                Err(error) => debug!("voice: screen share: {error}"),
+                            }
+                        }
+                    }
+                }
+                Ok(VoiceCommand::StopScreenShare) => screen_share = None,
                 Ok(VoiceCommand::Connect { .. }) | Ok(VoiceCommand::StreamConnect { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return SessionEnd::Stopped,
@@ -367,6 +425,27 @@ fn voice_session(
                             }
                         }
                         emit(VoiceEvent::Connected { ssrc });
+                    }
+                    12 => {
+                        // Video SSRCs: map audio/video/stream SSRCs to the user.
+                        let video_user = d
+                            .get("user_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|id| id.parse::<u64>().ok());
+                        if let Some(video_user) = video_user {
+                            for field in ["audio_ssrc", "video_ssrc", "rtx_ssrc"] {
+                                if let Some(ssrc) = d.get(field).and_then(|v| v.as_u64()) {
+                                    ssrc_users.insert(ssrc as u32, video_user);
+                                }
+                            }
+                            if let Some(streams) = d.get("streams").and_then(|v| v.as_array()) {
+                                for stream in streams {
+                                    if let Some(ssrc) = stream.get("ssrc").and_then(|v| v.as_u64()) {
+                                        ssrc_users.insert(ssrc as u32, video_user);
+                                    }
+                                }
+                            }
+                        }
                     }
                     5 => {
                         // Speaking: map the SSRC to its user for decryption.
@@ -807,6 +886,59 @@ impl Drop for MicSender {
     }
 }
 
+/// Encodes screen frames with ffmpeg and sends them as video RTP.
+struct VideoSender {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VideoSender {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        socket: UdpSocket,
+        server: SocketAddr,
+        key: [u8; 32],
+        ssrc: u32,
+        dave: SharedDave,
+        fps: u32,
+        mut encoder: H264Encoder,
+    ) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("wcord-screen-share".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                let mut sequence: u16 = 0;
+                let mut timestamp: u32 = 0;
+                let mut counter: u32 = 0;
+                while !stopped.load(Ordering::Relaxed) {
+                    let Some(nal) = encoder.next_nal() else { break };
+                    send_video_nal(
+                        &socket,
+                        server,
+                        &key,
+                        ssrc,
+                        fps,
+                        &mut sequence,
+                        &mut timestamp,
+                        &mut counter,
+                        &dave,
+                        &nal,
+                    );
+                }
+            })
+            .ok();
+        Self { stop, _handle: handle }
+    }
+}
+
+impl Drop for VideoSender {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn mic_loop(
     socket: UdpSocket,
     server: SocketAddr,
@@ -919,6 +1051,56 @@ fn rtp_header(sequence: u16, timestamp: u32, ssrc: u32) -> [u8; 12] {
     header[4..8].copy_from_slice(&timestamp.to_be_bytes());
     header[8..12].copy_from_slice(&ssrc.to_be_bytes());
     header
+}
+
+/// H264 video payload type: video codecs start at 101 and step by 2
+/// (H264=101, VP8=103 in the official client's priority order).
+pub const H264_PAYLOAD_TYPE: u8 = 101;
+
+/// Largest video RTP payload: stays under the MTU after SRTP and DAVE tags.
+pub const MAX_VIDEO_PAYLOAD: usize = 1100;
+
+fn rtp_video_header(sequence: u16, timestamp: u32, ssrc: u32, payload_type: u8, marker: bool) -> [u8; 12] {
+    let mut header = rtp_header(sequence, timestamp, ssrc);
+    header[1] = (payload_type & 0x7F) | if marker { 0x80 } else { 0 };
+    header
+}
+
+/// DAVE-encrypt one encoded NAL, packetize it into RTP and send it.
+#[allow(clippy::too_many_arguments)]
+fn send_video_nal(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    key: &[u8; 32],
+    ssrc: u32,
+    fps: u32,
+    sequence: &mut u16,
+    timestamp: &mut u32,
+    counter: &mut u32,
+    dave: &SharedDave,
+    nal: &[u8],
+) {
+    let payloads = H264Payloader.push(nal, MAX_VIDEO_PAYLOAD);
+    let last = payloads.len().saturating_sub(1);
+    for (index, payload) in payloads.iter().enumerate() {
+        let encrypted = {
+            let mut guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_mut() {
+                Some(session) => match session.encrypt(MediaType::VIDEO, Codec::H264, payload) {
+                    Ok(encrypted) => encrypted.into_owned(),
+                    // Keys are not ready: never send plaintext.
+                    Err(_) => return,
+                },
+                None => payload.clone(),
+            }
+        };
+        let header = rtp_video_header(*sequence, *timestamp, ssrc, H264_PAYLOAD_TYPE, index == last);
+        let packet = encrypt_packet(key, *counter, &header, &encrypted);
+        let _ = socket.send_to(&packet, server);
+        *sequence = sequence.wrapping_add(1);
+        *counter = counter.wrapping_add(1);
+    }
+    *timestamp = timestamp.wrapping_add(90_000 / fps.max(1));
 }
 
 /// Encrypt one outgoing RTP packet (AES-256-GCM, `rtpsize` nonce layout).
@@ -1234,5 +1416,54 @@ mod tests {
     #[test]
     fn stream_handshake_identifies_with_video_parameters() {
         mock_handshake(Some(json!([{ "type": "screen", "rid": "100", "quality": 100 }])));
+    }
+
+    #[test]
+    fn video_nal_is_packetized_and_encrypted() {
+        use crate::rtp_video::H264Depacketizer;
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let server = receiver.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let key = [5u8; 32];
+        let dave: SharedDave = std::sync::Arc::new(std::sync::Mutex::new(None));
+
+        // An IDR NAL large enough to need FU-A fragmentation.
+        let mut nal = vec![0x65];
+        nal.extend((0..2500).map(|i| (i % 251) as u8));
+        let (mut sequence, mut timestamp, mut counter) = (7u16, 1234u32, 9u32);
+        send_video_nal(
+            &sender,
+            server,
+            &key,
+            99,
+            30,
+            &mut sequence,
+            &mut timestamp,
+            &mut counter,
+            &dave,
+            &nal,
+        );
+
+        let mut depacketizer = H264Depacketizer::default();
+        let mut frame = None;
+        let mut packets = 0;
+        while packets < 3 {
+            let mut buffer = [0u8; 1500];
+            let (len, _) = receiver.recv_from(&mut buffer).unwrap();
+            let packet = &buffer[..len];
+            assert_eq!(u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]), 99);
+            assert_eq!(packet[1] & 0x7F, H264_PAYLOAD_TYPE);
+            let marker = packet[1] & 0x80 != 0;
+            let decrypted = decrypt_packet(&key, packet).unwrap();
+            frame = depacketizer.push(&decrypted, marker);
+            packets += 1;
+        }
+        let mut expected = vec![0, 0, 0, 1];
+        expected.extend_from_slice(&nal);
+        assert_eq!(frame, Some(expected));
+        assert_eq!(sequence, 10);
+        assert_eq!(timestamp, 1234 + 3000);
     }
 }

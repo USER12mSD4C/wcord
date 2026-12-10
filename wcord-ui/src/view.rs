@@ -768,6 +768,7 @@ impl WcordApp {
         self.poll_player();
         self.poll_video();
         let screen = Rect::new(0.0, 0.0, canvas.screen_size.x, canvas.screen_size.y);
+        self.viewport = (screen.w, screen.h);
         let mut paint = Paint::new(canvas);
         match self.screen {
             Screen::Login => self.draw_login(&mut paint, screen),
@@ -1906,11 +1907,12 @@ impl WcordApp {
         paint.circle(Vec2::new(panel.x + 56.0, panel.y + 36.0), 3.0, self.status_color(&self.config.status));
         paint.text_in(Rect::new(panel.x + 64.0, panel.y + 27.0, panel.w - 172.0, 18.0), &self.config.status, 11.0, self.theme.text_muted, false, panel.w - 172.0);
 
-        // Mic / deafen / settings, like Discord's user panel.
+        // Screen share / mic / deafen / settings, like Discord's user panel.
+        let screen = Rect::new(panel.right() - 150.0, panel.y + 14.0, 32.0, 26.0);
         let mic = Rect::new(panel.right() - 114.0, panel.y + 14.0, 32.0, 26.0);
         let deaf = Rect::new(panel.right() - 78.0, panel.y + 14.0, 32.0, 26.0);
         let gear = Rect::new(panel.right() - 42.0, panel.y + 14.0, 32.0, 26.0);
-        for rect in [mic, deaf, gear] {
+        for rect in [screen, mic, deaf, gear] {
             if hovered(mouse, rect) {
                 paint.rounded(rect, 5.0, self.theme.background_hover);
             }
@@ -1929,7 +1931,15 @@ impl WcordApp {
             18.0,
             if self.self_deaf { self.theme.danger } else { self.theme.text_muted },
         );
+        icon(
+            paint,
+            screen,
+            ICON_SCREEN_SHARE,
+            18.0,
+            if self.screen_sharing { self.theme.success } else { self.theme.text_muted },
+        );
         icon(paint, gear, ICON_SETTINGS, 18.0, self.theme.text_muted);
+        self.hit.voice_screen = screen;
         self.hit.voice_mute = mic;
         self.hit.voice_deaf = deaf;
         self.hit.settings_buttons.push(gear);
@@ -3522,6 +3532,7 @@ const ICON_ADD: char = '\u{e145}';
 const ICON_CALL: char = '\u{f0d4}';
 const ICON_CALL_END: char = '\u{f0bc}';
 const ICON_VOLUME: char = '\u{e050}';
+const ICON_SCREEN_SHARE: char = '\u{e0e2}';
 
 /// Center one icon glyph in a rectangle.
 fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {

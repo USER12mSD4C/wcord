@@ -210,6 +210,16 @@ impl Network {
         });
     }
 
+    /// Start sharing the screen in the current voice connection.
+    pub fn start_screen_share(&self, width: u32, height: u32, fps: u32) {
+        let _ = self.voice_tx.send(VoiceCommand::StartScreenShare { width, height, fps });
+    }
+
+    /// Stop sharing the screen.
+    pub fn stop_screen_share(&self) {
+        let _ = self.voice_tx.send(VoiceCommand::StopScreenShare);
+    }
+
     /// Leave the Go Live stream's media server.
     pub fn stream_disconnect(&self) {
         let _ = self.stream_tx.send(VoiceCommand::Disconnect);
@@ -262,6 +272,7 @@ impl Network {
         let _ = self.qr_tx.send(QrCommand::Stop);
         let _ = self.auth_tx.send(LoginCommand::Stop);
         let _ = self.voice_tx.send(VoiceCommand::Stop);
+        let _ = self.stream_tx.send(VoiceCommand::Stop);
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
