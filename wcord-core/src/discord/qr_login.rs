@@ -100,7 +100,7 @@ pub fn run_qr_login(
                     return;
                 }
             }
-            QrCommand::Cancel | QrCommand::Stop => {}
+            QrCommand::Cancel | QrCommand::Stop => return,
         }
     }
 }

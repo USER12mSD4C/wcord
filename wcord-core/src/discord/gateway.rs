@@ -169,8 +169,12 @@ pub fn run_gateway(
     };
     let mut session: Option<Session> = None;
     let mut attempt: u32 = 0;
+    let mut stop_requested = false;
 
     'outer: loop {
+        if stop_requested {
+            return;
+        }
         // Wait until the UI asks for a connection.
         if session.is_none() {
             match commands.recv() {
@@ -180,7 +184,7 @@ pub fn run_gateway(
                 }
                 Ok(GatewayCommand::Presence { .. }) => continue,
                 Ok(GatewayCommand::VoiceState { .. }) => continue,
-                Ok(GatewayCommand::Stop) => continue,
+                Ok(GatewayCommand::Stop) => return,
                 Err(_) => return,
             }
         }
@@ -203,7 +207,7 @@ pub fn run_gateway(
                     delay_ms,
                     reason: format!("connect failed: {err}"),
                 });
-                if !sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session) {
+                if !sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session, &mut stop_requested) {
                     continue;
                 }
                 continue 'outer;
@@ -237,7 +241,7 @@ pub fn run_gateway(
                     }
                     emit(GatewayEvent::InvalidSession { resumable });
                     let delay = if resumable { 1_000 } else { 3_000 };
-                    if !sleep_interruptible(Duration::from_millis(delay), &commands, &mut session) {
+                    if !sleep_interruptible(Duration::from_millis(delay), &commands, &mut session, &mut stop_requested) {
                         continue 'outer;
                     }
                     continue 'outer;
@@ -250,7 +254,7 @@ pub fn run_gateway(
                     let delay_ms = backoff_ms(attempt);
                     debug!("gateway: disconnected: {reason} (attempt {attempt}, {delay_ms}ms)");
                     emit(GatewayEvent::Reconnecting { attempt, delay_ms, reason });
-                    if !sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session) {
+                    if !sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session, &mut stop_requested) {
                         continue 'outer;
                     }
                     continue 'outer;
@@ -261,7 +265,7 @@ pub fn run_gateway(
         attempt = attempt.saturating_add(1);
         let delay_ms = backoff_ms(attempt);
         emit(GatewayEvent::Reconnecting { attempt, delay_ms, reason: "socket closed".into() });
-        let _ = sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session);
+        let _ = sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session, &mut stop_requested);
     }
 }
 
@@ -276,6 +280,7 @@ fn sleep_interruptible(
     duration: Duration,
     commands: &Receiver<GatewayCommand>,
     session: &mut Option<Session>,
+    stop_requested: &mut bool,
 ) -> bool {
     let deadline = Instant::now() + duration;
     loop {
@@ -287,6 +292,7 @@ fn sleep_interruptible(
         match commands.recv_timeout(left.min(Duration::from_millis(200))) {
             Ok(GatewayCommand::Stop) => {
                 *session = None;
+                *stop_requested = true;
                 return false;
             }
             Ok(GatewayCommand::Start { token, status }) => {
