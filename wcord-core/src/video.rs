@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const AVMEDIA_TYPE_VIDEO: i32 = 0;
+const AVMEDIA_TYPE_AUDIO: i32 = 1;
+const AV_SAMPLE_FMT_S16: i32 = 1;
 const AV_PIX_FMT_RGBA: i32 = 26;
 const SWS_BILINEAR: i32 = 2;
 /// Frames are scaled to fit this; the image atlas holds them comfortably.
@@ -90,6 +92,19 @@ struct SwsContext {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct SwrContext {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct AVChannelLayout {
+    order: i32,
+    nb_channels: i32,
+    mask: u64,
+    opaque: *mut c_void,
+}
+
 #[link(name = "avformat")]
 extern "C" {
     fn avformat_open_input(
@@ -130,6 +145,11 @@ extern "C" {
     fn av_frame_alloc() -> *mut AVFrame;
     fn av_frame_free(frame: *mut *mut AVFrame);
     fn av_strerror(error: i32, buffer: *mut i8, size: usize) -> i32;
+    fn av_opt_set_int(obj: *mut c_void, name: *const i8, value: i64, flags: i32) -> i32;
+    fn av_opt_set_sample_fmt(obj: *mut c_void, name: *const i8, format: i32, flags: i32) -> i32;
+    fn av_opt_set_chlayout(obj: *mut c_void, name: *const i8, layout: *const AVChannelLayout, flags: i32) -> i32;
+    fn av_get_bytes_per_sample(format: i32) -> i32;
+    fn av_sample_fmt_is_planar(format: i32) -> i32;
 }
 
 #[link(name = "swscale")]
@@ -156,6 +176,20 @@ extern "C" {
         dst_stride: *const i32,
     ) -> i32;
     fn sws_freeContext(context: *mut SwsContext);
+}
+
+#[link(name = "swresample")]
+extern "C" {
+    fn swr_alloc() -> *mut SwrContext;
+    fn swr_init(context: *mut SwrContext) -> i32;
+    fn swr_convert(
+        context: *mut SwrContext,
+        out: *mut *mut u8,
+        out_count: i32,
+        input: *const *const u8,
+        in_count: i32,
+    ) -> i32;
+    fn swr_free(context: *mut *mut SwrContext);
 }
 
 fn error_text(code: i32) -> String {
@@ -348,6 +382,14 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
             avformat_close_input(&mut format);
             return Err("missing video stream".into());
         }
+        // Optional audio track, decoded and played through PulseAudio.
+        let mut audio_codec: *const AVCodec = std::ptr::null();
+        let audio_index = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, &mut audio_codec, 0);
+        let audio_stream = if audio_index >= 0 && !audio_codec.is_null() {
+            Some(*(*format).streams.add(audio_index as usize))
+        } else {
+            None
+        };
         let context = avcodec_alloc_context3(codec);
         if context.is_null() {
             avformat_close_input(&mut format);
@@ -356,9 +398,13 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
         let mut cleanup = DecoderCleanup {
             format: Some(format),
             context: Some(context),
+            audio_context: None,
             frame: None,
+            audio_frame: None,
             packet: None,
             sws: None,
+            swr: None,
+            audio_stream: None,
         };
         if avcodec_parameters_to_context(context, (*stream).codecpar) < 0 {
             return Err("could not copy codec parameters".into());
@@ -366,12 +412,27 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
         if avcodec_open2(context, codec, std::ptr::null_mut()) < 0 {
             return Err("could not open the video decoder".into());
         }
+        if let Some(audio_stream) = audio_stream {
+            let audio_context = avcodec_alloc_context3(audio_codec);
+            if audio_context.is_null()
+                || avcodec_parameters_to_context(audio_context, (*audio_stream).codecpar) < 0
+                || avcodec_open2(audio_context, audio_codec, std::ptr::null_mut()) < 0
+            {
+                if !audio_context.is_null() {
+                    avcodec_free_context(&mut { audio_context });
+                }
+            } else {
+                cleanup.audio_context = Some(audio_context);
+            }
+        }
         let frame = av_frame_alloc();
+        let audio_frame = av_frame_alloc();
         let packet = av_packet_alloc();
-        if frame.is_null() || packet.is_null() {
+        if frame.is_null() || audio_frame.is_null() || packet.is_null() {
             return Err("could not allocate decode buffers".into());
         }
         cleanup.frame = Some(frame);
+        cleanup.audio_frame = Some(audio_frame);
         cleanup.packet = Some(packet);
 
         let rate = av_guess_frame_rate(format, stream, std::ptr::null_mut());
@@ -395,6 +456,14 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
             }
             if (*packet).stream_index == index {
                 avcodec_send_packet(context, packet);
+            } else if cleanup.audio_context.is_some() && (*packet).stream_index == audio_index {
+                avcodec_send_packet(cleanup.audio_context.unwrap(), packet);
+                while avcodec_receive_frame(cleanup.audio_context.unwrap(), audio_frame) >= 0 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    play_audio_frame(&mut cleanup, audio_frame)?;
+                }
             }
             av_packet_unref(packet);
             loop {
@@ -473,9 +542,87 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
 struct DecoderCleanup {
     format: Option<*mut AVFormatContext>,
     context: Option<*mut AVCodecContext>,
+    audio_context: Option<*mut AVCodecContext>,
     frame: Option<*mut AVFrame>,
+    audio_frame: Option<*mut AVFrame>,
     packet: Option<*mut AVPacket>,
     sws: Option<*mut SwsContext>,
+    swr: Option<*mut SwrContext>,
+    audio_stream: Option<*mut crate::pulse::PaSimple>,
+}
+
+/// Decode one audio frame, resample it to 48 kHz stereo S16 and write it to
+/// PulseAudio. The stream is opened on the first frame.
+fn play_audio_frame(cleanup: &mut DecoderCleanup, frame: *mut AVFrame) -> Result<(), String> {
+    unsafe {
+        if cleanup.audio_stream.is_none() {
+            let mut error = 0i32;
+            let spec = crate::pulse::PaSampleSpec { format: 3 /* S16LE */, rate: 48_000, channels: 2 };
+            let mut map = crate::pulse::PaChannelMap { channels: 2, map: [0; 32] };
+            map.map[0] = 1;
+            map.map[1] = 2;
+            let stream = crate::pulse::pa_simple_new(
+                std::ptr::null(),
+                b"wcord\0".as_ptr() as *const i8,
+                1,
+                std::ptr::null(),
+                b"video\0".as_ptr() as *const i8,
+                &spec,
+                &map,
+                std::ptr::null(),
+                &mut error,
+            );
+            if stream.is_null() {
+                return Err(format!("audio output unavailable ({error})"));
+            }
+            cleanup.audio_stream = Some(stream);
+        }
+        if cleanup.swr.is_none() {
+            let swr = swr_alloc();
+            if swr.is_null() {
+                return Err("could not allocate the resampler".into());
+            }
+            cleanup.swr = Some(swr);
+            let format = (*frame).format;
+            let bytes = av_get_bytes_per_sample(format);
+            let planar = av_sample_fmt_is_planar(format) != 0;
+            let channels = if planar {
+                (0..8).filter(|index| !(*frame).data[*index].is_null()).count().max(1)
+            } else if bytes > 0 && (*frame).nb_samples > 0 && (*frame).linesize[0] > 0 {
+                ((*frame).linesize[0] / (bytes * (*frame).nb_samples)).max(1) as usize
+            } else {
+                2
+            };
+            let input_layout = AVChannelLayout { order: 0, nb_channels: channels as i32, mask: 0, opaque: std::ptr::null_mut() };
+            let output_layout = AVChannelLayout { order: 0, nb_channels: 2, mask: 0, opaque: std::ptr::null_mut() };
+            av_opt_set_chlayout(swr as *mut c_void, b"in_chlayout\0".as_ptr() as *const i8, &input_layout, 0);
+            av_opt_set_chlayout(swr as *mut c_void, b"out_chlayout\0".as_ptr() as *const i8, &output_layout, 0);
+            av_opt_set_int(swr as *mut c_void, b"in_sample_rate\0".as_ptr() as *const i8, 48_000, 0);
+            av_opt_set_int(swr as *mut c_void, b"out_sample_rate\0".as_ptr() as *const i8, 48_000, 0);
+            av_opt_set_sample_fmt(swr as *mut c_void, b"in_sample_fmt\0".as_ptr() as *const i8, format, 0);
+            av_opt_set_sample_fmt(swr as *mut c_void, b"out_sample_fmt\0".as_ptr() as *const i8, AV_SAMPLE_FMT_S16, 0);
+            if swr_init(swr) < 0 {
+                return Err("could not configure the audio resampler".into());
+            }
+        }
+        let mut output = vec![0u8; 4096 * 2 * 2];
+        let mut output_ptr = output.as_mut_ptr();
+        let converted = swr_convert(
+            cleanup.swr.unwrap(),
+            &mut output_ptr,
+            4096,
+            (*frame).extended_data as *const *const u8,
+            (*frame).nb_samples,
+        );
+        if converted > 0 {
+            let mut error = 0i32;
+            let bytes = converted as usize * 2 * 2;
+            if crate::pulse::pa_simple_write(cleanup.audio_stream.unwrap(), output.as_ptr(), bytes, &mut error) < 0 {
+                return Err(format!("audio write failed ({error})"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for DecoderCleanup {
@@ -492,6 +639,18 @@ impl Drop for DecoderCleanup {
             }
             if let Some(context) = self.sws.take() {
                 sws_freeContext(context);
+            }
+            if let Some(mut swr) = self.swr.take() {
+                swr_free(&mut swr);
+            }
+            if let Some(stream) = self.audio_stream.take() {
+                crate::pulse::pa_simple_free(stream);
+            }
+            if let Some(mut context) = self.audio_context.take() {
+                avcodec_free_context(&mut context);
+            }
+            if let Some(mut frame) = self.audio_frame.take() {
+                av_frame_free(&mut frame);
             }
             if let Some(mut format) = self.format.take() {
                 avformat_close_input(&mut format);
