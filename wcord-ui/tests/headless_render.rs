@@ -265,6 +265,41 @@ fn voice_channel_lists_its_participants() {
 }
 
 #[test]
+fn screen_picker_lists_capture_sources() {
+    use wcord_ui::screen_pick::ScreenSource;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.screen_picker = Some(vec![
+        ScreenSource { name: "Entire screen".into(), x: 0, y: 0, width: 1280, height: 720 },
+        ScreenSource { name: "Firefox".into(), x: 10, y: 10, width: 800, height: 600 },
+    ]);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Share your screen"), "{text}");
+    assert!(text.contains("Firefox"), "{text}");
+    assert!(text.contains("1280x720"), "{text}");
+    assert_eq!(app.hit.screen_picker_rows.len(), 2);
+    assert!(app.hit.screen_picker_close.w > 0.0);
+}
+
+#[test]
+fn share_button_only_shows_in_a_call() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(app.hit.voice_screen.w <= 0.0, "no share button outside a call");
+    app.voice_channel = Some(11);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(app.hit.voice_screen.w > 0.0, "share button while in a call");
+}
+
+#[test]
 fn voice_video_frame_draws_a_tile() {
     let mut app = test_app();
     app.screen = Screen::Main;

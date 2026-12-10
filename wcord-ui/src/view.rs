@@ -828,6 +828,9 @@ impl WcordApp {
                 })
                 .collect();
             log::debug!("hit guild rows: {guilds:?}");
+        }
+        if self.screen_picker.is_some() {
+            self.draw_screen_picker(&mut paint, screen);
         }}
 
     /// Emoji grid for reactions or composer inserts.
@@ -2176,6 +2179,52 @@ impl WcordApp {
                 false,
                 chat.w - 32.0,
             );
+        }
+    }
+
+    /// Screen-share source chooser: the screen and each visible window.
+    fn draw_screen_picker(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(sources) = self.screen_picker.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.6]);
+        let panel_h = 56.0 + sources.len() as f32 * 30.0;
+        let panel = Rect::new(
+            screen.x + (screen.w - 480.0) / 2.0,
+            screen.y + ((screen.h - panel_h) / 2.0).max(12.0),
+            480.0,
+            panel_h,
+        );
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.text_top(panel.x + 16.0, panel.y + 14.0, "Share your screen", 15.0, self.theme.text_bright, false);
+        let close = Rect::new(panel.right() - 34.0, panel.y + 10.0, 24.0, 24.0);
+        paint.rounded(close, 4.0, self.theme.background_hover);
+        icon(paint, close, ICON_CLOSE, 14.0, self.theme.text_muted);
+        self.hit.screen_picker_close = close;
+        self.hit.screen_picker_panel = panel;
+        self.hit.screen_picker_rows.clear();
+        let mut y = panel.y + 44.0;
+        for (index, source) in sources.iter().enumerate() {
+            let row = Rect::new(panel.x + 10.0, y, panel.w - 20.0, 26.0);
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 5.0, self.theme.background_hover);
+            }
+            paint.text_in(
+                Rect::new(row.x + 10.0, row.y, row.w - 140.0, row.h),
+                &source.name,
+                12.0,
+                self.theme.text_normal,
+                false,
+                row.w - 140.0,
+            );
+            paint.text_in(
+                Rect::new(row.right() - 120.0, row.y, 110.0, row.h),
+                &format!("{}x{}", source.width, source.height),
+                10.0,
+                self.theme.text_muted,
+                false,
+                110.0,
+            );
+            self.hit.screen_picker_rows.push((index, row));
+            y += 30.0;
         }
     }
 

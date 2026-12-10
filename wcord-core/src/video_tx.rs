@@ -137,8 +137,8 @@ impl Drop for H264Encoder {
     }
 }
 
-/// ffmpeg input arguments capturing an X11 screen.
-pub fn x11_input(display: &str, size: (u32, u32), fps: u32) -> Vec<String> {
+/// ffmpeg input arguments capturing an X11 screen region.
+pub fn x11_input(display: &str, offset: (i32, i32), size: (u32, u32), fps: u32) -> Vec<String> {
     [
         "-f",
         "x11grab",
@@ -147,7 +147,7 @@ pub fn x11_input(display: &str, size: (u32, u32), fps: u32) -> Vec<String> {
         "-video_size",
         &format!("{}x{}", size.0, size.1),
         "-i",
-        &format!("{display}+0,0"),
+        &format!("{display}+{},{}", offset.0, offset.1),
     ]
     .iter()
     .map(|arg| arg.to_string())
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn x11_input_has_capture_arguments() {
-        let args = x11_input(":1", (1280, 720), 30);
+        let args = x11_input(":1", (0, 0), (1280, 720), 30);
         assert_eq!(args[0..2], ["-f".to_string(), "x11grab".to_string()]);
         assert!(args.contains(&"1280x720".to_string()));
         assert!(args.contains(&":1+0,0".to_string()));
@@ -214,7 +214,7 @@ mod tests {
             return;
         }
         let mut encoder =
-            H264Encoder::spawn(&x11_input(&display, (640, 480), 15), 15).expect("encoder");
+            H264Encoder::spawn(&x11_input(&display, (0, 0), (640, 480), 15), 15).expect("encoder");
         let mut nals = 0;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {

@@ -4714,6 +4714,7 @@ dependencies = [
  "wcord-core",
  "wcord-plugin-api",
  "winit",
+ "x11rb",
  "yhandi_engine",
 ]
 

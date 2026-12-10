@@ -61,8 +61,8 @@ pub enum VoiceCommand {
         endpoint: String,
         token: String,
     },
-    /// Start sharing the screen (capture, H264 encode, RTP send).
-    StartScreenShare { width: u32, height: u32, fps: u32 },
+    /// Start sharing a screen region (capture, H264 encode, RTP send).
+    StartScreenShare { x: i32, y: i32, width: u32, height: u32, fps: u32 },
     /// Stop sharing the screen.
     StopScreenShare,
     /// Mute or unmute the microphone.
@@ -233,13 +233,13 @@ fn voice_session(
                 Ok(VoiceCommand::SetMute { muted: muted_now }) => {
                     muted.store(muted_now, std::sync::atomic::Ordering::Relaxed);
                 }
-                Ok(VoiceCommand::StartScreenShare { width, height, fps }) => {
+                Ok(VoiceCommand::StartScreenShare { x, y, width, height, fps }) => {
                     if screen_share.is_none() {
                         if let (Some(socket_udp), Some(server), Some(key)) =
                             (udp.as_ref(), server_addr, secret_key)
                         {
                             let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-                            match H264Encoder::spawn(&x11_input(&display, (width, height), fps), fps) {
+                            match H264Encoder::spawn(&x11_input(&display, (x, y), (width, height), fps), fps) {
                                 Ok(encoder) => {
                                     if let Ok(send_socket) = socket_udp.try_clone() {
                                         let video_ssrc = ssrc.wrapping_add(1);

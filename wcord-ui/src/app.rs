@@ -278,6 +278,9 @@ pub struct Hitboxes {
     pub voice_leave: Rect,
     /// "Watch" buttons for live streams, by stream key.
     pub stream_watch: Vec<(String, Rect)>,
+    pub screen_picker_rows: Vec<(usize, Rect)>,
+    pub screen_picker_close: Rect,
+    pub screen_picker_panel: Rect,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -399,6 +402,8 @@ pub struct WcordApp {
     pub self_deaf: bool,
     /// Whether the current voice connection is sharing the screen.
     pub screen_sharing: bool,
+    /// Sources offered by the screen-share chooser while it is open.
+    pub screen_picker: Option<Vec<crate::screen_pick::ScreenSource>>,
     /// Last drawn canvas size, used to size the screen capture.
     pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
@@ -534,6 +539,7 @@ impl WcordApp {
             self_mute: false,
             self_deaf: false,
             screen_sharing: false,
+            screen_picker: None,
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,
@@ -2165,17 +2171,41 @@ impl WcordApp {
     }
 
     /// Start or stop sharing the screen over the current voice connection.
+    /// Starting opens a chooser when capture sources are available.
     pub fn toggle_screen_share(&mut self) {
-        self.screen_sharing = !self.screen_sharing;
         if self.screen_sharing {
-            // Capture at the window's logical size, 30 fps.
-            let (width, height) = (self.viewport.0.max(320.0) as u32, self.viewport.1.max(240.0) as u32);
-            self.network.start_screen_share(width, height, 30);
-            self.status_line = "sharing screen".into();
-        } else {
+            self.screen_sharing = false;
             self.network.stop_screen_share();
             self.status_line = "screen share stopped".into();
+        } else if self.screen_picker.is_some() {
+            self.screen_picker = None;
+        } else {
+            let sources = crate::screen_pick::list_sources();
+            if sources.is_empty() {
+                // Nothing to choose from: share the whole window area.
+                self.start_screen_share(None);
+            } else {
+                self.screen_picker = Some(sources);
+            }
         }
+        self.dirty = true;
+    }
+
+    /// Start sharing one capture rectangle (or the whole viewport).
+    pub fn start_screen_share(&mut self, source: Option<crate::screen_pick::ScreenSource>) {
+        self.screen_picker = None;
+        self.screen_sharing = true;
+        let (x, y, width, height) = match source {
+            Some(source) => (
+                source.x.max(0) as i32,
+                source.y.max(0) as i32,
+                source.width as u32,
+                source.height as u32,
+            ),
+            None => (0, 0, self.viewport.0.max(320.0) as u32, self.viewport.1.max(240.0) as u32),
+        };
+        self.network.start_screen_share(x, y, width, height, 30);
+        self.status_line = "sharing screen".into();
         self.dirty = true;
     }
 

@@ -211,8 +211,8 @@ impl Network {
     }
 
     /// Start sharing the screen in the current voice connection.
-    pub fn start_screen_share(&self, width: u32, height: u32, fps: u32) {
-        let _ = self.voice_tx.send(VoiceCommand::StartScreenShare { width, height, fps });
+    pub fn start_screen_share(&self, x: i32, y: i32, width: u32, height: u32, fps: u32) {
+        let _ = self.voice_tx.send(VoiceCommand::StartScreenShare { x, y, width, height, fps });
     }
 
     /// Stop sharing the screen.

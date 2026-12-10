@@ -801,6 +801,19 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
+        if self.screen_picker.is_some() {
+            if let Some((index, _)) = self.hit.screen_picker_rows.iter().find(|(_, rect)| rect.contains(position)) {
+                let index = *index;
+                let source = self.screen_picker.as_ref().and_then(|sources| sources.get(index)).cloned();
+                self.start_screen_share(source);
+            } else if self.hit.screen_picker_close.contains(position)
+                || !self.hit.screen_picker_panel.contains(position)
+            {
+                self.screen_picker = None;
+                self.dirty = true;
+            }
+            return;
+        }
         if self.hit.voice_leave.contains(position) {
             self.leave_voice();
             return;
