@@ -1099,4 +1099,52 @@ mod tests {
         // A stray percent sign is kept.
         assert_eq!(percent_decode("100%"), "100%");
     }
+
+    #[test]
+    fn clicking_a_voice_channel_joins_it() {
+        use crate::app::{Screen, WcordApp};
+        use std::sync::Arc;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+        use wcord_core::{Config, Network};
+        use yhandi_engine::ui::{TextMeasurer, UiCanvas};
+
+        let waker: wcord_core::Waker = Arc::new(|| {});
+        let network = Network::spawn(
+            waker.clone(),
+            "ws://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+            None,
+        );
+        let mut app = WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker);
+        app.screen = Screen::Main;
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [{"id": "12", "type": 2, "name": "Voice", "guild_id": "10", "position": 0}],
+            "members": [],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        let mut canvas = UiCanvas::new(glam::Vec2::new(1280.0, 720.0), 1.0, TextMeasurer::new(7.5, 9.6));
+        app.draw(&mut canvas);
+        let (_, rect) = app
+            .hit
+            .channel_rows
+            .iter()
+            .find(|(id, _)| *id == 12)
+            .expect("voice channel row");
+        let point = glam::Vec2::new(rect.x + 10.0, rect.y + 10.0);
+        app.on_click(point);
+        assert_eq!(app.voice_channel, Some(12), "click joins the voice channel");
+        // While still connecting a repeat click retries rather than cancels.
+        app.on_click(point);
+        assert_eq!(app.voice_channel, Some(12), "repeat click keeps joining");
+        // Once connected, clicking the channel leaves it.
+        app.voice_connected = true;
+        app.on_click(point);
+        assert_eq!(app.voice_channel, None, "click while connected leaves");
+    }
 }

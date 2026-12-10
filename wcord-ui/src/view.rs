@@ -1774,7 +1774,13 @@ impl WcordApp {
                             }
                             if is_voice {
                                 let mark = Rect::new(sidebar.x + 14.0 + indent, y + 7.0, 16.0, 16.0);
-                                icon(paint, mark, ICON_VOLUME, 15.0, if in_voice { self.theme.success } else { color });
+                                // Green once connected, amber while joining.
+                                let voice_color = if in_voice {
+                                    if self.voice_connected { self.theme.success } else { self.theme.warning }
+                                } else {
+                                    color
+                                };
+                                icon(paint, mark, ICON_VOLUME, 15.0, voice_color);
                             } else {
                                 let marker = if is_dm { "@" } else { "#" };
                                 paint.text_top(sidebar.x + 18.0 + indent, y + 8.0, marker, 14.0, color, false);

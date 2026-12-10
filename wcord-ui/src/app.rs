@@ -1035,9 +1035,25 @@ impl WcordApp {
             }
             GatewayEvent::VoiceState(voice) => {
                 let me = self.state.me.as_ref().map(|me| me.id);
-                if me == Some(voice.user_id) && voice.channel_id == self.voice_channel {
+                if me != Some(voice.user_id) {
+                    return;
+                }
+                if voice.channel_id == self.voice_channel {
                     self.voice_session_id = Some(voice.session_id.clone());
                     self.try_start_voice();
+                } else if voice.channel_id.is_none()
+                    && self.voice_channel.is_some()
+                    && !self.voice_connected
+                {
+                    // Discord refused the join (permissions, full channel,
+                    // expired session) or disconnected us before connecting.
+                    self.voice_channel = None;
+                    self.voice_guild = None;
+                    self.voice_session_id = None;
+                    self.voice_server = None;
+                    self.voice_started = false;
+                    self.status_line = "voice: not connected".into();
+                    self.toast_text("voice: could not join the channel");
                 }
             }
             GatewayEvent::VoiceServerUpdate { guild_id, token, endpoint } => {
@@ -2008,7 +2024,19 @@ impl WcordApp {
     /// Join a voice channel, or leave it if we are already connected there.
     pub fn join_voice(&mut self, channel_id: Snowflake) {
         if self.voice_channel == Some(channel_id) {
-            self.leave_voice();
+            if self.voice_connected {
+                self.leave_voice();
+            } else if let Some(channel) = self.state.channel(channel_id) {
+                // Still connecting: a repeat click retries instead of
+                // silently cancelling the join.
+                let guild_id = channel.guild_id;
+                self.voice_session_id = None;
+                self.voice_server = None;
+                self.voice_started = false;
+                self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf);
+                self.status_line = "joining voice...".into();
+                self.dirty = true;
+            }
             return;
         }
         let Some(channel) = self.state.channel(channel_id) else { return };
