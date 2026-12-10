@@ -963,3 +963,32 @@ fn percent_decode(input: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn clipboard_uri_lists_become_paths() {
+        let data = "# copied files\ncopy\nfile:///home/user/a%20b.png\nfile:///tmp/c.gif\n";
+        assert_eq!(
+            file_paths_from_clipboard(data),
+            vec![PathBuf::from("/home/user/a b.png"), PathBuf::from("/tmp/c.gif")]
+        );
+        // GNOME's format uses plain paths after the action line.
+        assert_eq!(
+            file_paths_from_clipboard("copy\n/home/user/plain.txt\n"),
+            vec![PathBuf::from("/home/user/plain.txt")]
+        );
+        assert!(file_paths_from_clipboard("").is_empty());
+    }
+
+    #[test]
+    fn percent_decoding_is_utf8_safe() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("caf%C3%A9"), "café");
+        // A stray percent sign is kept.
+        assert_eq!(percent_decode("100%"), "100%");
+    }
+}
