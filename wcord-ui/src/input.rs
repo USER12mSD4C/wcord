@@ -925,6 +925,11 @@ impl WcordApp {
             self.scroll_messages(amount);
         } else if over(self.hit.members_area) {
             self.member_scroll = (self.member_scroll - amount).clamp(0.0, self.max_member_scroll);
+            if self.member_scroll >= self.max_member_scroll - 1.0 {
+                if let Some(guild_id) = self.active_guild {
+                    self.load_members(guild_id);
+                }
+            }
         } else if over(self.hit.sidebar_area) {
             self.channel_scroll = (self.channel_scroll - amount).clamp(0.0, self.max_channel_scroll);
         } else if over(self.hit.rail_area) {

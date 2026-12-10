@@ -2171,6 +2171,19 @@ impl WcordApp {
     }
 
     fn draw_composer(&mut self, paint: &mut Paint, composer: Rect, inner_width: f32, banners: f32) {
+        if !self.can_send_here() {
+            let bar = Rect::new(composer.x, composer.y, composer.w, composer.h.min(46.0));
+            paint.rounded(bar, 8.0, with_alpha(self.theme.background_input, 0.6));
+            paint.text_in(
+                bar,
+                "You do not have permission to send messages in this channel.",
+                12.0,
+                self.theme.text_muted,
+                false,
+                bar.w - 20.0,
+            );
+            return;
+        }
         paint.rounded(composer, 8.0, self.theme.background_input);
         let mut y = composer.y + 6.0;
         if banners > 0.0 {

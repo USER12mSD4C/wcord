@@ -51,6 +51,8 @@ pub enum RestRequest {
     JoinGuild { guild_id: Snowflake },
     /// One page of the public server directory.
     FetchDiscoverableGuilds { offset: u32, limit: u16 },
+    /// A page of guild members, ordered by user id.
+    FetchGuildMembers { guild_id: Snowflake, after: Option<Snowflake>, limit: u16 },
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +73,7 @@ pub enum RestOutcome {
     Profile(Box<UserProfile>),
     Invite(Box<Invite>),
     DiscoverableGuilds { guilds: Vec<DiscoverableGuild>, total: u32, offset: u32 },
+    GuildMembers { guild_id: Snowflake, members: Vec<Member> },
     Error { status: Option<u16>, message: String, retry_after: Option<f64> },
 }
 
@@ -159,7 +162,8 @@ impl RestRequest {
             | RestRequest::FetchRelationships
             | RestRequest::FetchUserProfile { .. }
             | RestRequest::ResolveInvite { .. }
-            | RestRequest::FetchDiscoverableGuilds { .. } => "GET",
+            | RestRequest::FetchDiscoverableGuilds { .. }
+            | RestRequest::FetchGuildMembers { .. } => "GET",
             RestRequest::AddReaction { .. } => "PUT",
             RestRequest::AddFriend { .. } | RestRequest::BlockUser { .. } => "PUT",
             RestRequest::AddFriendByName { .. } => "POST",
@@ -229,6 +233,13 @@ impl RestRequest {
                 (*limit).clamp(1, 100),
                 offset
             ),
+            RestRequest::FetchGuildMembers { guild_id, after, limit } => {
+                let mut path = format!("{api_base}/guilds/{guild_id}/members?limit={}", (*limit).clamp(1, 1000));
+                if let Some(after) = after {
+                    path.push_str(&format!("&after={after}"));
+                }
+                path
+            }
             RestRequest::SearchGifs { query } => {
                 let query = query.trim();
                 if query.is_empty() {
@@ -277,6 +288,7 @@ impl RestRequest {
             RestRequest::JoinInvite { .. } => "POST /invites".into(),
             RestRequest::JoinGuild { .. } => "PUT /guilds/members/@me".into(),
             RestRequest::FetchDiscoverableGuilds { .. } => "GET /discoverable-guilds".into(),
+            RestRequest::FetchGuildMembers { guild_id, .. } => format!("GET /guilds/{guild_id}/members"),
         }
     }
 
@@ -503,6 +515,10 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad discovery payload: {e}"), retry_after: None },
             }
         }
+        RestRequest::FetchGuildMembers { guild_id, .. } => match serde_json::from_value::<Vec<Member>>(value) {
+            Ok(members) => RestOutcome::GuildMembers { guild_id: *guild_id, members },
+            Err(e) => RestOutcome::Error { status: None, message: format!("bad member payload: {e}"), retry_after: None },
+        },
         RestRequest::JoinInvite { .. } | RestRequest::JoinGuild { .. } => RestOutcome::Done,
         RestRequest::SearchGifs { .. } => {
             // Search returns an array; trending wraps it in an object.
@@ -813,6 +829,10 @@ mod tests {
         let discover = RestRequest::FetchDiscoverableGuilds { offset: 40, limit: 500 };
         assert_eq!(discover.method(), "GET");
         assert_eq!(discover.path("https://x/api"), "https://x/api/discoverable-guilds?limit=100&offset=40");
+
+        let members = RestRequest::FetchGuildMembers { guild_id: 9, after: Some(123), limit: 1000 };
+        assert_eq!(members.method(), "GET");
+        assert_eq!(members.path("https://x/api"), "https://x/api/guilds/9/members?limit=1000&after=123");
 
         let outcome = outcome_from_json(
             &RestRequest::FetchDiscoverableGuilds { offset: 0, limit: 20 },

@@ -406,6 +406,122 @@ impl ClientState {
         self.member_color(guild, member)
     }
 
+    /// Effective permissions for a user in a channel, following Discord's
+    /// role -> overwrite calculation.
+    pub fn permissions_for(&self, channel_id: Snowflake, user_id: Snowflake) -> u64 {
+        let Some(channel) = self.channels.get(&channel_id) else { return 0 };
+        let Some(guild_id) = channel.guild_id else {
+            // DMs and group DMs have no permission system.
+            return u64::MAX;
+        };
+        let Some(guild) = self.guilds.get(&guild_id) else { return 0 };
+        if guild.owner_id == Some(user_id) {
+            return u64::MAX;
+        }
+        let member = guild
+            .members
+            .iter()
+            .find(|member| member.user.as_ref().map(|user| user.id) == Some(user_id));
+        let mut permissions = guild
+            .roles
+            .iter()
+            .find(|role| role.id == guild_id)
+            .map(|role| role.permissions)
+            .unwrap_or(0);
+        if let Some(member) = member {
+            for role_id in &member.roles {
+                if let Some(role) = guild.roles.iter().find(|role| role.id == *role_id) {
+                    permissions |= role.permissions;
+                }
+            }
+        }
+        if permissions & PERM_ADMINISTRATOR != 0 {
+            return u64::MAX;
+        }
+
+        // Threads inherit their parent's permissions, then their own.
+        if let Some(parent) = channel.parent_id {
+            if self.channels.get(&parent).map(|c| c.is_thread()).unwrap_or(false) {
+                permissions = self.permissions_for(parent, user_id);
+            }
+        }
+        let apply = |permissions: &mut u64, allow: u64, deny: u64| {
+            *permissions &= !deny;
+            *permissions |= allow;
+        };
+        for overwrite in &channel.permission_overwrites {
+            let matches = overwrite.kind == 0
+                && (overwrite.id == guild_id
+                    || member.map(|m| m.roles.contains(&overwrite.id)).unwrap_or(false));
+            if matches {
+                apply(&mut permissions, overwrite.allow, overwrite.deny);
+            }
+        }
+        for overwrite in &channel.permission_overwrites {
+            if overwrite.kind == 1 && overwrite.id == user_id {
+                apply(&mut permissions, overwrite.allow, overwrite.deny);
+            }
+        }
+        // Categories also apply to their children.
+        if let Some(parent) = channel.parent_id {
+            if let Some(category) = self.channels.get(&parent) {
+                if !category.is_thread() {
+                    for overwrite in &category.permission_overwrites {
+                        let matches = overwrite.kind == 0
+                            && (overwrite.id == guild_id
+                                || member.map(|m| m.roles.contains(&overwrite.id)).unwrap_or(false));
+                        if matches {
+                            apply(&mut permissions, overwrite.allow, overwrite.deny);
+                        }
+                    }
+                    for overwrite in &category.permission_overwrites {
+                        if overwrite.kind == 1 && overwrite.id == user_id {
+                            apply(&mut permissions, overwrite.allow, overwrite.deny);
+                        }
+                    }
+                }
+            }
+        }
+        permissions
+    }
+
+    /// Whether the user may post in this channel.
+    pub fn can_send_messages(&self, channel_id: Snowflake, user_id: Snowflake) -> bool {
+        let Some(channel) = self.channels.get(&channel_id) else { return true };
+        let permissions = self.permissions_for(channel_id, user_id);
+        if permissions == u64::MAX {
+            return true;
+        }
+        let needed = if channel.is_thread() {
+            PERM_SEND_MESSAGES | PERM_SEND_MESSAGES_IN_THREADS
+        } else {
+            PERM_SEND_MESSAGES
+        };
+        permissions & needed == needed
+    }
+
+    /// Merge a page of members fetched over REST into a guild.
+    pub fn merge_members(&mut self, guild_id: Snowflake, members: Vec<Member>) {
+        for member in &members {
+            if let Some(user) = &member.user {
+                self.remember_user(user);
+            }
+        }
+        let Some(guild) = self.guilds.get_mut(&guild_id) else { return };
+        for member in members {
+            let Some(user_id) = member.user.as_ref().map(|user| user.id) else { continue };
+            if let Some(existing) = guild
+                .members
+                .iter_mut()
+                .find(|existing| existing.user.as_ref().map(|u| u.id) == Some(user_id))
+            {
+                *existing = member;
+            } else {
+                guild.members.push(member);
+            }
+        }
+    }
+
     /// Merge one guild (from READY, GUILD_CREATE or a lazy load).
     fn merge_guild(&mut self, guild: &Guild) {
         for channel in &guild.channels {
@@ -717,6 +833,10 @@ impl ClientState {
     }
 
     pub fn insert_channel(&mut self, channel: Channel) {
+        // Discord's internal "__hidden__" channels are not user-facing.
+        if channel.name.as_deref() == Some("__hidden__") {
+            return;
+        }
         let guild_id = channel.guild_id;
         let channel_id = channel.id;
         let kind = channel.kind;
@@ -810,6 +930,55 @@ mod tests {
         .unwrap();
         state.apply(&GatewayEvent::Ready(Box::new(ready)));
         assert_eq!(state.dm_channels(), vec![7]);
+    }
+
+    #[test]
+    fn hidden_channels_are_not_inserted() {
+        let mut state = ClientState::new(100);
+        let channel: Channel = serde_json::from_value(json!({
+            "id": "5", "type": 0, "name": "__hidden__", "guild_id": "10"
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::ChannelCreate(Box::new(channel)));
+        assert!(state.channel(5).is_none());
+    }
+
+    #[test]
+    fn send_permissions_follow_roles_and_overwrites() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "owner_id": "1",
+            "roles": [
+                {"id": "10", "name": "@everyone", "permissions": "2048"},
+                {"id": "20", "name": "muted", "permissions": "0"}
+            ],
+            "channels": [
+                {"id": "11", "type": 0, "name": "open", "guild_id": "10"},
+                {"id": "12", "type": 0, "name": "locked", "guild_id": "10",
+                 "permission_overwrites": [{"id": "10", "type": 0, "allow": "0", "deny": "2048"}]},
+                {"id": "13", "type": 0, "name": "admin-only", "guild_id": "10",
+                 "permission_overwrites": [{"id": "10", "type": 0, "allow": "0", "deny": "2048"}]}
+            ],
+            "members": [
+                {"user": {"id": "2", "username": "member"}, "roles": ["20"]},
+                {"user": {"id": "3", "username": "admin"}, "roles": ["30"]},
+                {"user": {"id": "1", "username": "owner"}}
+            ]
+        }))
+        .unwrap();
+        let mut guild = guild;
+        guild.roles.push(Role { id: 30, name: "admin".into(), permissions: PERM_ADMINISTRATOR, ..Default::default() });
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+
+        // @everyone grants SEND_MESSAGES; the muted role does not remove it.
+        assert!(state.can_send_messages(11, 2));
+        // An explicit @everyone deny wins.
+        assert!(!state.can_send_messages(12, 2));
+        // Administrator bypasses overwrites, and the owner bypasses everything.
+        assert!(state.can_send_messages(13, 3));
+        assert!(state.can_send_messages(13, 1));
     }
 
     #[test]

@@ -166,6 +166,7 @@ pub enum Pending {
     ResolveInvite,
     JoinServer { label: String },
     DiscoverGuilds,
+    GuildMembers { guild_id: Snowflake },
     Profile { user_id: Snowflake },
     Ack,
     Reaction,
@@ -328,6 +329,11 @@ pub struct WcordApp {
     pub self_deaf: bool,
     pub relationships: Vec<Relationship>,
     pub friends_open: bool,
+    /// Member pagination: guilds with a page in flight, finished guilds and
+    /// the next `after` cursor.
+    pub members_loading: HashSet<Snowflake>,
+    pub members_complete: HashSet<Snowflake>,
+    pub members_next: HashMap<Snowflake, Option<Snowflake>>,
     /// Username typed into the friends view's add field.
     pub friend_input: TextInput,
     pub profile: Option<ProfileView>,
@@ -438,6 +444,9 @@ impl WcordApp {
             self_deaf: false,
             relationships: Vec::new(),
             friends_open: false,
+            members_loading: HashSet::new(),
+            members_complete: HashSet::new(),
+            members_next: HashMap::new(),
             friend_input: TextInput::default(),
             profile: None,
             profile_scroll: 0.0,
@@ -1015,6 +1024,23 @@ impl WcordApp {
                     panel.preview = Some(*invite);
                 }
             }
+            RestOutcome::GuildMembers { guild_id, members } => {
+                let count = members.len();
+                let last = members
+                    .last()
+                    .and_then(|member| member.user.as_ref().map(|user| user.id));
+                self.state.merge_members(guild_id, members);
+                self.members_loading.remove(&guild_id);
+                match last {
+                    Some(last) if count >= 1000 => {
+                        self.members_next.insert(guild_id, Some(last));
+                    }
+                    _ => {
+                        self.members_next.remove(&guild_id);
+                        self.members_complete.insert(guild_id);
+                    }
+                }
+            }
             RestOutcome::DiscoverableGuilds { guilds, total, offset } => {
                 if let Some(panel) = &mut self.add_server {
                     panel.discover_loading = false;
@@ -1068,6 +1094,9 @@ impl WcordApp {
                 self.toast_text("thread created");
             }
             RestOutcome::Error { status, message, retry_after } => {
+                if let Pending::GuildMembers { guild_id } = pending {
+                    self.members_loading.remove(&guild_id);
+                }
                 let text = match status {
                     Some(status) => format!("request failed ({status}): {message}"),
                     None => format!("request failed: {message}"),
@@ -1121,6 +1150,7 @@ impl WcordApp {
                 })
             {
                 self.active_guild = Some(guild_id);
+                self.load_members(guild_id);
                 self.select_channel(id);
                 self.auto_selected = true;
                 return;
@@ -1174,6 +1204,9 @@ impl WcordApp {
         self.active_guild = guild_id;
         self.channel_scroll = 0.0;
         self.member_scroll = 0.0;
+        if let Some(guild_id) = guild_id {
+            self.load_members(guild_id);
+        }
         match guild_id {
             Some(guild_id) => {
                 if let Some(channel) = self.last_channel.get(&guild_id).copied() {
@@ -1292,8 +1325,19 @@ impl WcordApp {
 
     // ------------------------------------------------------------ messages
 
+    /// Whether the account may post in the open channel.
+    pub fn can_send_here(&self) -> bool {
+        match (self.active_channel, self.state.me.as_ref()) {
+            (Some(channel), Some(me)) => self.state.can_send_messages(channel, me.id),
+            _ => true,
+        }
+    }
+
     pub fn send_composer(&mut self) {
         let Some(channel_id) = self.active_channel else { return };
+        if !self.can_send_here() {
+            return;
+        }
         let content = self.composer.text.trim().to_string();
         // Discord accepts attachment-only messages, but an edit needs text.
         if content.is_empty() && (self.attachments.is_empty() || self.editing.is_some()) {
@@ -1390,6 +1434,9 @@ impl WcordApp {
 
     pub fn send_typing(&mut self) {
         let Some(channel_id) = self.active_channel else { return };
+        if !self.can_send_here() {
+            return;
+        }
         let now = Instant::now();
         if self.last_typing_sent.map(|t| now.duration_since(t) < Duration::from_secs(8)).unwrap_or(false) {
             return;
@@ -1530,6 +1577,20 @@ impl WcordApp {
             .map(|guild| guild.name.clone())
             .unwrap_or_else(|| guild_id.to_string());
         self.request(Pending::JoinServer { label }, RestRequest::JoinGuild { guild_id });
+        self.dirty = true;
+    }
+
+    /// Fetch the next page of members for a guild (1000 per request).
+    pub fn load_members(&mut self, guild_id: Snowflake) {
+        if self.members_loading.contains(&guild_id) || self.members_complete.contains(&guild_id) {
+            return;
+        }
+        let after = *self.members_next.get(&guild_id).unwrap_or(&None);
+        self.members_loading.insert(guild_id);
+        self.request(
+            Pending::GuildMembers { guild_id },
+            RestRequest::FetchGuildMembers { guild_id, after, limit: 1000 },
+        );
         self.dirty = true;
     }
 

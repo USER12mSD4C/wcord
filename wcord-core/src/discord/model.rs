@@ -8,6 +8,30 @@ use serde::{Deserialize, Serialize};
 
 pub type Snowflake = u64;
 
+/// Discord sends permission bitfields as decimal strings.
+pub mod permission_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(match raw {
+            Some(serde_json::Value::String(text)) => text.parse().unwrap_or(0),
+            Some(serde_json::Value::Number(number)) => number.as_u64().unwrap_or(0),
+            _ => 0,
+        })
+    }
+
+    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+}
+
 /// Discord sends snowflakes as strings. Keep them as u64 in memory (8 bytes)
 /// and convert at the (de)serialization boundary.
 pub mod snowflake {
@@ -132,6 +156,27 @@ pub struct Role {
     pub position: i32,
     #[serde(default)]
     pub hoist: bool,
+    #[serde(default, with = "permission_bits")]
+    pub permissions: u64,
+}
+
+/// VIEW_AUDIT_LOG and friends live above this, SEND_MESSAGES is bit 11.
+pub const PERM_ADMINISTRATOR: u64 = 1 << 3;
+pub const PERM_SEND_MESSAGES: u64 = 1 << 11;
+pub const PERM_SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
+
+/// A channel or category permission overwrite.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PermissionOverwrite {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    /// 0 = role, 1 = member.
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+    #[serde(default, with = "permission_bits")]
+    pub allow: u64,
+    #[serde(default, with = "permission_bits")]
+    pub deny: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -255,6 +300,8 @@ pub struct Channel {
     /// Group DM icon hash.
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub permission_overwrites: Vec<PermissionOverwrite>,
 }
 
 pub const CHANNEL_TEXT: u8 = 0;
