@@ -373,6 +373,9 @@ pub struct WcordApp {
     pub add_server: Option<AddServer>,
     /// Voice channel we are connected to (None when not in voice).
     pub voice_channel: Option<Snowflake>,
+    /// Debug aid: join this voice channel as soon as its guild loads
+    /// (`WCORD_AUTOJOIN_VOICE`), used to exercise joins without a mouse.
+    autojoin_voice: Option<Snowflake>,
     pub voice_guild: Option<Snowflake>,
     voice_session_id: Option<String>,
     voice_server: Option<(String, String)>,
@@ -507,6 +510,9 @@ impl WcordApp {
             gif_picker: None,
             add_server: None,
             voice_channel: None,
+            autojoin_voice: std::env::var("WCORD_AUTOJOIN_VOICE")
+                .ok()
+                .and_then(|id| id.parse().ok()),
             voice_guild: None,
             voice_session_id: None,
             voice_server: None,
@@ -1032,9 +1038,11 @@ impl WcordApp {
                     self.auto_select();
                 }
                 self.request(Pending::Relationships, RestRequest::FetchRelationships);
+                self.maybe_autojoin_voice();
             }
             GatewayEvent::VoiceState(voice) => {
                 let me = self.state.me.as_ref().map(|me| me.id);
+                log::debug!("voice state event: user {} channel {:?}", voice.user_id, voice.channel_id);
                 if me != Some(voice.user_id) {
                     return;
                 }
@@ -1057,6 +1065,7 @@ impl WcordApp {
                 }
             }
             GatewayEvent::VoiceServerUpdate { guild_id, token, endpoint } => {
+                log::debug!("voice server event: guild {guild_id:?} endpoint {endpoint:?}");
                 if *guild_id == self.voice_guild {
                     if let Some(endpoint) = endpoint {
                         self.voice_server = Some((endpoint.clone(), token.clone()));
@@ -1071,6 +1080,7 @@ impl WcordApp {
                 if self.active_guild.is_none() {
                     self.auto_selected = false;
                 }
+                self.maybe_autojoin_voice();
             }
             GatewayEvent::MessageUpdate(message) => {
                 self.invalidate_plan(message.channel_id, message.id);
@@ -2051,6 +2061,7 @@ impl WcordApp {
         self.voice_server = None;
         self.voice_started = false;
         self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf);
+        log::debug!("join_voice: requested channel {channel_id} (guild {guild_id:?})");
         self.status_line = "joining voice...".into();
         self.dirty = true;
     }
@@ -2075,6 +2086,17 @@ impl WcordApp {
         self.voice_connected = false;
         self.network.voice_disconnect();
         self.dirty = true;
+    }
+
+    /// Debug aid: join the `WCORD_AUTOJOIN_VOICE` channel once it is known.
+    fn maybe_autojoin_voice(&mut self) {
+        if let Some(channel) = self.autojoin_voice {
+            log::debug!("autojoin: {} known: {}", channel, self.state.channel(channel).is_some());
+            if self.state.channel(channel).is_some() && self.voice_channel.is_none() {
+                self.autojoin_voice = None;
+                self.join_voice(channel);
+            }
+        }
     }
 
     pub fn toggle_mute(&mut self) {
@@ -2142,9 +2164,10 @@ impl WcordApp {
     pub fn handle_voice(&mut self, event: VoiceEvent) {
         match event {
             VoiceEvent::Connecting => self.status_line = "voice: connecting...".into(),
-            VoiceEvent::Connected { .. } => {
+            VoiceEvent::Connected { ssrc } => {
                 self.voice_connected = true;
                 self.status_line = "voice connected".into();
+                log::debug!("app: voice connected (ssrc {ssrc})");
             }
             VoiceEvent::Receiving { .. } => self.voice_connected = true,
             VoiceEvent::VideoSent { .. } => {}

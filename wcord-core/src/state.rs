@@ -530,11 +530,17 @@ impl ClientState {
         guild.channels.retain(|channel| !is_hidden_channel(&channel.name));
         guild.threads.retain(|channel| !is_hidden_channel(&channel.name));
         let guild = &guild;
+        // Channel objects nested in a guild payload omit `guild_id`; fill it
+        // in so voice joins, permissions and navigation know their guild.
         for channel in &guild.channels {
-            self.insert_channel(channel.clone());
+            let mut channel = channel.clone();
+            channel.guild_id = channel.guild_id.or(Some(guild.id));
+            self.insert_channel(channel);
         }
         for thread in &guild.threads {
-            self.insert_channel(thread.clone());
+            let mut thread = thread.clone();
+            thread.guild_id = thread.guild_id.or(Some(guild.id));
+            self.insert_channel(thread);
         }
         for member in &guild.members {
             if let Some(user) = &member.user {
@@ -940,6 +946,23 @@ mod tests {
         assert_eq!(state.guild_order, vec![10]);
         assert_eq!(state.guilds.get(&10).unwrap().name, "Test Guild");
         assert!(state.channel(11).is_some());
+    }
+
+    #[test]
+    fn guild_channels_get_their_guild_id() {
+        // Discord omits guild_id on channels nested in a guild payload; it
+        // must be filled in or voice joins are sent with a null guild.
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "Test Guild",
+            "channels": [{"id": "12", "type": 2, "name": "Voice"}],
+            "threads": [{"id": "13", "type": 11, "name": "thread", "parent_id": "12"}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        assert_eq!(state.channel(12).unwrap().guild_id, Some(10));
+        assert_eq!(state.channel(13).unwrap().guild_id, Some(10));
     }
 
     #[test]

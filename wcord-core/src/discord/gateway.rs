@@ -70,8 +70,11 @@ pub enum GatewayCommand {
     StreamCreate { guild_id: Option<Snowflake>, channel_id: Snowflake },
     /// Stop a Go Live stream (op 19).
     StreamDelete { stream_key: String },
-    /// Disconnect and stay idle.
+    /// Disconnect the current session and stay idle (a later Start
+    /// reconnects). Unlike `Shutdown` this keeps the gateway thread alive.
     Stop,
+    /// Terminate the gateway thread.
+    Shutdown,
 }
 
 /// Everything the UI needs to know from the gateway.
@@ -157,8 +160,10 @@ enum RunOutcome {
     InvalidSession { resumable: bool },
     /// Fatal: wait for a new Start command.
     Fatal { code: Option<u16>, reason: String },
-    /// UI asked us to stop.
+    /// UI asked us to stop: drop the session but keep the thread alive.
     Stopped,
+    /// UI asked us to quit.
+    Shutdown,
 }
 
 type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
@@ -193,7 +198,8 @@ pub fn run_gateway(
                 Ok(GatewayCommand::Presence { .. }) => continue,
                 Ok(GatewayCommand::VoiceState { .. }) => continue,
                 Ok(GatewayCommand::StreamCreate { .. }) | Ok(GatewayCommand::StreamDelete { .. }) => continue,
-                Ok(GatewayCommand::Stop) => return,
+                Ok(GatewayCommand::Stop) => continue,
+                Ok(GatewayCommand::Shutdown) => return,
                 Err(_) => return,
             }
         }
@@ -234,7 +240,11 @@ pub fn run_gateway(
         match outcome {
             Ok(()) => {}
             Err(outcome) => match outcome {
-                RunOutcome::Stopped => return,
+                RunOutcome::Stopped => {
+                    session = None;
+                    continue 'outer;
+                }
+                RunOutcome::Shutdown => return,
                 RunOutcome::Fatal { code, reason } => {
                     emit(GatewayEvent::Fatal { code, reason });
                     session = None;
@@ -297,6 +307,11 @@ fn sleep_interruptible(
         let left = deadline - now;
         match commands.recv_timeout(left.min(Duration::from_millis(200))) {
             Ok(GatewayCommand::Stop) => {
+                // Keep the thread alive: a later Start reconnects.
+                *session = None;
+                return false;
+            }
+            Ok(GatewayCommand::Shutdown) => {
                 *session = None;
                 *stop_requested = true;
                 return false;
@@ -463,6 +478,10 @@ fn run_socket(
                 Ok(GatewayCommand::Stop) => {
                     let _ = socket.close(None);
                     return Err(RunOutcome::Stopped);
+                }
+                Ok(GatewayCommand::Shutdown) => {
+                    let _ = socket.close(None);
+                    return Err(RunOutcome::Shutdown);
                 }
                 Ok(GatewayCommand::Presence { status }) => {
                     session.status = status.clone();
@@ -893,6 +912,26 @@ mod tests {
         }
         assert!(matches!(events[1], GatewayEvent::StreamServerUpdate { .. }));
         assert!(matches!(events[2], GatewayEvent::StreamDelete { .. }));
+    }
+
+    #[test]
+    fn stop_keeps_the_gateway_thread_alive_for_a_later_start() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut session = Some(Session::new("old".into(), "online".into()));
+        let mut stop_requested = false;
+        tx.send(GatewayCommand::Stop).unwrap();
+        tx.send(GatewayCommand::Start { token: "new".into(), status: "idle".into() }).unwrap();
+        // Stop drops the session but does not request a shutdown.
+        assert!(!sleep_interruptible(Duration::from_millis(500), &rx, &mut session, &mut stop_requested));
+        assert!(session.is_none());
+        assert!(!stop_requested);
+        // The queued Start is picked up next and reconnects.
+        assert!(sleep_interruptible(Duration::from_millis(500), &rx, &mut session, &mut stop_requested));
+        assert_eq!(session.as_ref().map(|s| s.token.as_str()), Some("new"));
+        // Shutdown is the only command that ends the thread.
+        tx.send(GatewayCommand::Shutdown).unwrap();
+        assert!(!sleep_interruptible(Duration::from_millis(500), &rx, &mut session, &mut stop_requested));
+        assert!(stop_requested);
     }
 
     #[test]

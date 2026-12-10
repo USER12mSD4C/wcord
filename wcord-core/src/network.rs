@@ -267,7 +267,7 @@ impl Network {
     }
 
     pub fn shutdown(mut self) {
-        let _ = self.gateway_tx.send(GatewayCommand::Stop);
+        let _ = self.gateway_tx.send(GatewayCommand::Shutdown);
         let _ = self.rest_tx.send(RestCommand::Stop);
         let _ = self.qr_tx.send(QrCommand::Stop);
         let _ = self.auth_tx.send(LoginCommand::Stop);
