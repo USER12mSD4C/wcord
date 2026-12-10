@@ -1552,7 +1552,7 @@ mod tests {
         }
         assert!(connected, "voice handshake did not complete");
 
-        network.start_screen_share(640, 480, 15);
+        network.start_screen_share(0, 0, 640, 480, 15);
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut packets = 0u64;
         let mut waiting = 0u64;
