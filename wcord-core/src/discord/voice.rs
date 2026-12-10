@@ -1272,6 +1272,144 @@ mod tests {
         network.shutdown();
     }
 
+    /// Joins a real voice channel, starts a Go Live stream and opens the
+    /// stream media socket. Requires the same env vars as the voice test.
+    #[test]
+    #[ignore = "starts a real Go Live stream with a live account"]
+    fn live_stream_handshake() {
+        use crate::discord::gateway::{GatewayEvent, DEFAULT_GATEWAY_URL, DEFAULT_USER_INTENTS};
+        use crate::discord::rest::API_BASE;
+        use crate::network::{NetMsg, Network};
+        use std::sync::Arc;
+
+        let token = std::env::var("WCORD_TOKEN").expect("WCORD_TOKEN");
+        let guild: u64 = std::env::var("WCORD_VOICE_GUILD").expect("WCORD_VOICE_GUILD").parse().unwrap();
+        let channel: u64 = std::env::var("WCORD_VOICE_CHANNEL").expect("WCORD_VOICE_CHANNEL").parse().unwrap();
+
+        let network = Network::spawn(Arc::new(|| {}), DEFAULT_GATEWAY_URL.to_string(), API_BASE.to_string(), Some(DEFAULT_USER_INTENTS));
+        network.start(&token, "online");
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let (mut user_id, mut session_id) = (None, None);
+        while Instant::now() < deadline && session_id.is_none() {
+            for message in network.drain() {
+                if let NetMsg::Gateway(GatewayEvent::Ready(ready)) = message {
+                    user_id = Some(ready.user.id);
+                    session_id = Some(ready.session_id.clone());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let user_id = user_id.expect("READY");
+
+        network.voice_state(Some(guild), Some(channel), true, true);
+        let (mut voice_session_id, mut server) = (None, None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && (voice_session_id.is_none() || server.is_none()) {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Gateway(GatewayEvent::VoiceState(voice)) if voice.user_id == user_id => {
+                        voice_session_id = Some(voice.session_id.clone());
+                    }
+                    NetMsg::Gateway(GatewayEvent::VoiceServerUpdate { endpoint, token, .. }) => {
+                        server = Some((endpoint.unwrap_or_default(), token));
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (endpoint, voice_token) = server.expect("VOICE_SERVER_UPDATE");
+        let voice_session_id = voice_session_id.expect("VOICE_STATE_UPDATE");
+        network.voice_connect(Some(guild), Some(channel), user_id, &voice_session_id, &endpoint, &voice_token);
+
+        // Wait for the voice socket, then start the stream.
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut voice_connected = false;
+        while Instant::now() < deadline && !voice_connected {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Voice(VoiceEvent::Connected { ssrc }) => {
+                        eprintln!("voice connected, ssrc {ssrc}");
+                        voice_connected = true;
+                    }
+                    NetMsg::Voice(VoiceEvent::Error(error)) => panic!("voice error: {error}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(voice_connected, "voice handshake did not complete");
+        network.stream_create(Some(guild), channel);
+
+        let (mut stream_key, mut stream_server) = (None, None);
+        let mut rtc_ids: Option<(Option<u64>, Option<u64>)> = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && (stream_key.is_none() || stream_server.is_none()) {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Gateway(GatewayEvent::StreamCreate(stream)) => {
+                        eprintln!(
+                            "stream created: {} rtc server {:?} rtc channel {:?}",
+                            stream.stream_key, stream.rtc_server_id, stream.rtc_channel_id
+                        );
+                        stream_key = Some(stream.stream_key.clone());
+                        rtc_ids = Some((stream.rtc_server_id, stream.rtc_channel_id));
+                    }
+                    NetMsg::Gateway(GatewayEvent::StreamServerUpdate { stream_key, endpoint, token }) => {
+                        eprintln!("stream server: {stream_key} endpoint {endpoint}");
+                        stream_server = Some((endpoint, token));
+                    }
+                    NetMsg::Gateway(GatewayEvent::StreamDelete { stream_key, .. }) => {
+                        panic!("stream was deleted: {stream_key}");
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let stream_key = stream_key.expect("STREAM_CREATE");
+        let (stream_endpoint, stream_token) = stream_server.expect("STREAM_SERVER_UPDATE");
+        // The stream RTC connection identifies with the stream's own
+        // server/channel ids, not the voice channel's.
+        let (rtc_server, rtc_channel) = rtc_ids.expect("STREAM_CREATE ids");
+        network.stream_connect(
+            stream_key.clone(),
+            Some(rtc_server.unwrap_or(guild)),
+            rtc_channel.unwrap_or(channel),
+            user_id,
+            &voice_session_id,
+            &stream_endpoint,
+            &stream_token,
+        );
+
+        // The stream worker emits its own Connecting/Connected on the shared
+        // voice event channel; wait for the second Connected.
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut stream_connected = false;
+        while Instant::now() < deadline && !stream_connected {
+            for message in network.drain() {
+                match message {
+                    NetMsg::Voice(VoiceEvent::Connected { ssrc }) => {
+                        eprintln!("stream socket connected, ssrc {ssrc}");
+                        stream_connected = true;
+                    }
+                    NetMsg::Voice(VoiceEvent::Error(error)) => panic!("stream error: {error}"),
+                    NetMsg::Voice(other) => eprintln!("stream event: {other:?}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        network.stream_delete(stream_key.clone());
+        network.stream_disconnect();
+        network.voice_disconnect();
+        network.voice_state(Some(guild), None, true, true);
+        std::thread::sleep(Duration::from_millis(300));
+        network.shutdown();
+        assert!(stream_connected, "stream media handshake did not complete");
+    }
+
     /// Full handshake against a mock voice gateway and UDP socket. With
     /// `streams` set it runs as a Go Live media connection instead of voice.
     fn mock_handshake(streams: Option<Value>) {

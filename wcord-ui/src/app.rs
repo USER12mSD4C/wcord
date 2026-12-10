@@ -1080,15 +1080,19 @@ impl WcordApp {
                 }
                 // Join the stream's media server (the socket that carries its
                 // video tracks) once the gateway hands out endpoint + token.
-                let channel = self
+                // The stream's RTC connection uses its own server/channel ids.
+                let (server, channel) = self
                     .stream
                     .as_ref()
-                    .and_then(|stream| stream.rtc_channel_id)
-                    .or(self.voice_channel);
+                    .map(|stream| (stream.rtc_server_id, stream.rtc_channel_id))
+                    .unwrap_or((None, None));
+                let channel = channel.or(self.voice_channel);
                 if let (Some(channel), Some(session), Some(me)) =
                     (channel, self.voice_session_id.clone(), self.state.me.clone())
                 {
-                    let guild = self.stream.as_ref().and_then(|stream| stream.guild_id());
+                    let guild = server
+                        .or_else(|| self.stream.as_ref().and_then(|stream| stream.guild_id()))
+                        .or(self.voice_guild);
                     self.network
                         .stream_connect(stream_key.clone(), guild, channel, me.id, &session, &endpoint, &token);
                 }
