@@ -738,6 +738,28 @@ mod tests {
         assert!(units.iter().any(|unit| unit[0] & 0x1F == 5), "IDR");
     }
 
+    /// The portal hands out a socket fd; the daemon's own socket is the
+    /// same kind of descriptor, so this exercises the fd connection path.
+    #[test]
+    #[ignore = "connects to the local PipeWire daemon"]
+    fn connects_over_a_file_descriptor() {
+        use std::os::fd::IntoRawFd;
+
+        let runtime = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        let socket = std::os::unix::net::UnixStream::connect(format!("{runtime}/pipewire-0"))
+            .expect("daemon socket");
+        let mut pipewire = Pipewire::connect_fd(socket.into_raw_fd()).expect("connect_fd");
+        let stream = pipewire
+            .video_stream(
+                "wcord-test-fd-source",
+                StreamDirection::Source,
+                None,
+                VideoFormat { width: 160, height: 120, fps: 15 },
+            )
+            .expect("stream over fd");
+        assert_ne!(stream.node_id(), 0, "stream created on the fd connection");
+    }
+
     #[test]
     #[ignore = "connects to the local PipeWire daemon"]
     fn connects_to_the_pipewire_daemon() {
