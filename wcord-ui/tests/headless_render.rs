@@ -7,9 +7,9 @@ use std::sync::Arc;
 use wcord_core::discord::gateway::GatewayEvent;
 use wcord_core::discord::login::LoginEvent;
 use wcord_core::discord::model::GifResult;
-use wcord_core::discord::model::{Channel, Guild, Message};
+use wcord_core::discord::model::{Channel, Guild, Invite, InviteGuild, Message};
 use wcord_core::{Config, Network};
-use wcord_ui::app::{GifPicker, LoginField, Screen, WcordApp};
+use wcord_ui::app::{invite_code, toggle_gif, GifPicker, LoginField, Pending, Screen, WcordApp};
 use yhandi_engine::ui::{TextMeasurer, UiCanvas};
 
 fn test_app() -> WcordApp {
@@ -280,6 +280,7 @@ fn gif_picker_draws_results() {
         }],
         loading: false,
         scroll: 0.0,
+        saved: false,
     });
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
@@ -368,4 +369,90 @@ fn settings_overlay_draws_and_registers_rows() {
     assert!(text.contains("Themes"), "{text}");
     assert!(!app.settings_entries.is_empty());
     assert!(!app.hit.settings_rows.is_empty());
+}
+
+#[test]
+fn invite_links_and_gif_saving() {
+    assert_eq!(invite_code("https://discord.gg/abc123"), "abc123");
+    assert_eq!(invite_code("https://discord.com/invite/xyz?event=1"), "xyz");
+    assert_eq!(invite_code("  plain-code/  "), "plain-code");
+    assert_eq!(invite_code(""), "");
+
+    let gif = GifResult { id: "1".into(), src: "https://x/cat.gif".into(), ..Default::default() };
+    let mut saved = Vec::new();
+    assert!(toggle_gif(&mut saved, gif.clone()));
+    assert_eq!(saved.len(), 1);
+    assert!(!toggle_gif(&mut saved, gif));
+    assert!(saved.is_empty());
+}
+
+#[test]
+fn add_server_dialog_previews_and_joins() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.open_add_server();
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Add a server"), "{text}");
+    assert!(text.contains("Join with invite"), "{text}");
+    assert!(text.contains("Discover servers"), "{text}");
+    assert!(app.hit.add_server_input.w > 0.0);
+    assert!(app.hit.add_server_button.w > 0.0, "rail has a plus button");
+    assert_eq!(app.hit.add_server_tabs.len(), 2);
+
+    // A resolved invite shows the guild preview and a join button.
+    if let Some(panel) = &mut app.add_server {
+        panel.preview = Some(Invite {
+            code: "abc".into(),
+            guild: Some(InviteGuild { id: 99, name: "Cool Server".into(), ..Default::default() }),
+            approximate_member_count: Some(1234),
+            approximate_presence_count: Some(56),
+            ..Default::default()
+        });
+    }
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Cool Server"), "{text}");
+    assert!(text.contains("1234 members - 56 online"), "{text}");
+    assert!(app.hit.add_server_join.w > 0.0);
+    app.join_invite();
+    assert!(app.pending.values().any(|pending| matches!(pending, Pending::JoinServer { .. })));
+}
+
+#[test]
+fn saved_gifs_have_their_own_tab() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let gif = GifResult { id: "1".into(), title: "cat".into(), src: "http://127.0.0.1:1/cat.gif".into(), ..Default::default() };
+    app.config.saved_gifs = vec![gif.clone()];
+    app.gif_picker = Some(GifPicker { results: vec![gif], saved: true, ..Default::default() });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Saved"), "{text}");
+    assert_eq!(app.hit.gif_tabs.len(), 2);
+    assert_eq!(app.hit.gif_stars.len(), 1);
+}
+
+#[test]
+fn attachments_can_be_sent_without_text() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.active_channel = Some(11);
+    let path = std::env::temp_dir().join(format!("wcord-attach-{}", std::process::id()));
+    std::fs::write(&path, b"data").unwrap();
+    app.attachments.push(path.clone());
+    app.composer.clear();
+    app.send_composer();
+    assert!(
+        app.pending.values().any(|pending| matches!(pending, Pending::Send { files, .. } if !files.is_empty())),
+        "attachment-only send queued"
+    );
+    assert!(app.attachments.is_empty());
+    std::fs::remove_file(&path).ok();
 }

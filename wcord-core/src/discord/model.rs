@@ -339,6 +339,27 @@ pub struct Embed {
     pub title: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub image: Option<EmbedMedia>,
+    #[serde(default)]
+    pub thumbnail: Option<EmbedMedia>,
+    #[serde(default)]
+    pub video: Option<EmbedMedia>,
+}
+
+/// One media field of an embed (image, thumbnail or video).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EmbedMedia {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -460,8 +481,75 @@ pub struct Reaction {
     pub emoji: ReactionEmoji,
 }
 
+/// A resolved Discord invite.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Invite {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+    #[serde(default)]
+    pub guild: Option<InviteGuild>,
+    #[serde(default)]
+    pub channel: Option<InviteChannel>,
+    #[serde(default)]
+    pub approximate_member_count: Option<u64>,
+    #[serde(default)]
+    pub approximate_presence_count: Option<u64>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// Partial guild inside an invite preview.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct InviteGuild {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub splash: Option<String>,
+    #[serde(default)]
+    pub banner: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct InviteChannel {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+}
+
+/// One entry of the public server directory.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct DiscoverableGuild {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub splash: Option<String>,
+    #[serde(default)]
+    pub banner: Option<String>,
+    #[serde(default)]
+    pub approximate_member_count: Option<u64>,
+    #[serde(default)]
+    pub approximate_presence_count: Option<u64>,
+}
+
 /// One result from Discord's GIF proxy.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct GifResult {
     #[serde(default)]
     pub id: String,

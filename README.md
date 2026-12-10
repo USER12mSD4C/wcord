@@ -72,23 +72,29 @@ Notes:
 **UI (`wcord-ui`, on yhandi)**
 
 - Guild rail with icons, channel/category sidebar, DM list, unread and
-  mention badges.
+  mention badges. The green plus opens the add-server dialog: resolve an
+  invite (and join it) or browse the public server directory
+  (`/discoverable-guilds`) and join from there.
 - Messages: grouping, replies, markdown stripping, mention/emoji resolution,
   role colors, inline image attachments (GIFs show their first frame), file
-  attachments, embeds, reaction pills (click to add/remove; custom and unicode
-  emoji rendered as images). Unicode emoji in message text are drawn as
-  Twemoji images.
+  attachments, embeds (including embed images, so sent GIFs show up instead of
+  just a link), reaction pills (click to add/remove; custom and unicode emoji
+  rendered as images). Unicode emoji in message text are drawn as Twemoji
+  images.
 - Avatars and guild icons are real images fetched from Discord's CDN, decoded
   on a worker thread and cached on disk with a bounded memory budget.
-- Composer with wrapping, cursor editing, clipboard (text and images),
-  reply and edit modes, optimistic sends with nonce de-duplication, and
+- Composer with wrapping, cursor editing, clipboard text/images/files
+  (Wayland through `wl-copy`/`wl-paste`, arboard elsewhere), attachment-only
+  messages, reply and edit modes, optimistic sends with nonce de-duplication, and
   drag-and-drop file uploads with a full-window drop overlay (multipart REST,
   up to 5 files per message). The attach button opens the system file
   chooser.
 - Emoji picker: insert into the composer, or react to any message (images
   included) from the hover action bar.
-- Inline image attachments open in a full-window viewer (click to open,
-  click or Esc to close).
+- Inline image attachments open in a full-window viewer at full resolution
+  (click to open, click or Esc to close).
+- GIF picker backed by Discord's proxy, with a locally saved list (star a GIF
+  to keep it in the Saved tab).
 - Member list with avatars and presence; click a member to open their
   profile (banner, roles, bio, mutual servers, member since) with a Message
   button that opens the DM.
@@ -196,9 +202,10 @@ primitives and text.
 
 ## Known limitations
 
-- No voice/video yet (Opus, UDP voice gateway, audio device handling).
-- Emoji are not rendered as color glyphs; custom emoji are shown as `:name:`.
-  The font atlas is outline-based, so color emoji would need bundled images.
+- Voice joins, plays and sends audio, but there is no video/screen share yet.
+- Discord's own saved GIFs live in account settings that the public API does
+  not expose; the Saved tab is local to wcord. Trending GIFs come from
+  Discord's proxy and can be sparse depending on region/account.
 - Threads show only active (non-archived) threads, capped at 12 per channel.
   No slash commands and no forum views yet.
 - Login is email/password/MFA or QR; both can be captcha-challenged by

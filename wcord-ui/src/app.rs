@@ -96,7 +96,27 @@ pub struct ProfileView {
     pub data: Option<UserProfile>,
 }
 
-/// One row of the in-app file browser.
+/// Which tab the add-server panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddServerTab {
+    #[default]
+    Invite,
+    Discover,
+}
+
+/// Add-server dialog: invite preview or the public server directory.
+#[derive(Debug, Clone, Default)]
+pub struct AddServer {
+    pub tab: AddServerTab,
+    pub invite: TextInput,
+    pub preview: Option<Invite>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub guilds: Vec<DiscoverableGuild>,
+    pub discover_loading: bool,
+    pub discover_total: u32,
+}
+
 /// GIF search popover, backed by Discord's GIF proxy.
 #[derive(Debug, Clone, Default)]
 pub struct GifPicker {
@@ -104,6 +124,8 @@ pub struct GifPicker {
     pub results: Vec<GifResult>,
     pub loading: bool,
     pub scroll: f32,
+    /// Show the locally saved GIFs instead of the trending/search results.
+    pub saved: bool,
 }
 
 /// Small emoji grid, either reacting to a message or inserting into the
@@ -140,6 +162,9 @@ pub enum Pending {
     JoinThread { thread_id: Snowflake },
     Relationships,
     FriendAction { action: FriendAction },
+    ResolveInvite,
+    JoinServer { label: String },
+    DiscoverGuilds,
     Profile { user_id: Snowflake },
     Ack,
     Reaction,
@@ -205,6 +230,8 @@ pub struct Hitboxes {
     pub composer_emoji: Rect,
     pub composer_gif: Rect,
     pub gif_cells: Vec<(String, Rect)>,
+    pub gif_stars: Vec<(GifResult, Rect)>,
+    pub gif_tabs: Vec<(bool, Rect)>,
     pub gif_search: Rect,
     pub gif_close: Rect,
     pub gif_panel: Rect,
@@ -216,6 +243,14 @@ pub struct Hitboxes {
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_message: Rect,
+    pub add_server_button: Rect,
+    pub add_server_panel: Rect,
+    pub add_server_close: Rect,
+    pub add_server_tabs: Vec<(AddServerTab, Rect)>,
+    pub add_server_input: Rect,
+    pub add_server_resolve: Rect,
+    pub add_server_join: Rect,
+    pub add_server_rows: Vec<(Snowflake, Rect)>,
     pub composer: Rect,
     pub login_retry: Rect,
     pub login_cancel: Rect,
@@ -277,6 +312,8 @@ pub struct WcordApp {
     pub viewer: Option<ViewerImage>,
     pub emoji_picker: Option<EmojiPicker>,
     pub gif_picker: Option<GifPicker>,
+    /// Add-server dialog (invite join or server discovery).
+    pub add_server: Option<AddServer>,
     /// Voice channel we are connected to (None when not in voice).
     pub voice_channel: Option<Snowflake>,
     pub voice_guild: Option<Snowflake>,
@@ -385,6 +422,7 @@ impl WcordApp {
             viewer: None,
             emoji_picker: None,
             gif_picker: None,
+            add_server: None,
             voice_channel: None,
             voice_guild: None,
             voice_session_id: None,
@@ -949,11 +987,37 @@ impl WcordApp {
                 self.state.remove_message(channel_id, message_id);
             }
             RestOutcome::Typing | RestOutcome::Acked => {}
-            RestOutcome::Done => {
-                if let Pending::FriendAction { .. } = pending {
+            RestOutcome::Done => match pending {
+                Pending::FriendAction { .. } => {
                     // The action went through; re-read the list so the entry
                     // moves to its new section.
                     self.request(Pending::Relationships, RestRequest::FetchRelationships);
+                }
+                Pending::JoinServer { label } => {
+                    self.add_server = None;
+                    self.toast_text(format!("joined {label}"));
+                }
+                _ => {}
+            },
+            RestOutcome::Invite(invite) => {
+                if let Some(panel) = &mut self.add_server {
+                    panel.loading = false;
+                    panel.error = invite
+                        .guild
+                        .is_none()
+                        .then(|| "that invite is not for a server".to_string());
+                    panel.preview = Some(*invite);
+                }
+            }
+            RestOutcome::DiscoverableGuilds { guilds, total, offset } => {
+                if let Some(panel) = &mut self.add_server {
+                    panel.discover_loading = false;
+                    panel.discover_total = total;
+                    if offset == 0 {
+                        panel.guilds = guilds;
+                    } else {
+                        panel.guilds.extend(guilds);
+                    }
                 }
             }
             RestOutcome::Relationships(relationships) => {
@@ -1225,7 +1289,8 @@ impl WcordApp {
     pub fn send_composer(&mut self) {
         let Some(channel_id) = self.active_channel else { return };
         let content = self.composer.text.trim().to_string();
-        if content.is_empty() {
+        // Discord accepts attachment-only messages, but an edit needs text.
+        if content.is_empty() && (self.attachments.is_empty() || self.editing.is_some()) {
             return;
         }
         if let Some(edit) = self.editing.clone() {
@@ -1391,6 +1456,76 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    // ----------------------------------------------------------- add server
+
+    /// Open the add-server dialog and load the directory.
+    pub fn open_add_server(&mut self) {
+        self.add_server = Some(AddServer::default());
+        self.load_discovery();
+        self.dirty = true;
+    }
+
+    pub fn close_add_server(&mut self) {
+        self.add_server = None;
+        self.dirty = true;
+    }
+
+    /// Resolve whatever invite link or code is in the input.
+    pub fn resolve_invite(&mut self) {
+        let Some(panel) = &mut self.add_server else { return };
+        let code = invite_code(&panel.invite.text);
+        if code.is_empty() {
+            panel.error = Some("paste an invite link or code".into());
+            self.dirty = true;
+            return;
+        }
+        panel.loading = true;
+        panel.error = None;
+        panel.preview = None;
+        self.request(Pending::ResolveInvite, RestRequest::ResolveInvite { code });
+        self.dirty = true;
+    }
+
+    /// Accept the previewed invite.
+    pub fn join_invite(&mut self) {
+        let Some(panel) = &self.add_server else { return };
+        let Some(preview) = &panel.preview else { return };
+        let code = preview.code.clone();
+        let label = preview
+            .guild
+            .as_ref()
+            .map(|guild| guild.name.clone())
+            .unwrap_or_else(|| code.clone());
+        self.request(Pending::JoinServer { label }, RestRequest::JoinInvite { code });
+        self.dirty = true;
+    }
+
+    /// Join a guild from the public directory.
+    pub fn join_discoverable(&mut self, guild_id: Snowflake) {
+        let label = self
+            .add_server
+            .as_ref()
+            .and_then(|panel| panel.guilds.iter().find(|guild| guild.id == guild_id))
+            .map(|guild| guild.name.clone())
+            .unwrap_or_else(|| guild_id.to_string());
+        self.request(Pending::JoinServer { label }, RestRequest::JoinGuild { guild_id });
+        self.dirty = true;
+    }
+
+    /// Fetch the first page of the server directory once.
+    pub fn load_discovery(&mut self) {
+        let Some(panel) = &mut self.add_server else { return };
+        if panel.discover_loading || !panel.guilds.is_empty() {
+            return;
+        }
+        panel.discover_loading = true;
+        self.request(
+            Pending::DiscoverGuilds,
+            RestRequest::FetchDiscoverableGuilds { offset: 0, limit: 30 },
+        );
+        self.dirty = true;
+    }
+
     // --------------------------------------------------------------- voice
 
     /// Join a voice channel, or leave it if we are already connected there.
@@ -1507,6 +1642,14 @@ impl WcordApp {
             picker.loading = true;
         }
         self.request(Pending::Gifs, RestRequest::SearchGifs { query });
+        self.dirty = true;
+    }
+
+    /// Add or remove a GIF in the locally saved list.
+    pub fn toggle_saved_gif(&mut self, gif: GifResult) {
+        let saved = toggle_gif(&mut self.config.saved_gifs, gif);
+        self.toast_text(if saved { "GIF saved" } else { "GIF removed from saved" });
+        self.save_config();
         self.dirty = true;
     }
 
@@ -1761,6 +1904,26 @@ impl WcordApp {
     pub fn command_dir(&self) -> PathBuf {
         config_dir()
     }
+}
+
+/// Add `gif` to `list` or remove it when already present. Returns whether it
+/// is saved afterwards.
+pub fn toggle_gif(list: &mut Vec<GifResult>, gif: GifResult) -> bool {
+    if let Some(index) = list.iter().position(|saved| saved.src == gif.src) {
+        list.remove(index);
+        false
+    } else {
+        list.push(gif);
+        true
+    }
+}
+
+/// Extract the invite code from a link (`discord.gg/x`, `discord.com/invite/x`)
+/// or a bare code.
+pub fn invite_code(input: &str) -> String {
+    let trimmed = input.trim().trim_end_matches('/');
+    let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    last.split(['?', '#']).next().unwrap_or(last).trim().to_string()
 }
 
 pub fn now_millis() -> u64 {

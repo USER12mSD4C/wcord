@@ -473,9 +473,11 @@ pub fn image_attachment(url: &str, content_type: Option<&str>) -> bool {
     let by_type = content_type
         .map(|t| t.starts_with("image/"))
         .unwrap_or(false);
+    // Ignore query strings and fragments on CDN URLs.
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
     let by_ext = [".png", ".jpg", ".jpeg", ".webp", ".gif"]
         .iter()
-        .any(|ext| url.to_ascii_lowercase().ends_with(ext));
+        .any(|ext| path.ends_with(ext));
     by_type || by_ext
 }
 

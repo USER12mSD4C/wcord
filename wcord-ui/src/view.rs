@@ -2,14 +2,14 @@
 //! exposes raw primitives), which keeps scrolling and clipping exact and
 //! avoids a retain-mode widget tree.
 
-use crate::app::{now_millis, FriendAction, Hitboxes, LoginField, LoginMode, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
+use crate::app::{now_millis, AddServerTab, FriendAction, Hitboxes, LoginField, LoginMode, Rect, Screen, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
 use crate::theme::{Color, Theme};
 use crate::widgets::{
-    display_text, message_date, message_time, mix, qr_layout, role_color, text_width,
-    truncate_width, with_alpha, wrap_text, lighten,
+    display_text, display_text_keep_emoji, message_date, message_time, mix, qr_layout, role_color,
+    text_width, truncate_width, with_alpha, wrap_text, lighten,
 };
 use glam::{Vec2, Vec4};
-use wcord_core::discord::model::{Message, Reaction, Snowflake};
+use wcord_core::discord::model::{GifResult, Message, Reaction, Snowflake};
 use wcord_core::state::Connection;
 use yhandi_engine::ui::{FontType, UiCanvas, UiPrimitive, UiTextCommand, UiTextSpan};
 
@@ -369,7 +369,8 @@ impl WcordApp {
         // Custom emoji <:name:id> -> :name:
         content = replace_emoji(&content);
         let content = strip_markdown(&content);
-        display_text(&content)
+        // Keep emoji: draw_emoji_text renders them as images.
+        display_text_keep_emoji(&content)
     }
 
     fn plan_message(&self, message: &Message, previous: Option<&Message>, width: f32) -> MsgPlan {
@@ -392,7 +393,12 @@ impl WcordApp {
             .get(&(message.channel_id, message.id))
             .cloned()
             .unwrap_or_else(|| self.render_content(message));
-        let mut lines = wrap_text(&content, width, MSG_FONT, false);
+        let bare = content.trim();
+        let bare_media = !bare.contains(char::is_whitespace)
+            && bare.starts_with("http")
+            && crate::media::image_attachment(bare, None);
+        // A bare media link renders as the image only, like Discord.
+        let mut lines = if bare_media { Vec::new() } else { wrap_text(&content, width, MSG_FONT, false) };
         if lines.len() > 24 {
             lines.truncate(24);
             lines.push("... (message truncated)".into());
@@ -437,6 +443,34 @@ impl WcordApp {
                 (display_text(&title), lines)
             })
             .collect();
+        // GIF and media embeds (Tenor/Klipy links unfurl into these).
+        for embed in message.embeds.iter().take(2) {
+            if images.len() >= 2 {
+                break;
+            }
+            let media = embed
+                .image
+                .as_ref()
+                .or(embed.thumbnail.as_ref())
+                .or(embed.video.as_ref());
+            let Some(media) = media else { continue };
+            if !crate::media::image_attachment(&media.url, None) {
+                continue;
+            }
+            images.push(ImagePlan {
+                id: crate::media::url_id(&media.url),
+                url: media.url.clone(),
+                filename: embed.title.clone().unwrap_or_else(|| "embed".into()),
+            });
+        }
+        // A bare image URL in the content renders inline too.
+        if images.len() < 2 && bare_media {
+            images.push(ImagePlan {
+                id: crate::media::url_id(bare),
+                url: bare.to_string(),
+                filename: "image".into(),
+            });
+        }
 
         let mentioned = message
             .mentions
@@ -684,6 +718,7 @@ impl WcordApp {
         self.draw_toast(&mut paint, screen);
         self.draw_emoji_picker(&mut paint, screen);
         self.draw_gif_picker(&mut paint, screen);
+        self.draw_add_server(&mut paint, screen);
         self.draw_viewer(&mut paint, screen);
         paint.layer = 2.0;
         self.draw_drop_overlay(&mut paint, screen);
@@ -765,12 +800,29 @@ impl WcordApp {
         paint.centered_text(close.x + close.w / 2.0, close.y + 4.0, "x", 13.0, self.theme.text_normal, false);
         self.hit.gif_close = close;
 
-        let grid = Rect::new(panel.x + 10.0, search.bottom() + 8.0, panel.w - 20.0, panel.bottom() - search.bottom() - 18.0);
+        // Trending / Saved tabs.
+        let mut tab_x = panel.x + 10.0;
+        for (saved, label) in [(false, "Trending"), (true, "Saved")] {
+            let width = text_width(label, 11.0, false) + 18.0;
+            let tab = Rect::new(tab_x, search.bottom() + 5.0, width, 20.0);
+            tab_x += width + 4.0;
+            let active = picker.saved == saved;
+            paint.rounded(
+                tab,
+                5.0,
+                if active { with_alpha(self.theme.accent, 0.35) } else if hovered(self.mouse, tab) { self.theme.background_hover } else { [0.0; 4] },
+            );
+            paint.text_in(tab, label, 11.0, if active { self.theme.text_bright } else { self.theme.text_muted }, false, width);
+            self.hit.gif_tabs.push((saved, tab));
+        }
+
+        let grid = Rect::new(panel.x + 10.0, search.bottom() + 30.0, panel.w - 20.0, panel.bottom() - search.bottom() - 40.0);
         let cols = 3usize;
         let gap = 6.0;
         let cell_w = (grid.w - gap * (cols as f32 - 1.0)) / cols as f32;
         let cell_h = 78.0;
-        let rows = picker.results.len().div_ceil(cols) as f32;
+        let shown: Vec<GifResult> = if picker.saved { self.config.saved_gifs.clone() } else { picker.results.clone() };
+        let rows = shown.len().div_ceil(cols) as f32;
         let max_scroll = (rows * (cell_h + gap) - grid.h).max(0.0);
         if let Some(current) = &mut self.gif_picker {
             current.scroll = current.scroll.clamp(0.0, max_scroll);
@@ -779,12 +831,13 @@ impl WcordApp {
 
         let old_clip = paint.clip;
         paint.clip = Some(grid);
-        if picker.loading {
+        if !picker.saved && picker.loading {
             paint.text_in(Rect::new(grid.x, grid.y, grid.w, 28.0), "loading GIFs...", 12.0, self.theme.text_muted, false, grid.w);
-        } else if picker.results.is_empty() {
-            paint.text_in(Rect::new(grid.x, grid.y, grid.w, 28.0), "no GIFs found", 12.0, self.theme.text_muted, false, grid.w);
+        } else if shown.is_empty() {
+            let text = if picker.saved { "no saved GIFs - hover a GIF and click the star" } else { "no GIFs found" };
+            paint.text_in(Rect::new(grid.x, grid.y, grid.w, 28.0), text, 12.0, self.theme.text_muted, false, grid.w);
         }
-        for (index, gif) in picker.results.iter().enumerate() {
+        for (index, gif) in shown.iter().enumerate() {
             let col = index % cols;
             let row = index / cols;
             let rect = Rect::new(
@@ -814,16 +867,196 @@ impl WcordApp {
             } else {
                 paint.centered_text(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0 - 6.0, "loading", 10.0, self.theme.text_muted, false);
             }
+            // Star toggles the local saved list.
+            let star = Rect::new(rect.right() - 22.0, rect.y + 4.0, 18.0, 18.0);
+            let is_saved = self.config.saved_gifs.iter().any(|saved| saved.src == gif.src);
+            paint.rounded(star, 9.0, with_alpha(self.theme.background_primary, 0.75));
+            paint.centered_text(star.x + star.w / 2.0, star.y + 2.0, if is_saved { "*" } else { "+" }, 13.0, if is_saved { self.theme.warning } else { self.theme.text_normal }, false);
+            self.hit.gif_stars.push((gif.clone(), star));
             self.hit.gif_cells.push((gif.src.clone(), rect));
         }
         paint.clip = old_clip;
+    }
+
+    /// Add-server dialog: join by invite or browse the public directory.
+    fn draw_add_server(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(panel_state) = self.add_server.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.45]);
+        let width = 520.0f32.min(screen.w - 32.0);
+        let height = 540.0f32.min(screen.h - 64.0);
+        let panel = Rect::new(
+            screen.x + (screen.w - width) / 2.0,
+            screen.y + (screen.h - height) / 2.0,
+            width,
+            height,
+        );
+        self.hit.add_server_panel = panel;
+        paint.rounded(panel, 10.0, self.theme.background_tertiary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        paint.text_top(panel.x + 18.0, panel.y + 14.0, "Add a server", 17.0, self.theme.text_bright, false);
+
+        let close = Rect::new(panel.right() - 38.0, panel.y + 12.0, 26.0, 26.0);
+        if hovered(self.mouse, close) {
+            paint.rounded(close, 5.0, self.theme.background_hover);
+        }
+        paint.centered_text(close.x + close.w / 2.0, close.y + 5.0, "x", 14.0, self.theme.text_normal, false);
+        self.hit.add_server_close = close;
+
+        // Invite / Discover tabs.
+        let mut tab_x = panel.x + 16.0;
+        for (tab, label) in [(AddServerTab::Invite, "Join with invite"), (AddServerTab::Discover, "Discover servers")] {
+            let tab_width = text_width(label, 12.0, false) + 20.0;
+            let rect = Rect::new(tab_x, panel.y + 44.0, tab_width, 26.0);
+            tab_x += tab_width + 6.0;
+            let active = panel_state.tab == tab;
+            paint.rounded(
+                rect,
+                6.0,
+                if active {
+                    with_alpha(self.theme.accent, 0.32)
+                } else if hovered(self.mouse, rect) {
+                    self.theme.background_hover
+                } else {
+                    [0.0; 4]
+                },
+            );
+            paint.text_in(rect, label, 12.0, if active { self.theme.text_bright } else { self.theme.text_muted }, false, tab_width);
+            self.hit.add_server_tabs.push((tab, rect));
+        }
+        paint.rect(
+            Rect::new(panel.x + 16.0, panel.y + 76.0, panel.w - 32.0, 1.0),
+            with_alpha(self.theme.border, 0.6),
+        );
+
+        match panel_state.tab {
+            AddServerTab::Invite => {
+                let input = Rect::new(panel.x + 16.0, panel.y + 92.0, panel.w - 32.0 - 92.0, 34.0);
+                paint.rounded(input, 6.0, self.theme.background_input);
+                paint.bordered(input, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.accent, 0.6));
+                if panel_state.invite.text.is_empty() {
+                    paint.text_in(input, "Paste an invite link, e.g. discord.gg/abc", 12.0, with_alpha(self.theme.text_muted, 0.8), false, input.w - 20.0);
+                } else {
+                    paint.text_in(input, &panel_state.invite.text, 13.0, self.theme.text_normal, false, input.w - 20.0);
+                }
+                self.hit.add_server_input = input;
+                let resolve = Rect::new(input.right() + 8.0, input.y, 84.0, 34.0);
+                paint.rounded(resolve, 6.0, if hovered(self.mouse, resolve) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+                paint.centered_text(resolve.x + resolve.w / 2.0, resolve.y + 9.0, "Look up", 12.0, [1.0; 4], false);
+                self.hit.add_server_resolve = resolve;
+
+                let mut y = input.bottom() + 12.0;
+                if let Some(error) = &panel_state.error {
+                    paint.text_top(panel.x + 18.0, y, error, 12.0, self.theme.danger, false);
+                    y += 22.0;
+                }
+                if panel_state.loading {
+                    paint.text_top(panel.x + 18.0, y, "looking up invite...", 12.0, self.theme.text_muted, false);
+                } else if let Some(preview) = &panel_state.preview {
+                    let card_h = (panel.bottom() - y - 16.0).clamp(120.0, 190.0);
+                    let card = Rect::new(panel.x + 16.0, y, panel.w - 32.0, card_h);
+                    paint.rounded(card, 8.0, self.theme.background_secondary);
+                    if let Some(guild) = &preview.guild {
+                        let mut text_y = card.y + 14.0;
+                        let icon_rect = Rect::new(card.x + 14.0, card.y + 14.0, 56.0, 56.0);
+                        let mut drew_icon = false;
+                        if let Some(hash) = &guild.icon {
+                            let url = format!("https://cdn.discordapp.com/icons/{}/{}.png?size=64", guild.id, hash);
+                            let id = crate::media::url_id(&url);
+                            self.media.request(id, url, 64);
+                            if let Some(image) = self.media.get(id) {
+                                let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
+                                paint.image(id, icon_rect, w, h, rgba, [1.0; 4], 12.0);
+                                drew_icon = true;
+                            }
+                        }
+                        if !drew_icon {
+                            paint.rounded(icon_rect, 12.0, with_alpha(self.theme.accent, 0.4));
+                            paint.centered_text(icon_rect.x + 28.0, icon_rect.y + 18.0, &guild.name.chars().take(2).collect::<String>().to_uppercase(), 16.0, [1.0; 4], false);
+                        }
+                        let text_x = icon_rect.right() + 14.0;
+                        let text_w = card.right() - text_x - 14.0;
+                        paint.text_in(Rect::new(text_x, text_y, text_w, 22.0), &guild.name, 16.0, self.theme.text_bright, false, text_w);
+                        text_y += 24.0;
+                        let members = preview.approximate_member_count.unwrap_or(0);
+                        let online = preview.approximate_presence_count.unwrap_or(0);
+                        paint.text_in(Rect::new(text_x, text_y, text_w, 18.0), &format!("{members} members - {online} online"), 11.0, self.theme.success, false, text_w);
+                        text_y += 20.0;
+                        if let Some(description) = &guild.description {
+                            for line in wrap_text(&display_text(description), text_w, 11.0, false).into_iter().take(3) {
+                                paint.text_top(text_x, text_y, &line, 11.0, self.theme.text_muted, false);
+                                text_y += 15.0;
+                            }
+                        }
+                        let join = Rect::new(card.right() - 126.0, card.bottom() - 42.0, 112.0, 30.0);
+                        paint.rounded(join, 6.0, if hovered(self.mouse, join) { lighten(self.theme.success, 0.1) } else { self.theme.success });
+                        paint.centered_text(join.x + join.w / 2.0, join.y + 8.0, "Join server", 12.0, [1.0; 4], false);
+                        self.hit.add_server_join = join;
+                    } else {
+                        paint.text_in(card, "This invite is not for a server.", 12.0, self.theme.text_muted, false, card.w - 20.0);
+                    }
+                } else {
+                    paint.text_top(panel.x + 18.0, y, "Paste an invite from Discord to preview and join a server.", 12.0, self.theme.text_muted, false);
+                }
+            }
+            AddServerTab::Discover => {
+                let list = Rect::new(panel.x + 12.0, panel.y + 86.0, panel.w - 24.0, panel.h - 98.0);
+                paint.text_top(list.x + 6.0, list.y, &format!("{} public servers", panel_state.discover_total), 11.0, self.theme.text_muted, false);
+                if panel_state.discover_loading {
+                    paint.text_top(list.x + 6.0, list.y + 22.0, "loading servers...", 12.0, self.theme.text_muted, false);
+                    return;
+                }
+                let row_h = 50.0;
+                let mut y = list.y + 20.0;
+                let old_clip = paint.clip;
+                paint.clip = Some(list);
+                for guild in panel_state.guilds.iter() {
+                    if y + row_h > list.bottom() {
+                        break;
+                    }
+                    let row = Rect::new(list.x, y, list.w, row_h - 4.0);
+                    if hovered(self.mouse, row) {
+                        paint.rounded(row, 6.0, self.theme.background_hover);
+                    }
+                    let icon_rect = Rect::new(row.x + 8.0, row.y + 6.0, 32.0, 32.0);
+                    let mut drew_icon = false;
+                    if let Some(hash) = &guild.icon {
+                        let url = format!("https://cdn.discordapp.com/icons/{}/{}.png?size=32", guild.id, hash);
+                        let id = crate::media::url_id(&url);
+                        self.media.request(id, url, 32);
+                        if let Some(image) = self.media.get(id) {
+                            let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
+                            paint.image(id, icon_rect, w, h, rgba, [1.0; 4], 8.0);
+                            drew_icon = true;
+                        }
+                    }
+                    if !drew_icon {
+                        paint.rounded(icon_rect, 8.0, with_alpha(self.theme.accent, 0.4));
+                        paint.centered_text(icon_rect.x + 16.0, icon_rect.y + 9.0, &guild.name.chars().take(1).collect::<String>().to_uppercase(), 13.0, [1.0; 4], false);
+                    }
+                    let text_w = row.w - 120.0 - 80.0;
+                    paint.text_in(Rect::new(row.x + 48.0, row.y + 5.0, text_w, 20.0), &guild.name, 13.0, self.theme.text_bright, false, text_w);
+                    let members = guild.approximate_member_count.unwrap_or(0);
+                    let online = guild.approximate_presence_count.unwrap_or(0);
+                    paint.text_in(Rect::new(row.x + 48.0, row.y + 23.0, text_w, 16.0), &format!("{members} members - {online} online"), 10.0, self.theme.text_muted, false, text_w);
+                    let join = Rect::new(row.right() - 70.0, row.y + 8.0, 62.0, 26.0);
+                    paint.rounded(join, 6.0, if hovered(self.mouse, join) { lighten(self.theme.success, 0.1) } else { self.theme.success });
+                    paint.centered_text(join.x + join.w / 2.0, join.y + 6.0, "Join", 11.0, [1.0; 4], false);
+                    self.hit.add_server_rows.push((guild.id, join));
+                    y += row_h;
+                }
+                paint.clip = old_clip;
+            }
+        }
     }
 
     /// Full-window image viewer (click an image attachment to open it).
     fn draw_viewer(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(viewer) = self.viewer.clone() else { return };
         paint.rect(screen, [0.0, 0.0, 0.0, 0.82]);
-        let loaded = self.media.get(viewer.id).map(|img| (img.width, img.height, img.rgba.clone()));
+        // The inline attachment is cached at thumbnail size; the viewer needs
+        // its own full-quality copy under a separate id.
+        let view_id = crate::media::url_id(&format!("{}#viewer", viewer.url));
+        let loaded = self.media.get(view_id).map(|img| (img.width, img.height, img.rgba.clone()));
         match loaded {
             Some((w, h, rgba)) => {
                 let area = screen.inset(48.0);
@@ -834,10 +1067,10 @@ impl WcordApp {
                     w as f32 * scale,
                     h as f32 * scale,
                 );
-                paint.image(viewer.id, draw, w, h, rgba, [1.0; 4], 4.0);
+                paint.image(view_id, draw, w, h, rgba, [1.0; 4], 4.0);
             }
             None => {
-                self.media.request(viewer.id, viewer.url.clone(), 1024);
+                self.media.request(view_id, viewer.url.clone(), 1600);
                 paint.centered_text(
                     screen.x + screen.w / 2.0,
                     screen.y + screen.h / 2.0,
@@ -1205,7 +1438,7 @@ impl WcordApp {
         let step = size + 8.0;
         let x = rail.x + (rail.w - size) / 2.0;
         let guild_count = self.state.guild_order.len();
-        let total = 12.0 + (guild_count as f32 + 1.0) * step + 12.0;
+        let total = 12.0 + (guild_count as f32 + 2.0) * step + 12.0;
         self.max_guild_scroll = (total - rail.h).max(0.0);
         self.guild_scroll = self.guild_scroll.clamp(0.0, self.max_guild_scroll);
         let mut y = 12.0 - self.guild_scroll;
@@ -1270,6 +1503,16 @@ impl WcordApp {
                 paint.centered_text(badge.x + badge.w / 2.0, badge.y + 3.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
             }
             self.hit.guild_buttons.push((Some(guild_id), rect));
+        }
+
+        // Add-server button, like Discord's green plus.
+        let add = Rect::new(x, y, size, size);
+        if add.y >= rail.y && add.bottom() <= rail.bottom() {
+            let hover = hovered(mouse, add);
+            let bg = if hover { lighten(self.theme.success, 0.1) } else { self.theme.success };
+            paint.circle(Vec2::new(add.x + size / 2.0, add.y + size / 2.0), size / 2.0, bg);
+            paint.centered_text(add.x + size / 2.0, add.y + 14.0, "+", 24.0, [1.0; 4], false);
+            self.hit.add_server_button = add;
         }
         paint.clip = old_clip;
     }

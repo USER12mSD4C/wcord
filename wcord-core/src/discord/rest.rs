@@ -43,6 +43,14 @@ pub enum RestRequest {
     BlockUser { user_id: Snowflake },
     /// Full profile of a user (bio, banner, mutual servers, guild member).
     FetchUserProfile { user_id: Snowflake },
+    /// Resolve an invite code to its guild/channel preview.
+    ResolveInvite { code: String },
+    /// Accept an invite and join the guild.
+    JoinInvite { code: String },
+    /// Join a discoverable guild.
+    JoinGuild { guild_id: Snowflake },
+    /// One page of the public server directory.
+    FetchDiscoverableGuilds { offset: u32, limit: u16 },
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +69,8 @@ pub enum RestOutcome {
     Gifs(Vec<GifResult>),
     Relationships(Vec<Relationship>),
     Profile(Box<UserProfile>),
+    Invite(Box<Invite>),
+    DiscoverableGuilds { guilds: Vec<DiscoverableGuild>, total: u32, offset: u32 },
     Error { status: Option<u16>, message: String, retry_after: Option<f64> },
 }
 
@@ -147,14 +157,17 @@ impl RestRequest {
             RestRequest::JoinThread { .. } => "PUT",
             RestRequest::SearchGifs { .. }
             | RestRequest::FetchRelationships
-            | RestRequest::FetchUserProfile { .. } => "GET",
+            | RestRequest::FetchUserProfile { .. }
+            | RestRequest::ResolveInvite { .. }
+            | RestRequest::FetchDiscoverableGuilds { .. } => "GET",
             RestRequest::AddReaction { .. } => "PUT",
             RestRequest::AddFriend { .. } | RestRequest::BlockUser { .. } => "PUT",
             RestRequest::AddFriendByName { .. } => "POST",
             RestRequest::RemoveRelationship { .. } => "DELETE",
             RestRequest::RemoveReaction { .. } => "DELETE",
             RestRequest::SendTyping { .. } | RestRequest::AckMessage { .. } => "POST",
-            RestRequest::CreateDm { .. } => "POST",
+            RestRequest::CreateDm { .. } | RestRequest::JoinInvite { .. } => "POST",
+            RestRequest::JoinGuild { .. } => "PUT",
         }
     }
 
@@ -203,6 +216,19 @@ impl RestRequest {
             RestRequest::FetchUserProfile { user_id } => {
                 format!("{api_base}/users/{user_id}/profile?with_mutual_guilds=true")
             }
+            RestRequest::ResolveInvite { code } => format!(
+                "{api_base}/invites/{}?with_counts=true&with_expiration=true",
+                percent_encode(code)
+            ),
+            RestRequest::JoinInvite { code } => format!("{api_base}/invites/{}", percent_encode(code)),
+            RestRequest::JoinGuild { guild_id } => {
+                format!("{api_base}/guilds/{guild_id}/members/@me?lurker=false")
+            }
+            RestRequest::FetchDiscoverableGuilds { offset, limit } => format!(
+                "{api_base}/discoverable-guilds?limit={}&offset={}",
+                (*limit).clamp(1, 100),
+                offset
+            ),
             RestRequest::SearchGifs { query } => {
                 let query = query.trim();
                 if query.is_empty() {
@@ -247,6 +273,10 @@ impl RestRequest {
             | RestRequest::BlockUser { .. }
             | RestRequest::RemoveRelationship { .. } => format!("{} /users/@me/relationships", self.method()),
             RestRequest::FetchUserProfile { .. } => "GET /users/@me/profile".into(),
+            RestRequest::ResolveInvite { .. } => "GET /invites".into(),
+            RestRequest::JoinInvite { .. } => "POST /invites".into(),
+            RestRequest::JoinGuild { .. } => "PUT /guilds/members/@me".into(),
+            RestRequest::FetchDiscoverableGuilds { .. } => "GET /discoverable-guilds".into(),
         }
     }
 
@@ -267,6 +297,7 @@ impl RestRequest {
                 RequestBody::Json(json!({ "recipient_id": recipient_id.to_string() }))
             }
             RestRequest::AckMessage { .. } => RequestBody::Json(json!({ "token": null })),
+            RestRequest::JoinGuild { .. } => RequestBody::Json(json!({})),
             RestRequest::AddFriend { .. } => RequestBody::Json(json!({ "type": RELATIONSHIP_FRIEND })),
             RestRequest::BlockUser { .. } => RequestBody::Json(json!({ "type": RELATIONSHIP_BLOCKED })),
             RestRequest::AddFriendByName { username } => RequestBody::Json(json!({ "username": username })),
@@ -457,6 +488,22 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             Ok(profile) => RestOutcome::Profile(Box::new(profile)),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad profile payload: {e}"), retry_after: None },
         },
+        RestRequest::ResolveInvite { .. } => match serde_json::from_value::<Invite>(value) {
+            Ok(invite) => RestOutcome::Invite(Box::new(invite)),
+            Err(e) => RestOutcome::Error { status: None, message: format!("bad invite payload: {e}"), retry_after: None },
+        },
+        RestRequest::FetchDiscoverableGuilds { offset, .. } => {
+            let guilds = value.get("guilds").cloned().unwrap_or(Value::Array(Vec::new()));
+            match serde_json::from_value::<Vec<DiscoverableGuild>>(guilds) {
+                Ok(guilds) => RestOutcome::DiscoverableGuilds {
+                    guilds,
+                    total: value.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    offset: *offset,
+                },
+                Err(e) => RestOutcome::Error { status: None, message: format!("bad discovery payload: {e}"), retry_after: None },
+            }
+        }
+        RestRequest::JoinInvite { .. } | RestRequest::JoinGuild { .. } => RestOutcome::Done,
         RestRequest::SearchGifs { .. } => {
             // Search returns an array; trending wraps it in an object.
             let list = match value {
@@ -521,6 +568,7 @@ fn execute(
                         RestRequest::AckMessage { .. } => RestOutcome::Acked,
                         RestRequest::AddReaction { .. } | RestRequest::RemoveReaction { .. } => RestOutcome::Acked,
                         RestRequest::JoinThread { .. } => RestOutcome::Acked,
+                        RestRequest::JoinInvite { .. } | RestRequest::JoinGuild { .. } => RestOutcome::Done,
                         RestRequest::AddFriend { .. }
                         | RestRequest::AddFriendByName { .. }
                         | RestRequest::RemoveRelationship { .. }
@@ -696,6 +744,58 @@ mod tests {
         match by_name.body() {
             RequestBody::Json(body) => assert_eq!(body["username"], "alice"),
             _ => panic!("expected a JSON body"),
+        }
+    }
+
+    #[test]
+    fn invite_and_discovery_requests() {
+        let resolve = RestRequest::ResolveInvite { code: "abc".into() };
+        assert_eq!(resolve.method(), "GET");
+        assert_eq!(
+            resolve.path("https://x/api"),
+            "https://x/api/invites/abc?with_counts=true&with_expiration=true"
+        );
+        let join = RestRequest::JoinInvite { code: "abc".into() };
+        assert_eq!(join.method(), "POST");
+        assert_eq!(join.path("https://x/api"), "https://x/api/invites/abc");
+        assert!(matches!(join.body(), RequestBody::None));
+
+        let guild = RestRequest::JoinGuild { guild_id: 42 };
+        assert_eq!(guild.method(), "PUT");
+        assert_eq!(guild.path("https://x/api"), "https://x/api/guilds/42/members/@me?lurker=false");
+        match guild.body() {
+            RequestBody::Json(body) => assert_eq!(body, json!({})),
+            _ => panic!("expected a JSON body"),
+        }
+
+        let discover = RestRequest::FetchDiscoverableGuilds { offset: 40, limit: 500 };
+        assert_eq!(discover.method(), "GET");
+        assert_eq!(discover.path("https://x/api"), "https://x/api/discoverable-guilds?limit=100&offset=40");
+
+        let outcome = outcome_from_json(
+            &RestRequest::FetchDiscoverableGuilds { offset: 0, limit: 20 },
+            json!({ "total": 6411, "guilds": [{ "id": "5", "name": "Test" }] }),
+        );
+        match outcome {
+            RestOutcome::DiscoverableGuilds { guilds, total, offset } => {
+                assert_eq!(total, 6411);
+                assert_eq!(offset, 0);
+                assert_eq!(guilds[0].id, 5);
+                assert_eq!(guilds[0].name, "Test");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        let invite = outcome_from_json(
+            &RestRequest::ResolveInvite { code: "abc".into() },
+            json!({ "code": "abc", "guild": { "id": "7", "name": "G" }, "approximate_member_count": 12 }),
+        );
+        match invite {
+            RestOutcome::Invite(invite) => {
+                assert_eq!(invite.guild.as_ref().map(|g| g.id), Some(7));
+                assert_eq!(invite.approximate_member_count, Some(12));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
         }
     }
 

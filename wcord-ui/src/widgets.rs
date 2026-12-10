@@ -275,6 +275,16 @@ pub fn qr_layout(modules: usize, area_x: f32, area_y: f32, area_w: f32, area_h: 
 /// emoji that the glyph atlas cannot represent. Everything else (Cyrillic,
 /// Greek, accented Latin, punctuation...) is passed through unchanged.
 pub fn display_text(input: &str) -> String {
+    normalize_text(input, false)
+}
+
+/// Like [`display_text`], but keeps emoji characters: the message renderer
+/// draws them as Twemoji images, so stripping them would make them vanish.
+pub fn display_text_keep_emoji(input: &str) -> String {
+    normalize_text(input, true)
+}
+
+fn normalize_text(input: &str, keep_emoji: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -284,7 +294,7 @@ pub fn display_text(input: &str) -> String {
             '✓' | '✔' => out.push('+'),
             '×' => out.push('x'),
             '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}' => {}
-            '\u{1F000}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}' => {}
+            '\u{1F000}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}' if !keep_emoji => {}
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -459,6 +469,8 @@ mod tests {
         assert_eq!(display_text("привет"), "привет");
         assert_eq!(display_text("Привет, мир!"), "Привет, мир!");
         assert_eq!(display_text("a😀b"), "ab");
+        assert_eq!(display_text_keep_emoji("a😀b"), "a😀b");
+        assert_eq!(display_text_keep_emoji("ok\u{FE0F}"), "ok");
         assert_eq!(display_text("“quoted”"), "“quoted”");
         assert_eq!(display_text("tab\there"), "tab    here");
     }

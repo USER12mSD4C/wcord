@@ -1,6 +1,6 @@
 //! winit event handling: keyboard, mouse, clipboard and the redraw loop.
 
-use crate::app::{LoginField, LoginMode, Pending, Rect, Screen, SettingsEntry, SettingsTab, WcordApp};
+use crate::app::{AddServerTab, LoginField, LoginMode, Pending, Rect, Screen, SettingsEntry, SettingsTab, WcordApp};
 use glam::Vec2;
 use wcord_core::discord::rest::RestRequest;
 use winit::event::{ElementState, Event, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -191,6 +191,56 @@ impl WcordApp {
             return;
         }
 
+        if self.add_server.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.close_add_server(),
+                Key::Named(NamedKey::Tab) => {
+                    let next = match self.add_server.as_ref().map(|panel| panel.tab) {
+                        Some(AddServerTab::Invite) => AddServerTab::Discover,
+                        _ => AddServerTab::Invite,
+                    };
+                    if let Some(panel) = &mut self.add_server {
+                        panel.tab = next;
+                    }
+                    if next == AddServerTab::Discover {
+                        self.load_discovery();
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if self.add_server.as_ref().map(|panel| panel.tab) == Some(AddServerTab::Invite) {
+                        self.resolve_invite();
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(panel) = &mut self.add_server { panel.invite.backspace(); }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(panel) = &mut self.add_server { panel.invite.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(panel) = &mut self.add_server { panel.invite.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(panel) = &mut self.add_server { panel.invite.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some(panel) = &mut self.add_server { panel.invite.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some(panel) = &mut self.add_server { panel.invite.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some(panel) = &mut self.add_server { panel.invite.insert(text); }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         if self.search_open {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.close_search(),
@@ -318,6 +368,130 @@ impl WcordApp {
     }
 
     fn paste(&mut self) {
+        // On Wayland arboard goes through XWayland and cannot see copies from
+        // native Wayland apps, so use wl-paste when it is available.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && self.paste_wayland() {
+            return;
+        }
+        self.paste_arboard();
+    }
+
+    /// Insert pasted text into whatever text field has focus.
+    fn insert_pasted_text(&mut self, text: &str) {
+        if let Some(panel) = &mut self.add_server {
+            panel.invite.insert(text);
+            return;
+        }
+        if self.search_open {
+            self.search.insert(text);
+            self.refresh_search();
+            return;
+        }
+        match self.screen {
+            Screen::Main => {
+                self.composer.insert(text);
+                self.composer_focused = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Attach pasted files, respecting the five-file limit.
+    fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        for path in paths {
+            if self.attachments.len() >= 5 {
+                self.toast_text("at most 5 attachments per message");
+                break;
+            }
+            if path.is_file() {
+                self.attachments.push(path);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn attach_image_bytes(&mut self, width: usize, height: usize, rgba: Vec<u8>) {
+        if self.attachments.len() >= 5 {
+            self.toast_text("at most 5 attachments per message");
+            return;
+        }
+        match save_rgba_image(width, height, rgba) {
+            Ok(path) => {
+                self.attachments.push(path);
+                self.dirty = true;
+            }
+            Err(error) => self.toast_text(format!("clipboard image: {error}")),
+        }
+    }
+
+    /// Paste through wl-clipboard. Returns false when it is not usable so the
+    /// caller can fall back to arboard.
+    fn paste_wayland(&mut self) -> bool {
+        use std::process::Command;
+        let Ok(output) = Command::new("wl-paste").arg("--list-types").output() else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let types = String::from_utf8_lossy(&output.stdout).to_string();
+        let types: Vec<&str> = types.lines().map(str::trim).collect();
+        let has = |kind: &str| types.iter().any(|t| t.eq_ignore_ascii_case(kind));
+        let read = |kind: &str| -> Option<Vec<u8>> {
+            let output = Command::new("wl-paste").args(["--no-newline", "--type", kind]).output().ok()?;
+            output.status.success().then_some(output.stdout)
+        };
+
+        if has("text/uri-list") || has("x-special/gnome-copied-files") {
+            let kind = if has("text/uri-list") { "text/uri-list" } else { "x-special/gnome-copied-files" };
+            if let Some(data) = read(kind) {
+                let paths = file_paths_from_clipboard(&String::from_utf8_lossy(&data));
+                if !paths.is_empty() {
+                    self.attach_paths(paths);
+                    return true;
+                }
+            }
+        }
+        if has("image/png") || has("image/jpeg") {
+            let kind = if has("image/png") { "image/png" } else { "image/jpeg" };
+            if let Some(bytes) = read(kind) {
+                match image::load_from_memory(&bytes) {
+                    Ok(decoded) => {
+                        let rgba = decoded.to_rgba8();
+                        let (width, height) = rgba.dimensions();
+                        self.attach_image_bytes(width as usize, height as usize, rgba.into_raw());
+                        return true;
+                    }
+                    Err(error) => {
+                        self.toast_text(format!("clipboard image: {error}"));
+                        return true;
+                    }
+                }
+            }
+        }
+        if has("text/plain;charset=utf-8") || has("text/plain") || has("UTF8_STRING") || has("STRING") {
+            let kind = if has("text/plain;charset=utf-8") {
+                "text/plain;charset=utf-8"
+            } else if has("text/plain") {
+                "text/plain"
+            } else if has("UTF8_STRING") {
+                "UTF8_STRING"
+            } else {
+                "STRING"
+            };
+            if let Some(data) = read(kind) {
+                let text = String::from_utf8_lossy(&data).to_string();
+                if !text.is_empty() {
+                    self.insert_pasted_text(&text);
+                    return true;
+                }
+            }
+        }
+        self.toast_text("clipboard is empty or holds an unsupported format");
+        true
+    }
+
+    fn paste_arboard(&mut self) {
         let mut clipboard = match arboard::Clipboard::new() {
             Ok(clipboard) => clipboard,
             Err(error) => {
@@ -329,36 +503,12 @@ impl WcordApp {
         // attachment instead of an error.
         if let Ok(text) = clipboard.get_text() {
             if !text.is_empty() {
-                if self.search_open {
-                    self.search.insert(&text);
-                    self.refresh_search();
-                    return;
-                }
-                match self.screen {
-                    Screen::Login => {}
-                    Screen::Main => {
-                        self.composer.insert(&text);
-                        self.composer_focused = true;
-                    }
-                    Screen::Settings => {}
-                }
+                self.insert_pasted_text(&text);
                 return;
             }
         }
         match clipboard.get_image() {
-            Ok(image) => {
-                if self.attachments.len() >= 5 {
-                    self.toast_text("at most 5 attachments per message");
-                    return;
-                }
-                match save_clipboard_image(&image) {
-                    Ok(path) => {
-                        self.attachments.push(path);
-                        self.dirty = true;
-                    }
-                    Err(error) => self.toast_text(format!("clipboard image: {error}")),
-                }
-            }
+            Ok(image) => self.attach_image_bytes(image.width, image.height, image.bytes.to_vec()),
             Err(_) => self.toast_text("clipboard is empty or holds an unsupported format"),
         }
     }
@@ -374,6 +524,20 @@ impl WcordApp {
         };
         if text.is_empty() {
             return;
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            use std::process::{Command, Stdio};
+            if let Ok(mut child) = Command::new("wl-copy").stdin(Stdio::piped()).spawn() {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    if stdin.write_all(text.as_bytes()).is_ok() {
+                        drop(stdin);
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+                let _ = child.kill();
+            }
         }
         if let Err(error) = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
             self.toast_text(format!("clipboard: {error}"));
@@ -399,6 +563,33 @@ impl WcordApp {
         if self.viewer.is_some() {
             self.viewer = None;
             self.dirty = true;
+            return;
+        }
+        if self.add_server.is_some() {
+            if self.hit.add_server_close.contains(position) {
+                self.close_add_server();
+            } else if let Some((tab, _)) = self.hit.add_server_tabs.iter().find(|(_, rect)| rect.contains(position)) {
+                let tab = *tab;
+                if let Some(panel) = &mut self.add_server {
+                    panel.tab = tab;
+                }
+                if tab == AddServerTab::Discover {
+                    self.load_discovery();
+                }
+            } else if self.hit.add_server_resolve.contains(position) {
+                self.resolve_invite();
+            } else if self.hit.add_server_join.contains(position) {
+                self.join_invite();
+            } else if let Some((guild_id, _)) = self.hit.add_server_rows.iter().find(|(_, rect)| rect.contains(position)) {
+                let guild_id = *guild_id;
+                self.join_discoverable(guild_id);
+            } else if !self.hit.add_server_panel.contains(position) {
+                self.close_add_server();
+            }
+            return;
+        }
+        if self.hit.add_server_button.contains(position) {
+            self.open_add_server();
             return;
         }
         if self.screen == Screen::Settings {
@@ -440,6 +631,19 @@ impl WcordApp {
             return;
         }
         if self.gif_picker.is_some() {
+            if let Some((saved, _)) = self.hit.gif_tabs.iter().find(|(_, rect)| rect.contains(position)) {
+                if let Some(picker) = &mut self.gif_picker {
+                    picker.saved = *saved;
+                    picker.scroll = 0.0;
+                }
+                self.dirty = true;
+                return;
+            }
+            if let Some((gif, _)) = self.hit.gif_stars.iter().find(|(_, rect)| rect.contains(position)) {
+                let gif = gif.clone();
+                self.toggle_saved_gif(gif);
+                return;
+            }
             if let Some((url, _)) = self.hit.gif_cells.iter().find(|(_, rect)| rect.contains(position)) {
                 let url = url.clone();
                 self.send_gif(url);
@@ -712,10 +916,50 @@ impl WcordApp {
 
 
 /// Persist a clipboard image so it can be uploaded like a dropped file.
-fn save_clipboard_image(image: &arboard::ImageData<'_>) -> Result<std::path::PathBuf, String> {
-    let rgba = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.to_vec())
+fn save_rgba_image(width: usize, height: usize, rgba: Vec<u8>) -> Result<std::path::PathBuf, String> {
+    let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)
         .ok_or("clipboard image has an unexpected size")?;
     let path = std::env::temp_dir().join(format!("wcord-paste-{}.png", crate::app::now_millis()));
-    rgba.save(&path).map_err(|e| e.to_string())?;
+    image.save(&path).map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+/// Paths from a `text/uri-list` or GNOME copied-files clipboard payload.
+fn file_paths_from_clipboard(data: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for line in data.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line == "copy" || line == "cut" {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("file://") {
+            // Skip an optional host component (file://host/path).
+            let path = match rest.find('/') {
+                Some(index) => &rest[index..],
+                None => rest,
+            };
+            paths.push(std::path::PathBuf::from(percent_decode(path)));
+        } else if line.starts_with('/') {
+            paths.push(std::path::PathBuf::from(line));
+        }
+    }
+    paths
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(value) = u8::from_str_radix(&input[index + 1..index + 3], 16) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

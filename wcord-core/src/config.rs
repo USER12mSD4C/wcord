@@ -59,6 +59,10 @@ pub struct Config {
     /// Global UI zoom (1.0 = system scale). Everything, including text, is
     /// scaled by this.
     pub ui_scale: f32,
+    /// GIFs saved locally from the picker. Discord keeps its own favorites in
+    /// account settings, which are not exposed through the public API.
+    #[serde(default)]
+    pub saved_gifs: Vec<crate::discord::model::GifResult>,
 }
 
 impl Default for Config {
@@ -76,6 +80,7 @@ impl Default for Config {
             vencord_dir: None,
             notifications: true,
             ui_scale: 1.15,
+            saved_gifs: Vec::new(),
         }
     }
 }
