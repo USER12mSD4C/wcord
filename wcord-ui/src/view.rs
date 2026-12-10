@@ -2028,6 +2028,7 @@ impl WcordApp {
         self.hit.messages_area = messages;
         self.hit.composer = composer;
         self.draw_messages(paint, messages);
+        self.draw_voice_video(paint, messages);
         self.draw_composer(paint, composer, inner_width, banners);
         if !typing.is_empty() {
             let dots = ".".repeat(((now_millis() / 500) % 4) as usize);
@@ -2041,6 +2042,45 @@ impl WcordApp {
                 false,
                 chat.w - 32.0,
             );
+        }
+    }
+
+    /// Picture-in-picture tiles for live video from call participants.
+    fn draw_voice_video(&mut self, paint: &mut Paint, area: Rect) {
+        if self.voice_video.is_empty() {
+            return;
+        }
+        let mut tiles: Vec<(u64, crate::app::VoiceVideo)> =
+            self.voice_video.iter().map(|(user, video)| (*user, video.clone())).collect();
+        tiles.sort_by_key(|(user, _)| *user);
+        let mut bottom = area.bottom() - 10.0;
+        for (user_id, video) in tiles {
+            let scale = (220.0 / video.frame.width.max(1) as f32)
+                .min(124.0 / video.frame.height.max(1) as f32);
+            let w = video.frame.width as f32 * scale;
+            let h = video.frame.height as f32 * scale;
+            let rect = Rect::new(area.right() - w - 12.0, bottom - h, w, h);
+            bottom = rect.y - 8.0;
+            paint.image_frame(
+                video.texture_id,
+                rect,
+                video.frame.width,
+                video.frame.height,
+                video.frame.rgba,
+                [1.0; 4],
+                8.0,
+                video.frame.generation,
+            );
+            let name = self
+                .state
+                .user(user_id)
+                .map(|user| user.display_name().to_string())
+                .unwrap_or_default();
+            if !name.is_empty() {
+                let chip = Rect::new(rect.x + 6.0, rect.bottom() - 20.0, (name.len() as f32 * 6.6 + 12.0).min(rect.w - 12.0), 15.0);
+                paint.rounded(chip, 4.0, [0.0, 0.0, 0.0, 0.65]);
+                paint.text_in(chip, &name, 10.0, [1.0; 4], false, chip.w);
+            }
         }
     }
 

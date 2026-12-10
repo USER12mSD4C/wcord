@@ -8,6 +8,7 @@ use wcord_core::discord::gateway::GatewayEvent;
 use wcord_core::discord::login::LoginEvent;
 use wcord_core::discord::model::GifResult;
 use wcord_core::discord::model::{Call, Channel, Guild, Invite, InviteGuild, Message, User};
+use wcord_core::discord::voice::VoiceEvent;
 use wcord_core::{Config, Network};
 use wcord_ui::app::{invite_code, reorder_guilds, toggle_gif, GifPicker, LoginField, Pending, Screen, WcordApp};
 use yhandi_engine::ui::{TextMeasurer, UiCanvas};
@@ -241,6 +242,30 @@ fn friends_view_and_profile_panel_draw() {
     assert!(text.contains("Member since 2026-01-02"), "{text}");
     assert!(app.hit.profile_close.w > 0.0);
     assert!(app.hit.profile_message.w > 0.0);
+}
+
+#[test]
+fn voice_video_frame_draws_a_tile() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let texture_id = wcord_ui::media::url_id("voice-video:42");
+    let frame = wcord_core::video::VideoFrame {
+        width: 2,
+        height: 2,
+        rgba: vec![255u8; 2 * 2 * 4].into(),
+        generation: 7,
+    };
+    app.handle_voice(VoiceEvent::VideoFrame { user_id: 1, ssrc: 42, frame });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let image = canvas
+        .images
+        .iter()
+        .find(|image| image.id == texture_id)
+        .expect("video tile is uploaded to the image atlas");
+    assert_eq!((image.width, image.height), (2, 2));
+    assert_eq!(image.generation, 7);
 }
 
 #[test]

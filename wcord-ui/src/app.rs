@@ -18,7 +18,7 @@ use wcord_core::discord::qr_login::QrEvent;
 use wcord_core::discord::rest::{RestOutcome, RestRequest};
 use wcord_core::discord::voice::VoiceEvent;
 use wcord_core::player::{AudioPlayer, PlayerEvent};
-use wcord_core::video::{VideoEvent, VideoPlayer, VideoSlot};
+use wcord_core::video::{VideoEvent, VideoFrame, VideoPlayer, VideoSlot};
 use wcord_core::state::ClientState;
 use wcord_core::{Config, NetMsg, Network, Waker};
 use wcord_plugin_api::{ChannelView, MessageView, PluginEffect, PluginEvent};
@@ -186,6 +186,15 @@ pub enum MediaKind {
     Other,
 }
 
+/// A live video track from a call participant or Go Live stream.
+#[derive(Clone)]
+pub struct VoiceVideo {
+    pub ssrc: u32,
+    pub frame: VideoFrame,
+    /// Stable image-atlas id for this track.
+    pub texture_id: u32,
+}
+
 /// An in-app video playback session.
 pub struct VideoView {
     pub name: String,
@@ -333,6 +342,8 @@ pub struct WcordApp {
     pub video: Option<VideoView>,
     /// Active Go Live stream (signaling only for now).
     pub stream: Option<Stream>,
+    /// Decoded video frames from voice/call participants, keyed by user.
+    pub voice_video: HashMap<u64, VoiceVideo>,
     pub config: Config,
     pub theme: Theme,
     pub theme_base: Theme,
@@ -466,6 +477,7 @@ impl WcordApp {
             video_player: VideoPlayer::spawn(waker),
             video: None,
             stream: None,
+            voice_video: HashMap::new(),
             config,
             theme: base.clone(),
             theme_base: base,
@@ -2057,7 +2069,8 @@ impl WcordApp {
             .voice_connect(self.voice_guild, self.voice_channel, me.id, &session, &endpoint, &token);
     }
 
-    fn handle_voice(&mut self, event: VoiceEvent) {
+    /// Apply one event from the voice worker.
+    pub fn handle_voice(&mut self, event: VoiceEvent) {
         match event {
             VoiceEvent::Connecting => self.status_line = "voice: connecting...".into(),
             VoiceEvent::Connected { .. } => {
@@ -2065,6 +2078,11 @@ impl WcordApp {
                 self.status_line = "voice connected".into();
             }
             VoiceEvent::Receiving { .. } => self.voice_connected = true,
+            VoiceEvent::VideoFrame { user_id, ssrc, frame } => {
+                self.voice_connected = true;
+                let texture_id = crate::media::url_id(&format!("voice-video:{ssrc}"));
+                self.voice_video.insert(user_id, VoiceVideo { ssrc, frame, texture_id });
+            }
             VoiceEvent::Disconnected => {
                 self.voice_connected = false;
                 self.status_line = "voice disconnected".into();

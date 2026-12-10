@@ -215,6 +215,18 @@ pub struct VideoFrame {
     pub generation: u64,
 }
 
+impl std::fmt::Debug for VideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The pixel buffer is large; never dump it into logs.
+        f.debug_struct("VideoFrame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.rgba.len())
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
 #[derive(Default)]
 pub struct VideoShared {
     pub frame: Option<VideoFrame>,

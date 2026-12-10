@@ -24,6 +24,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
+use crate::video_rx::{VideoCodec, VideoReceiver};
 use davey::{DaveSession, MediaType, ProposalsOperationType};
 
 /// The MLS session is used by the voice loop (handshake, receive) and the
@@ -62,6 +63,8 @@ pub enum VoiceEvent {
     Connected { ssrc: u32 },
     /// First decrypted audio frame arrived.
     Receiving { ssrc: u32 },
+    /// A decoded video frame from a voice/call participant.
+    VideoFrame { user_id: u64, ssrc: u32, frame: crate::video::VideoFrame },
     Disconnected,
     Error(String),
 }
@@ -131,6 +134,9 @@ fn voice_session(
     let mut external_sender: Option<Vec<u8>> = None;
     // Speaking events tell us which user owns an RTP SSRC.
     let mut ssrc_users: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    // Video tracks: codec from the session description, one receiver per SSRC.
+    let mut video_codec: Option<VideoCodec> = None;
+    let mut video_receivers: std::collections::HashMap<u32, VideoReceiver> = std::collections::HashMap::new();
 
     loop {
         // Commands.
@@ -187,10 +193,12 @@ fn voice_session(
                             "d": {
                                 // DM calls identify by channel id instead.
                                 "server_id": guild_id.or(channel_id).map(|id| id.to_string()),
+                                "channel_id": channel_id.map(|id| id.to_string()),
                                 "user_id": user_id.to_string(),
                                 "session_id": session_id,
                                 "token": token,
                                 "max_dave_protocol_version": 1,
+                                "video": false,
                             }
                         });
                         if let Err(error) = send_json(&mut socket, &identify) {
@@ -258,6 +266,13 @@ fn voice_session(
                         let mut key_bytes = [0u8; 32];
                         key_bytes.copy_from_slice(&key);
                         secret_key = Some(key_bytes);
+                        video_codec = d.get("video_codec").and_then(|v| v.as_str()).map(|name| {
+                            if name.to_ascii_uppercase().contains("VP8") {
+                                VideoCodec::Vp8
+                            } else {
+                                VideoCodec::H264
+                            }
+                        });
                         // DAVE/E2EE: Discord refuses media without it.
                         dave_version = d
                             .get("dave_protocol_version")
@@ -453,7 +468,40 @@ fn voice_session(
                 Err(error) => return SessionEnd::Error(format!("voice udp: {error}")),
             };
             let rtp_ssrc = u32::from_be_bytes([buffer[8], buffer[9], buffer[10], buffer[11]]);
+            let payload_type = buffer[1] & 0x7F;
+            let marker = buffer[1] & 0x80 != 0;
             let Some(mut opus) = decrypt_packet(&key, &buffer[..len]) else { continue };
+            // Discord voice uses payload type 120 for Opus; everything else
+            // is a video track when the session negotiated a video codec.
+            if payload_type != 120 {
+                if let Some(codec) = video_codec {
+                    let sender = ssrc_users.get(&rtp_ssrc).copied().unwrap_or(0);
+                    let decrypted = {
+                        let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match dave_guard.as_mut() {
+                            Some(session) if sender != 0 && !session.can_passthrough(sender) => {
+                                match session.decrypt(sender, MediaType::VIDEO, &opus) {
+                                    Ok(frame) => frame,
+                                    Err(error) => {
+                                        debug!("voice: DAVE video decrypt: {error}");
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => opus,
+                        }
+                    };
+                    let receiver = video_receivers
+                        .entry(rtp_ssrc)
+                        .or_insert_with(|| VideoReceiver::new(codec));
+                    match receiver.push(&decrypted, marker) {
+                        Ok(Some(frame)) => emit(VoiceEvent::VideoFrame { user_id: sender, ssrc: rtp_ssrc, frame }),
+                        Ok(None) => {}
+                        Err(error) => debug!("voice: video decode: {error}"),
+                    }
+                }
+                continue;
+            }
             {
                 let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(session) = dave_guard.as_mut() {
