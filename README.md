@@ -153,6 +153,10 @@ Notes:
 
 Requirements: Rust, Vulkan or OpenGL drivers, X11/Wayland. yhandi is expected
 at `../yhandi/yhandi_engine` (edit `[workspace.dependencies]` if elsewhere).
+System libraries used through FFI: `libopus`, `libpulse-simple`, `libmpg123`
+and FFmpeg (`libavformat`, `libavcodec`, `libavutil`, `libswscale`,
+`libswresample`). Icons come from the Material Symbols Rounded font when it is
+installed.
 
 ```bash
 cargo build --release
