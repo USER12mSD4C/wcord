@@ -95,6 +95,7 @@ pub enum ContextIcon {
     Message,
     Mention,
     Join,
+    Pin,
 }
 
 /// One entry of a right-click menu.
@@ -129,6 +130,9 @@ pub enum ContextAction {
     OpenDm(Snowflake),
     Mention(Snowflake),
     JoinChannel(Snowflake),
+    Pin { channel: Snowflake, message: Snowflake },
+    Unpin { channel: Snowflake, message: Snowflake },
+    ViewPins { channel: Snowflake },
 }
 
 /// An open right-click menu.
@@ -229,6 +233,8 @@ pub enum Pending {
     Profile { user_id: Snowflake },
     Ack,
     Reaction,
+    Pins { channel_id: Snowflake },
+    Pin { channel_id: Snowflake, message_id: Snowflake },
 }
 
 /// How an attachment can be opened.
@@ -340,6 +346,11 @@ pub struct Hitboxes {
     pub screen_picker_portal: Rect,
     /// Right-click menu entries, by index.
     pub context_rows: Vec<(usize, Rect)>,
+    pub pins_button: Rect,
+    pub pins_panel: Rect,
+    pub pins_close: Rect,
+    pub pins_unpin: Vec<(Snowflake, Rect)>,
+    pub pins_jump: Vec<(Snowflake, Rect)>,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -485,6 +496,13 @@ pub struct WcordApp {
     pub search_results: Vec<SearchHit>,
     pub search_selected: usize,
     pub pending_jump: Option<(Snowflake, Snowflake)>,
+    /// Pinned messages panel for `pinned_channel`.
+    pub pins_open: bool,
+    pub pinned_channel: Option<Snowflake>,
+    pub pinned: Vec<Message>,
+    pub pins_loading: bool,
+    pub pins_scroll: f32,
+    pub max_pins_scroll: f32,
     pub login_error: Option<String>,
     pub login_mode: LoginMode,
     pub login_email: TextInput,
@@ -617,6 +635,12 @@ impl WcordApp {
             search_results: Vec::new(),
             search_selected: 0,
             pending_jump: None,
+            pins_open: false,
+            pinned_channel: None,
+            pinned: Vec::new(),
+            pins_loading: false,
+            pins_scroll: 0.0,
+            max_pins_scroll: 0.0,
             login_error: None,
             login_mode: LoginMode::default(),
             login_email: TextInput::default(),
@@ -1302,6 +1326,12 @@ impl WcordApp {
                 self.invalidate_plan(channel_id, message_id);
                 self.state.remove_message(channel_id, message_id);
             }
+            RestOutcome::Pins { channel_id, messages } => {
+                if self.pinned_channel == Some(channel_id) {
+                    self.pinned = messages;
+                    self.pins_loading = false;
+                }
+            }
             RestOutcome::Typing | RestOutcome::Acked => {}
             RestOutcome::Done => match pending {
                 Pending::FriendAction { .. } | Pending::AddFriendByName => {
@@ -1312,6 +1342,12 @@ impl WcordApp {
                 Pending::JoinServer { label } => {
                     self.add_server = None;
                     self.toast_text(format!("joined {label}"));
+                }
+                Pending::Pin { channel_id, .. } => {
+                    self.toast_text("pins updated");
+                    if self.pins_open && self.pinned_channel == Some(channel_id) {
+                        self.request(Pending::Pins { channel_id }, RestRequest::FetchPins { channel_id });
+                    }
                 }
                 _ => {}
             },
@@ -1468,6 +1504,10 @@ impl WcordApp {
     pub fn select_channel(&mut self, channel_id: Snowflake) {
         log::debug!("select_channel {channel_id}");
         self.friends_open = false;
+        if self.pinned_channel != Some(channel_id) {
+            self.pins_open = false;
+            self.pinned_channel = None;
+        }
         self.active_channel = Some(channel_id);
         self.composer_focused = true;
         self.reply_to = None;
@@ -1929,6 +1969,36 @@ impl WcordApp {
     }
 
     /// Open the profile panel for a user.
+    /// Open the pinned messages panel for the active channel.
+    pub fn open_pins(&mut self) {
+        let Some(channel_id) = self.active_channel else { return };
+        self.pins_open = true;
+        self.pinned_channel = Some(channel_id);
+        self.pins_loading = true;
+        self.pinned.clear();
+        self.pins_scroll = 0.0;
+        self.request(Pending::Pins { channel_id }, RestRequest::FetchPins { channel_id });
+    }
+
+    pub fn close_pins(&mut self) {
+        self.pins_open = false;
+        self.pinned_channel = None;
+    }
+
+    pub fn pin_message(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        self.request(
+            Pending::Pin { channel_id, message_id },
+            RestRequest::PinMessage { channel_id, message_id },
+        );
+    }
+
+    pub fn unpin_message(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        self.request(
+            Pending::Pin { channel_id, message_id },
+            RestRequest::UnpinMessage { channel_id, message_id },
+        );
+    }
+
     pub fn open_profile(&mut self, user_id: Snowflake) {
         self.profile = Some(ProfileView { user_id, loading: true, data: None });
         self.profile_scroll = 0.0;

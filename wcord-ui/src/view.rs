@@ -2143,6 +2143,13 @@ impl WcordApp {
             return;
         }
 
+        let pins = Rect::new(chat.right() - 158.0, 12.0, 28.0, 24.0);
+        if hovered(self.mouse, pins) {
+            paint.rounded(pins, 5.0, self.theme.background_hover);
+        }
+        icon(paint, pins, ICON_PIN, 15.0, if self.pins_open { self.theme.text_bright } else { self.theme.text_muted });
+        self.hit.pins_button = pins;
+
         let call_h = self.draw_call_bar(paint, chat);
 
         // Composer size depends on wrapped lines.
@@ -2182,6 +2189,67 @@ impl WcordApp {
                 chat.w - 32.0,
             );
         }
+        if self.pins_open {
+            self.draw_pins(paint, chat);
+        }
+    }
+
+    /// Pinned messages popout, floating over the right of the chat.
+    fn draw_pins(&mut self, paint: &mut Paint, chat: Rect) {
+        let width = 300.0f32.min(chat.w - 24.0);
+        let panel = Rect::new(chat.right() - width - 8.0, HEADER_H + 8.0, width, chat.h - HEADER_H - 24.0);
+        if panel.w < 120.0 {
+            return;
+        }
+        let old_clip = paint.clip;
+        paint.clip = Some(panel);
+        paint.rounded(panel, 8.0, self.theme.background_secondary);
+        paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        paint.text_top(panel.x + 14.0, panel.y + 12.0, "Pinned messages", 14.0, self.theme.text_bright, false);
+        let close = Rect::new(panel.right() - 32.0, panel.y + 8.0, 24.0, 24.0);
+        if hovered(self.mouse, close) {
+            paint.rounded(close, 5.0, self.theme.background_hover);
+        }
+        icon(paint, close, ICON_CLOSE, 13.0, self.theme.text_muted);
+        self.hit.pins_close = close;
+        let list = Rect::new(panel.x, panel.y + 42.0, panel.w, panel.h - 46.0);
+        paint.clip = Some(list);
+        self.hit.pins_unpin.clear();
+        self.hit.pins_jump.clear();
+        if self.pins_loading {
+            paint.text_top(list.x + 14.0, list.y + 8.0, "Loading...", 12.0, self.theme.text_muted, false);
+        } else if self.pinned.is_empty() {
+            paint.text_top(list.x + 14.0, list.y + 8.0, "Nothing pinned here yet.", 12.0, self.theme.text_muted, false);
+        }
+        let mut y = list.y + 4.0 - self.pins_scroll;
+        for message in self.pinned.clone() {
+            let row = Rect::new(list.x + 6.0, y, list.w - 12.0, 66.0);
+            y += 70.0;
+            if row.bottom() < list.y || row.y > list.bottom() {
+                continue;
+            }
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 6.0, self.theme.background_hover);
+            }
+            let author = message.author.display_name().to_string();
+            paint.text_top(row.x + 10.0, row.y + 8.0, &author, 12.0, self.theme.text_bright, false);
+            let content = display_text(&message.content);
+            for (index, line) in wrap_text(&content, row.w - 44.0, 11.0, false).iter().take(2).enumerate() {
+                paint.text_top(row.x + 10.0, row.y + 26.0 + index as f32 * 15.0, line, 11.0, self.theme.text_normal, false);
+            }
+            let stamp = message_time(&message.timestamp);
+            paint.text_top(row.right() - 52.0, row.y + 8.0, &stamp, 10.0, self.theme.text_muted, false);
+            let unpin = Rect::new(row.right() - 26.0, row.y + 28.0, 20.0, 20.0);
+            if hovered(self.mouse, unpin) {
+                paint.rounded(unpin, 4.0, with_alpha(self.theme.danger, 0.25));
+            }
+            icon(paint, unpin, ICON_CLOSE, 11.0, self.theme.danger);
+            self.hit.pins_unpin.push((message.id, unpin));
+            self.hit.pins_jump.push((message.id, row));
+        }
+        self.max_pins_scroll = (y + self.pins_scroll - list.bottom()).max(0.0);
+        paint.clip = old_clip;
+        self.hit.pins_panel = panel;
     }
 
     /// Right-click menu for messages, users, channels and servers.
@@ -3768,6 +3836,7 @@ const ICON_VOLUME: char = '\u{e050}';
 const ICON_SCREEN_SHARE: char = '\u{e0e2}';
 const ICON_COPY: char = '\u{e14d}';
 const ICON_MENTION: char = '\u{e935}';
+const ICON_PIN: char = '\u{f10d}';
 
 /// The glyph for a context menu entry.
 fn context_icon(icon: ContextIcon) -> Option<char> {
@@ -3781,6 +3850,7 @@ fn context_icon(icon: ContextIcon) -> Option<char> {
         ContextIcon::Message => ICON_CHAT,
         ContextIcon::Mention => ICON_MENTION,
         ContextIcon::Join => ICON_FORUM,
+        ContextIcon::Pin => ICON_PIN,
     })
 }
 
@@ -3837,7 +3907,7 @@ mod tests {
             ICON_CHAT, ICON_MIC, ICON_MIC_OFF, ICON_HEADPHONES, ICON_SETTINGS, ICON_PEOPLE,
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
-            ICON_REPLY, ICON_CHECK, ICON_CLOSE,
+            ICON_REPLY, ICON_CHECK, ICON_CLOSE, ICON_PIN, ICON_COPY, ICON_MENTION,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

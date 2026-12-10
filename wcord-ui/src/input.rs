@@ -641,6 +641,37 @@ impl WcordApp {
             }
             return;
         }
+        if self.hit.pins_button.contains(position) {
+            if self.pins_open {
+                self.close_pins();
+            } else {
+                self.open_pins();
+            }
+            return;
+        }
+        if self.pins_open {
+            if self.hit.pins_close.contains(position) {
+                self.close_pins();
+                return;
+            }
+            if let Some((message, _)) =
+                self.hit.pins_unpin.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                if let Some(channel) = self.pinned_channel {
+                    self.unpin_message(channel, message);
+                }
+                return;
+            }
+            if let Some((message, _)) =
+                self.hit.pins_jump.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                if let Some(channel) = self.pinned_channel {
+                    self.pending_jump = Some((channel, message));
+                }
+                self.close_pins();
+                return;
+            }
+        }
         self.drag_guild = None;
         self.dragging_guild = false;
         // Video playback is modal: any click stops it.
@@ -1092,6 +1123,21 @@ impl WcordApp {
                     .danger(),
                 );
             }
+            let pinned = self.pinned_channel == Some(channel)
+                && self.pinned.iter().any(|pinned| pinned.id == message);
+            if pinned {
+                entries.push(ContextEntry::new(
+                    "Unpin message",
+                    ContextIcon::Pin,
+                    ContextAction::Unpin { channel, message },
+                ));
+            } else {
+                entries.push(ContextEntry::new(
+                    "Pin message",
+                    ContextIcon::Pin,
+                    ContextAction::Pin { channel, message },
+                ));
+            }
             if !content.is_empty() {
                 entries.push(ContextEntry::new(
                     "Copy text",
@@ -1121,6 +1167,13 @@ impl WcordApp {
         {
             use crate::app::{ContextAction, ContextEntry, ContextIcon};
             entries.push(ContextEntry::new("Open", ContextIcon::Join, ContextAction::JoinChannel(channel)));
+            if self.state.channel(channel).map(|c| c.is_text_like()).unwrap_or(false) {
+                entries.push(ContextEntry::new(
+                    "Pinned messages",
+                    ContextIcon::Pin,
+                    ContextAction::ViewPins { channel },
+                ));
+            }
             entries.push(ContextEntry::new(
                 "Copy channel ID",
                 ContextIcon::Copy,
@@ -1176,6 +1229,14 @@ impl WcordApp {
                 self.composer_focused = true;
             }
             ContextAction::JoinChannel(channel) => self.select_channel(channel),
+            ContextAction::Pin { channel, message } => self.pin_message(channel, message),
+            ContextAction::Unpin { channel, message } => self.unpin_message(channel, message),
+            ContextAction::ViewPins { channel } => {
+                if self.active_channel != Some(channel) {
+                    self.select_channel(channel);
+                }
+                self.open_pins();
+            }
         }
         self.dirty = true;
     }
@@ -1189,6 +1250,11 @@ impl WcordApp {
     }
 
     fn on_scroll(&mut self, amount: f32) {
+        if self.pins_open && self.mouse.map(|p| self.hit.pins_panel.contains(p)).unwrap_or(false) {
+            self.pins_scroll = (self.pins_scroll - amount).clamp(0.0, self.max_pins_scroll);
+            self.dirty = true;
+            return;
+        }
         if let Some(picker) = &mut self.gif_picker {
             picker.scroll = (picker.scroll - amount).max(0.0);
             self.dirty = true;
@@ -1356,14 +1422,14 @@ mod tests {
         assert_eq!(app.voice_channel, None, "click while connected leaves");
     }
 
-    #[test]
-    fn right_clicking_a_message_opens_a_menu() {
+    /// A main-screen app with one guild, one text channel and one message.
+    fn chat_app() -> crate::app::WcordApp {
         use crate::app::{Screen, WcordApp};
         use std::sync::Arc;
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::{Guild, Message};
         use wcord_core::{Config, Network};
-        use yhandi_engine::ui::{TextMeasurer, UiCanvas};
+        use yhandi_engine::ui::TextMeasurer;
 
         let waker: wcord_core::Waker = Arc::new(|| {});
         let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
@@ -1389,8 +1455,18 @@ mod tests {
         app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
         app.active_guild = Some(10);
         app.active_channel = Some(11);
+        app
+    }
 
-        let mut canvas = UiCanvas::new(glam::Vec2::new(1280.0, 720.0), 1.0, TextMeasurer::new(7.5, 9.6));
+    fn test_canvas() -> yhandi_engine::ui::UiCanvas {
+        use yhandi_engine::ui::{TextMeasurer, UiCanvas};
+        UiCanvas::new(glam::Vec2::new(1280.0, 720.0), 1.0, TextMeasurer::new(7.5, 9.6))
+    }
+
+    #[test]
+    fn right_clicking_a_message_opens_a_menu() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
         app.draw(&mut canvas);
         let (_, _, rect) = app.hit.message_rows.first().cloned().expect("message row");
         let point = glam::Vec2::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
@@ -1399,6 +1475,7 @@ mod tests {
         let labels: Vec<&str> = menu.entries.iter().map(|entry| entry.label.as_str()).collect();
         assert!(labels.contains(&"Reply"), "{labels:?}");
         assert!(labels.contains(&"Add reaction"), "{labels:?}");
+        assert!(labels.contains(&"Pin message"), "{labels:?}");
         assert!(labels.contains(&"Copy text"), "{labels:?}");
 
         // The menu is redrawn with clickable rows; picking Reply starts a reply.
@@ -1419,5 +1496,33 @@ mod tests {
         assert!(app.context_menu.is_some());
         app.on_click(glam::Vec2::new(5.0, 700.0));
         assert!(app.context_menu.is_none());
+    }
+
+    #[test]
+    fn the_pins_panel_opens_and_closes() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+
+        // A channel's menu offers its pinned messages.
+        let (_, channel) = app.hit.channel_rows.first().cloned().expect("channel row");
+        app.on_right_click(glam::Vec2::new(channel.x + 8.0, channel.y + 8.0));
+        let menu = app.context_menu.clone().expect("channel menu");
+        let labels: Vec<&str> = menu.entries.iter().map(|entry| entry.label.as_str()).collect();
+        assert!(labels.contains(&"Pinned messages"), "{labels:?}");
+        app.on_click(glam::Vec2::new(5.0, 700.0));
+
+        // The header button opens the panel, which loads the channel's pins.
+        let button = app.hit.pins_button;
+        app.on_click(glam::Vec2::new(button.x + 4.0, button.y + 4.0));
+        assert!(app.pins_open);
+        assert!(app.pins_loading);
+        assert_eq!(app.pinned_channel, Some(11));
+        app.draw(&mut canvas);
+        assert!(app.hit.pins_close.w > 0.0, "panel drawn with a close button");
+
+        let close = app.hit.pins_close;
+        app.on_click(glam::Vec2::new(close.x + 4.0, close.y + 4.0));
+        assert!(!app.pins_open);
     }
 }

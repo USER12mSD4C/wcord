@@ -18,6 +18,9 @@ pub const USER_AGENT: &str = "wcord/0.1 (native Discord client)";
 pub enum RestRequest {
     GetMe,
     FetchMessages { channel_id: Snowflake, before: Option<Snowflake>, limit: u16 },
+    FetchPins { channel_id: Snowflake },
+    PinMessage { channel_id: Snowflake, message_id: Snowflake },
+    UnpinMessage { channel_id: Snowflake, message_id: Snowflake },
     SendMessage { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake> },
     SendMessageWithFiles { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, files: Vec<std::path::PathBuf> },
     EditMessage { channel_id: Snowflake, message_id: Snowflake, content: String },
@@ -68,6 +71,8 @@ pub enum RestOutcome {
     Acked,
     /// Request succeeded and has nothing to report (reactions, join, ...).
     Done,
+    /// Pinned messages of a channel.
+    Pins { channel_id: Snowflake, messages: Vec<Message> },
     Gifs(Vec<GifResult>),
     Relationships(Vec<Relationship>),
     Profile(Box<UserProfile>),
@@ -152,10 +157,10 @@ impl RestRequest {
     fn method(&self) -> &'static str {
         match self {
             RestRequest::GetMe => "GET",
-            RestRequest::FetchMessages { .. } => "GET",
+            RestRequest::FetchMessages { .. } | RestRequest::FetchPins { .. } => "GET",
             RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } => "POST",
             RestRequest::EditMessage { .. } => "PATCH",
-            RestRequest::DeleteMessage { .. } => "DELETE",
+            RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } => "POST",
             RestRequest::JoinThread { .. } => "PUT",
             RestRequest::SearchGifs { .. }
@@ -164,7 +169,7 @@ impl RestRequest {
             | RestRequest::ResolveInvite { .. }
             | RestRequest::FetchDiscoverableGuilds { .. }
             | RestRequest::FetchGuildMembers { .. } => "GET",
-            RestRequest::AddReaction { .. } => "PUT",
+            RestRequest::AddReaction { .. } | RestRequest::PinMessage { .. } => "PUT",
             RestRequest::AddFriend { .. } | RestRequest::BlockUser { .. } => "PUT",
             RestRequest::AddFriendByName { .. } => "POST",
             RestRequest::RemoveRelationship { .. } => "DELETE",
@@ -192,6 +197,11 @@ impl RestRequest {
             }
             RestRequest::DeleteMessage { channel_id, message_id } => {
                 format!("{api_base}/channels/{channel_id}/messages/{message_id}")
+            }
+            RestRequest::FetchPins { channel_id } => format!("{api_base}/channels/{channel_id}/pins"),
+            RestRequest::PinMessage { channel_id, message_id }
+            | RestRequest::UnpinMessage { channel_id, message_id } => {
+                format!("{api_base}/channels/{channel_id}/pins/{message_id}")
             }
             RestRequest::SendTyping { channel_id } => format!("{api_base}/channels/{channel_id}/typing"),
             RestRequest::CreateDm { .. } => format!("{api_base}/users/@me/channels"),
@@ -264,6 +274,10 @@ impl RestRequest {
             RestRequest::SendMessageWithFiles { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
             RestRequest::EditMessage { channel_id, .. } | RestRequest::DeleteMessage { channel_id, .. } => {
                 format!("{} /channels/{channel_id}/messages", self.method())
+            }
+            RestRequest::FetchPins { channel_id } => format!("GET /channels/{channel_id}/pins"),
+            RestRequest::PinMessage { channel_id, .. } | RestRequest::UnpinMessage { channel_id, .. } => {
+                format!("{} /channels/{channel_id}/pins", self.method())
             }
             RestRequest::SendTyping { channel_id } => format!("POST /channels/{channel_id}/typing"),
             RestRequest::CreateDm { .. } => "POST /users/@me/channels".into(),
@@ -472,6 +486,15 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None },
             }
         }
+        RestRequest::PinMessage { .. } | RestRequest::UnpinMessage { .. } => RestOutcome::Done,
+        RestRequest::FetchPins { channel_id } => match serde_json::from_value::<Vec<Message>>(value) {
+            Ok(mut messages) => {
+                // Discord returns newest first; the panel reads top-down.
+                messages.reverse();
+                RestOutcome::Pins { channel_id: *channel_id, messages }
+            }
+            Err(e) => RestOutcome::Error { status: None, message: format!("bad pins payload: {e}"), retry_after: None },
+        },
         RestRequest::CreateDm { .. } => serde_json::from_value::<Channel>(value)
             .map(RestOutcome::DmCreated)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad channel payload: {e}"), retry_after: None }),
@@ -585,6 +608,7 @@ fn execute(
                         RestRequest::AddReaction { .. } | RestRequest::RemoveReaction { .. } => RestOutcome::Acked,
                         RestRequest::JoinThread { .. } => RestOutcome::Acked,
                         RestRequest::JoinInvite { .. } | RestRequest::JoinGuild { .. } => RestOutcome::Done,
+                        RestRequest::PinMessage { .. } | RestRequest::UnpinMessage { .. } => RestOutcome::Done,
                         RestRequest::AddFriend { .. }
                         | RestRequest::AddFriendByName { .. }
                         | RestRequest::RemoveRelationship { .. }
@@ -689,6 +713,36 @@ mod tests {
         assert_eq!(body["content"], "hello");
         assert_eq!(body["nonce"], "99");
         assert_eq!(body["message_reference"]["message_id"], "42");
+    }
+
+    #[test]
+    fn pin_requests_use_the_pins_endpoints() {
+        let fetch = RestRequest::FetchPins { channel_id: 7 };
+        assert_eq!(fetch.method(), "GET");
+        assert_eq!(fetch.path("https://x/api"), "https://x/api/channels/7/pins");
+        let pin = RestRequest::PinMessage { channel_id: 7, message_id: 9 };
+        assert_eq!(pin.method(), "PUT");
+        assert_eq!(pin.path("https://x/api"), "https://x/api/channels/7/pins/9");
+        let unpin = RestRequest::UnpinMessage { channel_id: 7, message_id: 9 };
+        assert_eq!(unpin.method(), "DELETE");
+        assert_eq!(unpin.path("https://x/api"), "https://x/api/channels/7/pins/9");
+    }
+
+    #[test]
+    fn fetched_pins_become_oldest_first() {
+        let request = RestRequest::FetchPins { channel_id: 7 };
+        let value = serde_json::json!([
+            {"id": "2", "channel_id": "7", "content": "newer", "author": {"id": "1", "username": "a"}, "timestamp": "2026-01-02T00:00:00+00:00"},
+            {"id": "1", "channel_id": "7", "content": "older", "author": {"id": "1", "username": "a"}, "timestamp": "2026-01-01T00:00:00+00:00"}
+        ]);
+        match outcome_from_json(&request, value) {
+            RestOutcome::Pins { channel_id, messages } => {
+                assert_eq!(channel_id, 7);
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[0].id, 1, "oldest first");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]
