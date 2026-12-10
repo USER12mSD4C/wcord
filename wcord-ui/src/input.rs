@@ -325,6 +325,28 @@ impl WcordApp {
             return;
         }
 
+        if self.mention_open && self.screen == Screen::Main {
+            match &key.logical_key {
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.move_mention_selection(1);
+                    return;
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.move_mention_selection(-1);
+                    return;
+                }
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+                    self.choose_mention(self.mention_selected);
+                    return;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.close_mentions();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if self.screen == Screen::Main && self.friends_open {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.friends_open = false,
@@ -452,9 +474,13 @@ impl WcordApp {
                 }
                 Key::Named(NamedKey::Backspace) => {
                     self.composer.backspace();
+                    self.update_mentions();
                     self.send_typing();
                 }
-                Key::Named(NamedKey::Delete) => self.composer.delete(),
+                Key::Named(NamedKey::Delete) => {
+                    self.composer.delete();
+                    self.update_mentions();
+                }
                 Key::Named(NamedKey::ArrowLeft) => self.composer.left(),
                 Key::Named(NamedKey::ArrowRight) => self.composer.right(),
                 Key::Named(NamedKey::ArrowUp) => self.composer.home(),
@@ -466,6 +492,7 @@ impl WcordApp {
                         if !text.chars().any(|c| c.is_control()) {
                             self.composer.insert(text);
                             self.composer_focused = true;
+                            self.update_mentions();
                             self.send_typing();
                         }
                     }
@@ -714,6 +741,16 @@ impl WcordApp {
                 self.quick_choose(index);
             } else if !self.hit.quick_panel.contains(position) {
                 self.close_quick_switcher();
+            }
+            return;
+        }
+        if self.mention_open {
+            if let Some((index, _)) =
+                self.hit.mention_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                self.choose_mention(index);
+            } else {
+                self.close_mentions();
             }
             return;
         }
@@ -1672,7 +1709,7 @@ mod tests {
             "id": "10",
             "name": "Guild",
             "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
-            "members": [],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
             "roles": []
         }))
         .unwrap();
@@ -1782,6 +1819,21 @@ mod tests {
                 "settings tab is missing a device row"
             );
         }
+    }
+
+    #[test]
+    fn typing_at_suggests_members_and_inserts_a_mention() {
+        let mut app = chat_app();
+        app.composer.set("@al");
+        app.update_mentions();
+        assert!(app.mention_open);
+        assert_eq!(app.mention_results.first().map(|(id, _)| *id), Some(1));
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        assert!(!app.hit.mention_rows.is_empty(), "popup rows are clickable");
+        app.choose_mention(0);
+        assert_eq!(app.composer.text, "<@1> ");
+        assert!(!app.mention_open);
     }
 
     #[test]

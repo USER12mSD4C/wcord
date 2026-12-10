@@ -413,6 +413,7 @@ pub struct Hitboxes {
     pub server_channel_input: Rect,
     pub quick_panel: Rect,
     pub quick_rows: Vec<(usize, Rect)>,
+    pub mention_rows: Vec<(usize, Rect)>,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -545,6 +546,10 @@ pub struct WcordApp {
     pub quick: crate::widgets::TextInput,
     pub quick_results: Vec<(Snowflake, String)>,
     pub quick_selected: usize,
+    /// @-mention suggestions above the composer.
+    pub mention_open: bool,
+    pub mention_results: Vec<(Snowflake, String)>,
+    pub mention_selected: usize,
     /// Last drawn canvas size, used to size the screen capture.
     pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
@@ -705,6 +710,9 @@ impl WcordApp {
             quick: crate::widgets::TextInput::default(),
             quick_results: Vec::new(),
             quick_selected: 0,
+            mention_open: false,
+            mention_results: Vec::new(),
+            mention_selected: 0,
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,
@@ -2140,6 +2148,71 @@ impl WcordApp {
             Pending::Pin { channel_id, message_id },
             RestRequest::UnpinMessage { channel_id, message_id },
         );
+    }
+
+    /// Recompute @-mention suggestions from the composer text.
+    pub fn update_mentions(&mut self) {
+        self.mention_open = false;
+        let prefix = self.composer.prefix().to_string();
+        let Some(at) = prefix.rfind('@') else { return };
+        if at > 0 {
+            let before = prefix[..at].chars().last().unwrap_or(' ');
+            if !before.is_whitespace() {
+                return;
+            }
+        }
+        let query = prefix[at + 1..].to_lowercase();
+        if query.chars().any(char::is_whitespace) {
+            return;
+        }
+        let Some(guild_id) = self.active_guild else { return };
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return };
+        let results: Vec<(Snowflake, String)> = guild
+            .members
+            .iter()
+            .filter_map(|member| member.user.as_ref())
+            .filter(|user| {
+                let name = user.display_name().to_lowercase();
+                let username = user.username.to_lowercase();
+                query.is_empty() || name.starts_with(&query) || username.starts_with(&query)
+            })
+            .map(|user| (user.id, user.display_name().to_string()))
+            .take(8)
+            .collect();
+        if results.is_empty() {
+            return;
+        }
+        self.mention_results = results;
+        self.mention_selected = self.mention_selected.min(self.mention_results.len() - 1);
+        self.mention_open = true;
+    }
+
+    pub fn close_mentions(&mut self) {
+        self.mention_open = false;
+    }
+
+    pub fn move_mention_selection(&mut self, delta: isize) {
+        if self.mention_results.is_empty() {
+            return;
+        }
+        let len = self.mention_results.len() as isize;
+        self.mention_selected = ((self.mention_selected as isize + delta).rem_euclid(len)) as usize;
+        self.dirty = true;
+    }
+
+    /// Replace the typed `@query` with a mention of the selected member.
+    pub fn choose_mention(&mut self, index: usize) {
+        let Some((user_id, _)) = self.mention_results.get(index).cloned() else { return };
+        let prefix = self.composer.prefix().to_string();
+        let Some(at) = prefix.rfind('@') else { return };
+        let keep: String = prefix[..at].to_string();
+        let rest: String = self.composer.text.chars().skip(self.composer.cursor).collect();
+        let mention = format!("<@{user_id}> ");
+        let cursor = keep.chars().count() + mention.chars().count();
+        self.composer.set(format!("{keep}{mention}{rest}"));
+        self.composer.cursor = cursor;
+        self.mention_open = false;
+        self.dirty = true;
     }
 
     /// Open the quick switcher (Ctrl+K).

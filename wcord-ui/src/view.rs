@@ -2198,6 +2198,7 @@ impl WcordApp {
         self.draw_messages(paint, messages);
         self.draw_voice_video(paint, messages);
         self.draw_composer(paint, composer, inner_width, banners);
+        self.draw_mentions(paint, composer);
         if !typing.is_empty() {
             let dots = ".".repeat(((now_millis() / 500) % 4) as usize);
             let names = typing.join(", ");
@@ -2325,6 +2326,33 @@ impl WcordApp {
         self.max_pins_scroll = (y + self.pins_scroll - list.bottom()).max(0.0);
         paint.clip = old_clip;
         self.hit.pins_panel = panel;
+    }
+
+    /// @-mention suggestions, floating above the composer.
+    fn draw_mentions(&mut self, paint: &mut Paint, composer: Rect) {
+        if !self.mention_open {
+            return;
+        }
+        let row_h = 26.0;
+        let height = self.mention_results.len() as f32 * row_h + 8.0;
+        let width = 260.0f32.min(composer.w - 8.0);
+        let panel = Rect::new(composer.x, composer.y - height - 4.0, width, height);
+        paint.rounded(panel, 6.0, self.theme.background_secondary);
+        paint.bordered(panel, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.mention_rows.clear();
+        let mut y = panel.y + 4.0;
+        for (index, (user_id, name)) in self.mention_results.clone().iter().enumerate() {
+            let row = Rect::new(panel.x + 4.0, y, panel.w - 8.0, row_h);
+            if index == self.mention_selected {
+                paint.rounded(row, 4.0, with_alpha(self.theme.accent, 0.3));
+            } else if hovered(self.mouse, row) {
+                paint.rounded(row, 4.0, self.theme.background_hover);
+            }
+            paint.circle(Vec2::new(row.x + 14.0, row.y + 13.0), 8.0, avatar_color(*user_id));
+            paint.text_in(Rect::new(row.x + 28.0, row.y, row.w - 32.0, row.h), name, 12.0, self.theme.text_normal, false, row.w - 32.0);
+            self.hit.mention_rows.push((index, row));
+            y += row_h;
+        }
     }
 
     /// Quick switcher: a floating jump list with a filter field.
