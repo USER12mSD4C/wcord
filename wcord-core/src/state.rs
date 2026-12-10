@@ -406,6 +406,31 @@ impl ClientState {
         self.member_color(guild, member)
     }
 
+    /// Merge one guild (from READY, GUILD_CREATE or a lazy load).
+    fn merge_guild(&mut self, guild: &Guild) {
+        for channel in &guild.channels {
+            self.insert_channel(channel.clone());
+        }
+        for thread in &guild.threads {
+            self.insert_channel(thread.clone());
+        }
+        for member in &guild.members {
+            if let Some(user) = &member.user {
+                self.remember_user(user);
+            }
+        }
+        for presence in &guild.presences {
+            if let Some(user) = &presence.user {
+                self.remember_user(user);
+                self.presences.insert((guild.id, user.id), presence.clone());
+            }
+        }
+        if !self.guilds.contains_key(&guild.id) {
+            self.guild_order.push(guild.id);
+        }
+        self.guilds.insert(guild.id, guild.clone());
+    }
+
     // --------------------------------------------------------------- events
 
     pub fn apply(&mut self, event: &GatewayEvent) {
@@ -444,6 +469,11 @@ impl ClientState {
                         self.mentions.insert(read.id, read.mention_count as u32);
                     }
                 }
+                // Discord sends the guild list in READY for user accounts;
+                // GUILD_CREATE may never follow.
+                for guild in &ready.guilds {
+                    self.merge_guild(guild);
+                }
                 self.connection = Connection::Online;
                 self.connection_note.clear();
                 self.gateway_ready = true;
@@ -453,27 +483,7 @@ impl ClientState {
                 self.connection_note.clear();
             }
             GatewayEvent::GuildCreate(guild) => {
-                for channel in &guild.channels {
-                    self.insert_channel(channel.clone());
-                }
-                for thread in &guild.threads {
-                    self.insert_channel(thread.clone());
-                }
-                for member in &guild.members {
-                    if let Some(user) = &member.user {
-                        self.remember_user(user);
-                    }
-                }
-                for presence in &guild.presences {
-                    if let Some(user) = &presence.user {
-                        self.remember_user(user);
-                        self.presences.insert((guild.id, user.id), presence.clone());
-                    }
-                }
-                if !self.guilds.contains_key(&guild.id) {
-                    self.guild_order.push(guild.id);
-                }
-                self.guilds.insert(guild.id, (**guild).clone());
+                self.merge_guild(guild);
             }
             GatewayEvent::GuildUpdate(guild) => {
                 if let Some(existing) = self.guilds.get_mut(&guild.id) {
@@ -763,6 +773,27 @@ mod tests {
         state.apply(&GatewayEvent::Ready(Box::new(ready())));
         assert_eq!(state.me.as_ref().unwrap().id, 1);
         assert_eq!(state.connection, Connection::Online);
+    }
+
+    #[test]
+    fn ready_loads_guilds_and_their_channels() {
+        let mut state = ClientState::new(100);
+        let ready: Ready = serde_json::from_value(json!({
+            "user": {"id": "1", "username": "me"},
+            "session_id": "s",
+            "private_channels": [],
+            "read_state": [],
+            "guilds": [{
+                "id": "10",
+                "name": "Test Guild",
+                "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10"}]
+            }]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::Ready(Box::new(ready)));
+        assert_eq!(state.guild_order, vec![10]);
+        assert_eq!(state.guilds.get(&10).unwrap().name, "Test Guild");
+        assert!(state.channel(11).is_some());
     }
 
     #[test]

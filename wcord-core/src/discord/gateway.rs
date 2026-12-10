@@ -207,6 +207,7 @@ pub fn run_gateway(
             }
         };
         emit(GatewayEvent::Connected);
+        debug!("gateway: connected (resume: {})", session.as_ref().map(Session::can_resume).unwrap_or(false));
 
         let mut sess = session.take().unwrap();
         let outcome = run_socket(&mut socket, &mut sess, &commands, &emit, intents);
@@ -244,6 +245,7 @@ pub fn run_gateway(
                     }
                     attempt = attempt.saturating_add(1);
                     let delay_ms = backoff_ms(attempt);
+                    debug!("gateway: disconnected: {reason} (attempt {attempt}, {delay_ms}ms)");
                     emit(GatewayEvent::Reconnecting { attempt, delay_ms, reason });
                     if !sleep_interruptible(Duration::from_millis(delay_ms), &commands, &mut session) {
                         continue 'outer;
@@ -515,6 +517,15 @@ fn run_socket(
                     0 => {
                         let Some(name) = payload.t.as_deref() else { continue };
                         if name == "READY" {
+                            debug!("gateway: READY received");
+                            if let Some(guilds) = payload.d.get("guilds").and_then(|v| v.as_array()) {
+                                let keys: Vec<_> = guilds
+                                    .first()
+                                    .and_then(|g| g.as_object())
+                                    .map(|o| o.keys().take(10).collect())
+                                    .unwrap_or_default();
+                                debug!("gateway: READY has {} guilds, first keys {:?}", guilds.len(), keys);
+                            }
                             let ready: Ready = serde_json::from_value(payload.d)
                                 .map_err(|e| RunOutcome::Disconnected { reason: format!("bad READY: {e}") })?;
                             session.session_id = Some(ready.session_id.clone());
@@ -557,6 +568,7 @@ fn close_outcome(code: Option<u16>, reason: Option<String>) -> RunOutcome {
 }
 
 fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
+    debug!("gateway dispatch: {name}");
     let parsed = match name {
         "GUILD_CREATE" => serde_json::from_value::<Guild>(d).map(|g| GatewayEvent::GuildCreate(Box::new(g))),
         "GUILD_UPDATE" => serde_json::from_value::<Guild>(d).map(|g| GatewayEvent::GuildUpdate(Box::new(g))),

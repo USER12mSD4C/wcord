@@ -472,3 +472,63 @@ fn friend_request_can_be_sent_by_username() {
     assert!(app.pending.values().any(|pending| matches!(pending, Pending::AddFriendByName)));
     assert!(app.friend_input.text.is_empty());
 }
+
+#[test]
+fn viewer_loads_a_full_quality_copy() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // A unique local image server so the full-size cache id is fresh.
+    let source = image::RgbaImage::from_pixel(320, 200, image::Rgba([200, 20, 20, 255]));
+    let mut png = Vec::new();
+    source
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png.len()
+            );
+            let _ = stream.write_all(&png);
+        }
+    });
+
+    let url = format!("http://{addr}/view.png");
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let view_id = wcord_ui::media::url_id(&format!("{}#viewer", url));
+    app.viewer = Some(wcord_ui::app::ViewerImage {
+        id: wcord_ui::media::url_id(&url),
+        url,
+        filename: "view.png".into(),
+    });
+    let mut found = None;
+    let mut last_text = String::new();
+    for _ in 0..200 {
+        app.drain_network();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        last_text = all_text(&canvas);
+        if let Some(image) = canvas
+            .primitives
+            .iter()
+            .find(|p| p.primitive_type == 2 && p.rect.z > 200.0)
+        {
+            found = Some(image.rect);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        found.is_some(),
+        "viewer image was never drawn (media loaded: {}, text: {last_text})",
+        app.media.get(view_id).is_some()
+    );
+}

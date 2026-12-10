@@ -641,8 +641,9 @@ pub struct ReadState {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Ready {
     pub user: User,
+    /// Full guild objects (Discord sends the user's guilds in READY).
     #[serde(default)]
-    pub guilds: Vec<UnavailableGuild>,
+    pub guilds: Vec<Guild>,
     #[serde(default)]
     pub private_channels: Vec<Channel>,
     #[serde(default)]
