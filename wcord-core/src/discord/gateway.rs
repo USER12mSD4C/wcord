@@ -64,6 +64,8 @@ pub enum GatewayCommand {
     Start { token: String, status: String },
     /// Change the presence of the current session.
     Presence { status: String },
+    /// Change presence including a custom status text (activity type 4).
+    PresenceCustom { status: String, custom_status: String },
     /// Join (or leave, with channel_id None) a voice channel.
     VoiceState { guild_id: Option<Snowflake>, channel_id: Option<Snowflake>, self_mute: bool, self_deaf: bool },
     /// Start a Go Live stream in a voice channel (op 18).
@@ -200,7 +202,7 @@ pub fn run_gateway(
                     session = Some(Session::new(token, status));
                     attempt = 0;
                 }
-                Ok(GatewayCommand::Presence { .. }) => continue,
+                Ok(GatewayCommand::Presence { .. }) | Ok(GatewayCommand::PresenceCustom { .. }) => continue,
                 Ok(GatewayCommand::VoiceState { .. }) => continue,
                 Ok(GatewayCommand::StreamCreate { .. })
                 | Ok(GatewayCommand::StreamDelete { .. })
@@ -332,6 +334,11 @@ fn sleep_interruptible(
                     sess.status = status;
                 }
             }
+            Ok(GatewayCommand::PresenceCustom { status, .. }) => {
+                if let Some(sess) = session.as_mut() {
+                    sess.status = status;
+                }
+            }
             Ok(GatewayCommand::VoiceState { .. }) => {}
             Ok(GatewayCommand::StreamCreate { .. })
             | Ok(GatewayCommand::StreamDelete { .. })
@@ -414,9 +421,18 @@ fn heartbeat_payload(session: &Session) -> Value {
 }
 
 fn presence_payload(status: &str) -> Value {
+    presence_payload_custom(status, "")
+}
+
+fn presence_payload_custom(status: &str, custom_status: &str) -> Value {
+    let activities = if custom_status.is_empty() {
+        json!([])
+    } else {
+        json!([{ "id": "custom", "type": 4, "name": "Custom Status", "state": custom_status }])
+    };
     json!({
         "op": 3,
-        "d": { "since": 0, "activities": [], "status": status, "afk": false }
+        "d": { "since": 0, "activities": activities, "status": status, "afk": false }
     })
 }
 
@@ -495,6 +511,10 @@ fn run_socket(
                 Ok(GatewayCommand::Presence { status }) => {
                     session.status = status.clone();
                     let _ = send_json(socket, &presence_payload(&status));
+                }
+                Ok(GatewayCommand::PresenceCustom { status, custom_status }) => {
+                    session.status = status.clone();
+                    let _ = send_json(socket, &presence_payload_custom(&status, &custom_status));
                 }
                 Ok(GatewayCommand::StreamCreate { guild_id, channel_id }) => {
                     let d = json!({
@@ -911,6 +931,19 @@ mod tests {
         assert!(matches!(events[1], GatewayEvent::MessageCreate(_)));
         assert!(matches!(events[2], GatewayEvent::MessageUpdate(_)));
         assert!(matches!(events[3], GatewayEvent::MessageDelete { .. }));
+    }
+
+    #[test]
+    fn presence_payload_carries_custom_status() {
+        let plain = presence_payload("dnd");
+        assert_eq!(plain["d"]["status"], "dnd");
+        assert_eq!(plain["d"]["activities"].as_array().unwrap().len(), 0);
+        let custom = presence_payload_custom("idle", "shipping wcord");
+        assert_eq!(custom["op"], 3);
+        let activities = custom["d"]["activities"].as_array().unwrap();
+        assert_eq!(activities.len(), 1);
+        assert_eq!(activities[0]["type"], 4);
+        assert_eq!(activities[0]["state"], "shipping wcord");
     }
 
     #[test]

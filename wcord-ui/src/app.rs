@@ -481,6 +481,9 @@ pub struct Hitboxes {
     pub own_avatar: Rect,
     /// Rows of the presence status menu.
     pub status_rows: Vec<(String, Rect)>,
+    /// "Set custom status" row and its editor field.
+    pub status_custom_row: Rect,
+    pub status_custom_field: Rect,
     pub pins_button: Rect,
     pub pins_panel: Rect,
     pub pins_close: Rect,
@@ -675,6 +678,8 @@ pub struct WcordApp {
     pub volume_drag_user: Option<Snowflake>,
     /// Presence status menu open from the user panel avatar.
     pub status_menu: bool,
+    pub status_custom_focus: bool,
+    pub status_custom_input: TextInput,
     /// Per-channel slowmode deadline after our last sent message.
     pub slowmode_until: std::collections::HashMap<Snowflake, Instant>,
     /// Per channel: (last-read message when the channel was opened,
@@ -858,6 +863,8 @@ impl WcordApp {
             user_volumes: std::collections::HashMap::new(),
             volume_drag_user: None,
             status_menu: false,
+            status_custom_focus: false,
+            status_custom_input: TextInput::default(),
             slowmode_until: std::collections::HashMap::new(),
             unread_anchor: std::collections::HashMap::new(),
             mention_open: false,
@@ -1369,6 +1376,13 @@ impl WcordApp {
 
         match &event {
             GatewayEvent::Ready(_) => {
+                if !self.config.custom_status.is_empty() {
+                    // Identify sends an empty activity list; re-assert ours.
+                    self.network.set_presence_custom(
+                        &self.config.status.clone(),
+                        &self.config.custom_status.clone(),
+                    );
+                }
                 self.screen = Screen::Main;
                 self.login_error = None;
                 self.qr_url = None;
@@ -2001,8 +2015,19 @@ impl WcordApp {
     pub fn set_status(&mut self, status: &str) {
         self.config.status = status.to_string();
         self.save_config();
-        self.network.set_presence(status);
+        self.network.set_presence_custom(status, &self.config.custom_status.clone());
         self.status_menu = false;
+        self.status_custom_focus = false;
+        self.dirty = true;
+    }
+
+    /// Set (or clear, when empty) the custom status text.
+    pub fn set_custom_status(&mut self, text: &str) {
+        self.config.custom_status = text.to_string();
+        self.save_config();
+        self.network
+            .set_presence_custom(&self.config.status.clone(), text);
+        self.status_custom_focus = false;
         self.dirty = true;
     }
 

@@ -421,6 +421,46 @@ impl WcordApp {
             return;
         }
 
+        // Custom status editor in the presence menu has its own keys.
+        if self.screen == Screen::Main && self.status_custom_focus {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.status_custom_focus = false;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let text = self.status_custom_input.text.clone();
+                    self.set_custom_status(&text);
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.status_custom_input.backspace();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.status_custom_input.delete();
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    self.status_custom_input.left();
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    self.status_custom_input.right();
+                }
+                Key::Named(NamedKey::Home) => {
+                    self.status_custom_input.home();
+                }
+                Key::Named(NamedKey::End) => {
+                    self.status_custom_input.end();
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            self.status_custom_input.insert(text);
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         // Profile note field has its own key routing while focused.
         if self.screen == Screen::Main && self.profile.as_ref().map(|p| p.note_focus).unwrap_or(false) {
             match &key.logical_key {
@@ -645,6 +685,10 @@ impl WcordApp {
             }
             return;
         }
+        if self.status_custom_focus {
+            self.status_custom_input.insert(text);
+            return;
+        }
         match self.screen {
             Screen::Main => {
                 self.composer.insert(text);
@@ -828,15 +872,29 @@ impl WcordApp {
         }
         // Presence status menu (opened from our own avatar).
         if self.status_menu {
+            if self.hit.status_custom_field.w > 0.0 && self.hit.status_custom_field.contains(position) {
+                self.status_custom_focus = true;
+                return;
+            }
+            if self.hit.status_custom_row.w > 0.0 && self.hit.status_custom_row.contains(position) {
+                if !self.status_custom_focus {
+                    self.status_custom_input = crate::widgets::TextInput::new(self.config.custom_status.clone());
+                }
+                self.status_custom_focus = true;
+                self.dirty = true;
+                return;
+            }
             if let Some((status, _)) = self.hit.status_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
                 self.set_status(&status);
                 return;
             }
             if self.hit.own_avatar.contains(position) {
                 self.status_menu = false;
+                self.status_custom_focus = false;
                 return;
             }
             self.status_menu = false; // outside click: close, then fall through
+            self.status_custom_focus = false;
         }
         if self.hit.own_avatar.contains(position) {
             self.status_menu = !self.status_menu;
@@ -3042,6 +3100,28 @@ mod tests {
             !app.state.guilds.get(&10).unwrap().members.iter().any(|mem| mem.user.as_ref().map(|u| u.id) == Some(2)),
             "bob removed after confirm"
         );
+    }
+
+    #[test]
+    fn custom_status_row_opens_editor_and_enter_saves() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let avatar = app.hit.own_avatar;
+        app.on_click(glam::Vec2::new(avatar.x + avatar.w / 2.0, avatar.y + avatar.h / 2.0));
+        assert!(app.status_menu);
+        app.draw(&mut canvas);
+        let crow = app.hit.status_custom_row;
+        assert!(crow.w > 0.0, "custom status row drawn");
+        app.on_click(glam::Vec2::new(crow.x + 10.0, crow.y + 10.0));
+        assert!(app.status_custom_focus, "row click focuses the editor");
+        app.status_custom_input.set("shipping wcord");
+        app.set_custom_status(&app.status_custom_input.text.clone());
+        assert_eq!(app.config.custom_status, "shipping wcord");
+        assert!(!app.status_custom_focus);
+        // Clearing with empty text removes it again.
+        app.set_custom_status("");
+        assert!(app.config.custom_status.is_empty());
     }
 
     #[test]

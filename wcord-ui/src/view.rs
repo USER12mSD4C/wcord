@@ -2331,7 +2331,11 @@ impl WcordApp {
                         self.state
                             .channel(id)
                             .and_then(|c| c.recipients.first())
-                            .and_then(|u| self.state.activity_of(u.id))
+                            .and_then(|u| {
+                                self.state
+                                    .custom_status_of(u.id)
+                                    .or_else(|| self.state.activity_of(u.id))
+                            })
                             .map(|a| (a, self.theme.text_muted))
                     };
                     if let Some((sub, sub_color)) = subline {
@@ -2383,7 +2387,13 @@ impl WcordApp {
             self.status_line.clone()
         } else {
             match self.state.connection {
-                Connection::Online => self.config.status.clone(),
+                Connection::Online => {
+                    if self.config.custom_status.is_empty() {
+                        self.config.status.clone()
+                    } else {
+                        self.config.custom_status.clone()
+                    }
+                }
                 Connection::Connecting => "connecting".into(),
                 Connection::Reconnecting => "reconnecting".into(),
                 Connection::Fatal => "error".into(),
@@ -2479,7 +2489,7 @@ impl WcordApp {
                 ("invisible", "Invisible"),
             ];
             let mw = 220.0f32.min(panel.w);
-            let mh = labels.len() as f32 * 34.0 + 8.0;
+            let mh = labels.len() as f32 * 34.0 + 8.0 + 34.0 + if self.status_custom_focus { 40.0 } else { 0.0 };
             let menu = Rect::new(panel.x, (panel.y - mh - 8.0).max(8.0), mw, mh);
             paint.rounded(menu, 8.0, self.theme.background_secondary);
             paint.bordered(menu, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
@@ -2488,7 +2498,7 @@ impl WcordApp {
                 if hovered(self.mouse, row) {
                     paint.rounded(row, 5.0, self.theme.background_hover);
                 }
-                paint.circle(Vec2::new(row.x + 16.0, row.y + 17.0), 5.0, self.status_color(status));
+                paint.circle(Vec2::new(row.x + 16.0, row.y + 17.0), 5.0, self.status_color(*status));
                 paint.text_in(
                     Rect::new(row.x + 28.0, row.y, row.w - 56.0, row.h),
                     label,
@@ -2501,6 +2511,40 @@ impl WcordApp {
                     icon(paint, Rect::new(row.right() - 26.0, row.y + 7.0, 20.0, 20.0), ICON_CHECK, 15.0, self.theme.text_bright);
                 }
                 self.hit.status_rows.push((status.to_string(), row));
+            }
+            // Custom status row + inline editor.
+            let crow = Rect::new(menu.x + 4.0, menu.y + 4.0 + labels.len() as f32 * 34.0, menu.w - 8.0, 34.0);
+            if hovered(self.mouse, crow) {
+                paint.rounded(crow, 5.0, self.theme.background_hover);
+            }
+            let custom_label = if self.config.custom_status.is_empty() {
+                "Set custom status…".to_string()
+            } else {
+                display_text(&self.config.custom_status)
+            };
+            paint.text_in(
+                Rect::new(crow.x + 12.0, crow.y, crow.w - 20.0, crow.h),
+                &custom_label,
+                12.0,
+                if self.config.custom_status.is_empty() { self.theme.text_muted } else { self.theme.text_bright },
+                false,
+                crow.w - 20.0,
+            );
+            self.hit.status_custom_row = crow;
+            if self.status_custom_focus {
+                let field = Rect::new(menu.x + 12.0, crow.bottom() + 4.0, menu.w - 24.0, 30.0);
+                paint.rounded(field, 6.0, self.theme.background_input);
+                paint.bordered(field, 6.0, [0.0; 4], 1.0, self.theme.accent);
+                let shown = display_text(&self.status_custom_input.text);
+                if shown.is_empty() {
+                    paint.text_top(field.x + 10.0, field.y + 8.0, "What's happening?", 12.0, self.theme.text_muted, false);
+                } else {
+                    paint.text_clipped(field.x + 10.0, field.y + 8.0, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+                    let before: String = shown.chars().take(self.status_custom_input.cursor).collect();
+                    let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+                    paint.rounded(Rect::new(cx, field.y + 7.0, 2.0, 16.0), 1.0, self.theme.accent);
+                }
+                self.hit.status_custom_field = field;
             }
         }
 
@@ -4997,6 +5041,10 @@ impl WcordApp {
         y += 24.0;
         paint.text_top(area.x + 16.0, y, &format!("@{}", user.username), 12.0, self.theme.text_muted, false);
         y += 20.0;
+        if let Some(custom) = self.state.custom_status_of(user.id) {
+            paint.text_top(area.x + 16.0, y, &custom, 12.0, self.theme.text_normal, false);
+            y += 18.0;
+        }
         if let Some(pronouns) = profile.user_profile.as_ref().and_then(|d| d.pronouns.clone()) {
             paint.text_top(area.x + 16.0, y, &pronouns, 12.0, self.theme.text_muted, false);
             y += 18.0;

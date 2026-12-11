@@ -48,6 +48,9 @@ pub struct Config {
     pub backend: Option<String>,
     /// Presence status: online, idle, dnd or invisible.
     pub status: String,
+    /// Custom status text shown next to our presence (empty = none).
+    #[serde(default)]
+    pub custom_status: String,
     pub show_member_list: bool,
     pub max_messages_per_channel: usize,
     /// Plugin ids that are loaded but disabled.
@@ -89,6 +92,7 @@ impl Default for Config {
             theme: "midnight".into(),
             backend: None,
             status: "online".into(),
+            custom_status: String::new(),
             show_member_list: true,
             max_messages_per_channel: 200,
             disabled_plugins: Vec::new(),

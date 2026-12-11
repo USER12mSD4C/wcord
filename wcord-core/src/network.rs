@@ -131,6 +131,14 @@ impl Network {
         let _ = self.gateway_tx.send(GatewayCommand::Presence { status: status.to_string() });
     }
 
+    /// Set presence with a custom status text (empty clears it).
+    pub fn set_presence_custom(&self, status: &str, custom_status: &str) {
+        let _ = self.gateway_tx.send(GatewayCommand::PresenceCustom {
+            status: status.to_string(),
+            custom_status: custom_status.to_string(),
+        });
+    }
+
     pub fn rest(&self, id: u64, request: RestRequest) {
         let _ = self.rest_tx.send(RestCommand::Request { id, request });
     }

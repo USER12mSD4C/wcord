@@ -389,6 +389,16 @@ impl ClientState {
             .filter(|name| !name.is_empty())
     }
 
+    /// Custom status text (activity type 4) currently set by a user.
+    pub fn custom_status_of(&self, user_id: Snowflake) -> Option<String> {
+        self.presences
+            .values()
+            .find(|p| p.user.as_ref().map(|u| u.id) == Some(user_id))
+            .and_then(|p| p.activities.iter().find(|a| a.kind == 4))
+            .and_then(|a| a.state.clone())
+            .filter(|s| !s.is_empty())
+    }
+
     /// Best-known status for a user (first guild presence that has one).
     pub fn status_of(&self, user_id: Snowflake) -> String {
         self.presences
@@ -1151,6 +1161,23 @@ mod tests {
         assert_eq!(roles.iter().find(|r| r.id == 13).unwrap().name, "moderators");
         state.apply(&GatewayEvent::GuildRoleDelete { guild_id: 10, role_id: 13 });
         assert_eq!(state.guilds.get(&10).unwrap().roles.len(), 1);
+    }
+
+    #[test]
+    fn custom_status_of_reads_type4_activity() {
+        let mut state = ClientState::new(100);
+        let presence: Presence = serde_json::from_value(json!({
+            "user": {"id": "5", "username": "alice"},
+            "status": "online",
+            "activities": [
+                {"name": "Custom Status", "type": 4, "state": "shipping wcord"},
+                {"name": "Rocket League", "type": 0}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::PresenceUpdate { guild_id: None, presence });
+        assert_eq!(state.custom_status_of(5).as_deref(), Some("shipping wcord"));
+        assert_eq!(state.custom_status_of(99), None);
     }
 
     #[test]

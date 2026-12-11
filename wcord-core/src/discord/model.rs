@@ -220,6 +220,9 @@ pub struct Activity {
     pub name: String,
     #[serde(default, rename = "type")]
     pub kind: u8,
+    /// Custom-status text (activity type 4) and similar free text.
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
