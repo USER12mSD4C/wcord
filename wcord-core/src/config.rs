@@ -75,6 +75,9 @@ pub struct Config {
     /// V4L2 camera device for outgoing video; None is the first available.
     #[serde(default)]
     pub camera: Option<String>,
+    /// Channel category ids collapsed in the sidebar.
+    #[serde(default)]
+    pub collapsed_categories: Vec<u64>,
 }
 
 impl Default for Config {
@@ -97,6 +100,7 @@ impl Default for Config {
             audio_output: None,
             audio_input: None,
             camera: None,
+            collapsed_categories: Vec::new(),
         }
     }
 }

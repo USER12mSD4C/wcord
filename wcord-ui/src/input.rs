@@ -1004,6 +1004,12 @@ impl WcordApp {
             self.refresh_devices();
             return;
         }
+        if let Some((category, _)) =
+            self.hit.category_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+        {
+            self.toggle_category(category);
+            return;
+        }
         if let Some((guild, _)) = self.hit.guild_buttons.iter().find(|(_, rect)| rect.contains(position)) {
             let guild = *guild;
             if let Some(guild_id) = guild {
@@ -1846,6 +1852,46 @@ mod tests {
                 "settings tab is missing a device row"
             );
         }
+    }
+
+    #[test]
+    fn collapsing_a_category_hides_its_channels() {
+        use crate::app::{Screen, WcordApp};
+        use std::sync::Arc;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+        use wcord_core::{Config, Network};
+        use yhandi_engine::ui::{TextMeasurer, UiCanvas};
+
+        let waker: wcord_core::Waker = Arc::new(|| {});
+        let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
+        let mut app = WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker);
+        app.screen = Screen::Main;
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [
+                {"id": "12", "type": 4, "name": "Text", "guild_id": "10", "position": 0},
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10", "parent_id": "12", "position": 0},
+                {"id": "13", "type": 4, "name": "Voice", "guild_id": "10", "position": 1},
+                {"id": "14", "type": 2, "name": "lounge", "guild_id": "10", "parent_id": "13", "position": 1}
+            ],
+            "members": [],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        let mut canvas = UiCanvas::new(glam::Vec2::new(1280.0, 720.0), 1.0, TextMeasurer::new(7.5, 9.6));
+        app.draw(&mut canvas);
+        let listed = |app: &WcordApp| -> Vec<u64> { app.hit.channel_rows.iter().map(|(id, _)| *id).collect() };
+        assert!(listed(&app).contains(&11) && listed(&app).contains(&14));
+        let (_, header) = app.hit.category_rows.iter().find(|(id, _)| *id == 12).cloned().expect("category row");
+        app.on_click(glam::Vec2::new(header.x + 8.0, header.y + 8.0));
+        app.draw(&mut canvas);
+        let after = listed(&app);
+        assert!(!after.contains(&11), "the collapsed category's channel is hidden");
+        assert!(after.contains(&14), "the other category stays open");
     }
 
     #[test]

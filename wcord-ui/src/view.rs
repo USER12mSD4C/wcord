@@ -1804,25 +1804,44 @@ impl WcordApp {
                 if rows.is_empty() {
                     paint.text_top(sidebar.x + 16.0, y + 4.0, "No text channels", SMALL_FONT, self.theme.text_muted, false);
                 }
+                let mut collapsed = false;
                 for row in rows {
                     match row {
-                        wcord_core::SidebarRow::Category { name, .. } => {
+                        wcord_core::SidebarRow::Category { id, name } => {
+                            collapsed = self.collapsed_categories.contains(&id);
+                            let header = Rect::new(sidebar.x + 8.0, y, row_width, 24.0);
                             if y < HEADER_H || y + 24.0 > content_bottom {
                                 y += 24.0;
                                 max_y = max_y.max(y);
                                 continue;
                             }
+                            if hovered(mouse, header) {
+                                paint.rounded(header, 4.0, self.theme.background_hover);
+                            }
                             paint.text_top(
-                                sidebar.x + 16.0,
+                                sidebar.x + 12.0,
+                                y + 8.0,
+                                if collapsed { ">" } else { "v" },
+                                10.0,
+                                self.theme.text_muted,
+                                false,
+                            );
+                            paint.text_top(
+                                sidebar.x + 24.0,
                                 y + 8.0,
                                 &name.to_uppercase(),
                                 11.0,
                                 self.theme.text_muted,
                                 false,
                             );
+                            self.hit.category_rows.push((id, header));
                             y += 24.0;
                         }
                         wcord_core::SidebarRow::Channel { id } => {
+                            // A collapsed category hides its channels entirely.
+                            if collapsed {
+                                continue;
+                            }
                             let is_thread = self
                                 .state
                                 .channel(id)

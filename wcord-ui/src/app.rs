@@ -420,6 +420,7 @@ pub struct Hitboxes {
     pub server_settings_rows: Vec<(ServerSettingsAction, Rect)>,
     pub server_name_input: Rect,
     pub server_channel_input: Rect,
+    pub category_rows: Vec<(Snowflake, Rect)>,
     pub quick_panel: Rect,
     pub quick_rows: Vec<(usize, Rect)>,
     pub mention_rows: Vec<(usize, Rect)>,
@@ -556,6 +557,8 @@ pub struct WcordApp {
     pub quick: crate::widgets::TextInput,
     pub quick_results: Vec<(Snowflake, String)>,
     pub quick_selected: usize,
+    /// Channel categories collapsed in the sidebar.
+    pub collapsed_categories: std::collections::HashSet<Snowflake>,
     /// Users currently speaking, with the time of their last speaking event.
     pub speaking: std::collections::HashMap<Snowflake, Instant>,
     /// @-mention suggestions above the composer.
@@ -653,6 +656,8 @@ pub struct WcordApp {
 
 impl WcordApp {
     pub fn new(network: Network, config: Config, measurer: TextMeasurer, waker: Waker) -> Self {
+        let collapsed_categories: std::collections::HashSet<Snowflake> =
+            config.collapsed_categories.iter().copied().collect();
         // Layout uses the same glyph advances the renderer draws with.
         crate::widgets::set_global_measurer(measurer.clone());
         let themes = theme::discover(&themes_dir());
@@ -723,6 +728,7 @@ impl WcordApp {
             quick: crate::widgets::TextInput::default(),
             quick_results: Vec::new(),
             quick_selected: 0,
+            collapsed_categories,
             speaking: std::collections::HashMap::new(),
             mention_open: false,
             mention_results: Vec::new(),
@@ -2226,6 +2232,18 @@ impl WcordApp {
         self.composer.set(format!("{keep}{mention}{rest}"));
         self.composer.cursor = cursor;
         self.mention_open = false;
+        self.dirty = true;
+    }
+
+    /// Collapse or expand a channel category in the sidebar.
+    pub fn toggle_category(&mut self, category_id: Snowflake) {
+        if self.collapsed_categories.contains(&category_id) {
+            self.collapsed_categories.remove(&category_id);
+        } else {
+            self.collapsed_categories.insert(category_id);
+        }
+        self.config.collapsed_categories = self.collapsed_categories.iter().copied().collect();
+        self.save_config();
         self.dirty = true;
     }
 
