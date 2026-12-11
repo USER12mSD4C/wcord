@@ -47,6 +47,12 @@ pub enum RestRequest {
     RemoveRelationship { user_id: Snowflake },
     /// Block a user.
     BlockUser { user_id: Snowflake },
+    /// Create a role in a guild.
+    CreateRole { guild_id: Snowflake, name: String, color: u32, permissions: u64, hoist: bool, mentionable: bool },
+    /// Edit a role's name/color/permissions/hoist/mentionable.
+    EditRole { guild_id: Snowflake, role_id: Snowflake, name: String, color: u32, permissions: u64, hoist: bool, mentionable: bool },
+    /// Delete a role.
+    DeleteRole { guild_id: Snowflake, role_id: Snowflake },
     /// Full profile of a user (bio, banner, mutual servers, guild member).
     FetchUserProfile { user_id: Snowflake },
     /// Save the private note about a user (profile popout).
@@ -183,7 +189,9 @@ impl RestRequest {
             RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } => "POST",
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
-            RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } => "POST",
+            RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
+            RestRequest::EditRole { .. } => "PATCH",
+            RestRequest::DeleteRole { .. } => "DELETE",
             RestRequest::JoinThread { .. } => "PUT",
             RestRequest::SearchGifs { .. }
             | RestRequest::FetchRelationships
@@ -266,6 +274,12 @@ impl RestRequest {
             RestRequest::SetUserNote { user_id, .. } => {
                 format!("{api_base}/users/@me/notes/{user_id}")
             }
+            RestRequest::CreateRole { guild_id, .. } => {
+                format!("{api_base}/guilds/{guild_id}/roles")
+            }
+            RestRequest::EditRole { guild_id, role_id, .. } | RestRequest::DeleteRole { guild_id, role_id } => {
+                format!("{api_base}/guilds/{guild_id}/roles/{role_id}")
+            }
             RestRequest::ResolveInvite { code } => format!(
                 "{api_base}/invites/{}?with_counts=true&with_expiration=true",
                 percent_encode(code)
@@ -336,6 +350,10 @@ impl RestRequest {
             RestRequest::CreateThreadFromMessage { channel_id, .. } | RestRequest::CreateForumPost { channel_id, .. } => {
                 format!("POST /channels/{channel_id}/threads")
             }
+            RestRequest::CreateRole { guild_id, .. } => format!("POST /guilds/{guild_id}/roles"),
+            RestRequest::EditRole { guild_id, role_id, .. } | RestRequest::DeleteRole { guild_id, role_id } => {
+                format!("{} /guilds/{guild_id}/roles/{role_id}", self.method())
+            }
             RestRequest::JoinThread { thread_id } => {
                 format!("PUT /channels/{thread_id}/thread-members")
             }
@@ -399,6 +417,24 @@ impl RestRequest {
             RestRequest::GuildEdit { name, .. } => RequestBody::Json(json!({ "name": name })),
             RestRequest::CreateGuildChannel { name, kind, .. } => {
                 RequestBody::Json(json!({ "name": name, "type": kind }))
+            }
+            RestRequest::CreateRole { name, color, permissions, hoist, mentionable, .. } => {
+                RequestBody::Json(json!({
+                    "name": name,
+                    "color": color,
+                    "permissions": permissions.to_string(),
+                    "hoist": hoist,
+                    "mentionable": mentionable,
+                }))
+            }
+            RestRequest::EditRole { name, color, permissions, hoist, mentionable, .. } => {
+                RequestBody::Json(json!({
+                    "name": name,
+                    "color": color,
+                    "permissions": permissions.to_string(),
+                    "hoist": hoist,
+                    "mentionable": mentionable,
+                }))
             }
             RestRequest::EditChannel { name, topic, rate_limit_per_user, .. } => {
                 let mut body = serde_json::Map::new();
@@ -617,7 +653,10 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         | RestRequest::AddFriendByName { .. }
         | RestRequest::RemoveRelationship { .. }
         | RestRequest::BlockUser { .. }
-        | RestRequest::EditChannel { .. } => RestOutcome::Done,
+        | RestRequest::EditChannel { .. }
+        | RestRequest::CreateRole { .. }
+        | RestRequest::EditRole { .. }
+        | RestRequest::DeleteRole { .. } => RestOutcome::Done,
         RestRequest::FetchRelationships => match serde_json::from_value::<Vec<Relationship>>(value) {
             Ok(relationships) => RestOutcome::Relationships(relationships),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad relationships payload: {e}"), retry_after: None },
@@ -715,7 +754,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -1008,6 +1047,40 @@ mod tests {
             RequestBody::Json(body) => assert_eq!(body["note"], "cool person"),
             _ => panic!("expected a JSON body"),
         }
+
+        let role = RestRequest::CreateRole {
+            guild_id: 10,
+            name: "mods".into(),
+            color: 3447003,
+            permissions: 8,
+            hoist: true,
+            mentionable: false,
+        };
+        assert_eq!(role.method(), "POST");
+        assert_eq!(role.path("https://x/api"), "https://x/api/guilds/10/roles");
+        match role.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "mods");
+                assert_eq!(body["color"], 3447003);
+                assert_eq!(body["permissions"], "8");
+                assert_eq!(body["hoist"], true);
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        let edit_role = RestRequest::EditRole {
+            guild_id: 10,
+            role_id: 13,
+            name: "moderators".into(),
+            color: 0,
+            permissions: 16,
+            hoist: false,
+            mentionable: true,
+        };
+        assert_eq!(edit_role.method(), "PATCH");
+        assert_eq!(edit_role.path("https://x/api"), "https://x/api/guilds/10/roles/13");
+        let delete_role = RestRequest::DeleteRole { guild_id: 10, role_id: 13 };
+        assert_eq!(delete_role.method(), "DELETE");
+        assert_eq!(delete_role.path("https://x/api"), "https://x/api/guilds/10/roles/13");
 
         let join = RestRequest::JoinThread { thread_id: 21 };
         assert_eq!(join.method(), "PUT");

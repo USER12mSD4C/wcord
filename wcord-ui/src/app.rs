@@ -181,6 +181,7 @@ pub enum ServerSettingsTab {
     #[default]
     Overview,
     Channels,
+    Roles,
     Invites,
 }
 
@@ -200,6 +201,16 @@ pub enum ServerSettingsAction {
     FocusEditRate,
     SaveChannelEdit,
     CancelChannelEdit,
+    CreateRole,
+    EditRole(Snowflake),
+    FocusRoleName,
+    FocusRoleColor,
+    ToggleRolePerm(u64),
+    ToggleRoleHoist,
+    ToggleRoleMentionable,
+    SaveRole,
+    CancelRoleEdit,
+    DeleteRole(Snowflake),
     CreateInvite,
     FetchInvites,
     RevokeInvite(String),
@@ -223,6 +234,16 @@ pub struct ServerSettings {
     pub edit_rate: crate::widgets::TextInput,
     /// Which edit field is focused: 0 none, 1 name, 2 topic, 3 slowmode.
     pub edit_focus: u8,
+    /// Role being created/edited inline (Roles tab).
+    pub editing_role: Option<Snowflake>,
+    pub creating_role: bool,
+    pub role_name: crate::widgets::TextInput,
+    pub role_color: crate::widgets::TextInput,
+    pub role_perms: u64,
+    pub role_hoist: bool,
+    pub role_mentionable: bool,
+    /// Which role field is focused: 0 none, 1 name, 2 color.
+    pub role_focus: u8,
     pub invites: Vec<Invite>,
     pub invites_loading: bool,
     pub scroll: f32,
@@ -2731,6 +2752,129 @@ impl WcordApp {
             settings.edit_focus = 0;
         }
         self.toast_text("channel updated");
+        self.dirty = true;
+    }
+
+    /// Open the role editor for a brand-new role.
+    pub fn begin_create_role(&mut self) {
+        use wcord_core::discord::model::{PERM_SEND_MESSAGES, PERM_VIEW_CHANNEL};
+        if let Some(settings) = &mut self.server_settings {
+            settings.creating_role = true;
+            settings.editing_role = None;
+            settings.role_name = TextInput::new("new role");
+            settings.role_color = TextInput::new("");
+            settings.role_perms = PERM_VIEW_CHANNEL | PERM_SEND_MESSAGES;
+            settings.role_hoist = false;
+            settings.role_mentionable = false;
+            settings.role_focus = 1;
+            settings.scroll = 0.0;
+            settings.editing_channel = None;
+            settings.edit_focus = 0;
+        }
+        self.dirty = true;
+    }
+
+    /// Open the role editor for an existing role.
+    pub fn begin_edit_role(&mut self, role_id: Snowflake) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        let Some(role) = self
+            .state
+            .guilds
+            .get(&guild_id)
+            .and_then(|g| g.roles.iter().find(|r| r.id == role_id).cloned())
+        else {
+            return;
+        };
+        if let Some(settings) = &mut self.server_settings {
+            settings.creating_role = false;
+            settings.editing_role = Some(role_id);
+            settings.role_name = TextInput::new(role.name.clone());
+            settings.role_color = TextInput::new(if role.color != 0 {
+                format!("#{:06X}", role.color)
+            } else {
+                String::new()
+            });
+            settings.role_perms = role.permissions;
+            settings.role_hoist = role.hoist;
+            settings.role_mentionable = role.mentionable;
+            settings.role_focus = 1;
+            settings.scroll = 0.0;
+            settings.editing_channel = None;
+            settings.edit_focus = 0;
+        }
+        self.dirty = true;
+    }
+
+    /// Save the role editor (create or edit), with optimistic local
+    /// state for edits; gateway role events confirm both.
+    pub fn save_role(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        let name = settings.role_name.text.trim().to_string();
+        if name.is_empty() {
+            self.toast_text("role name cannot be empty");
+            return;
+        }
+        let color_text = settings.role_color.text.trim().trim_start_matches('#');
+        let color: u32 = if color_text.is_empty() {
+            0
+        } else {
+            match u32::from_str_radix(color_text, 16) {
+                Ok(value) => value,
+                Err(_) => {
+                    self.toast_text("invalid color - use RRGGBB hex");
+                    return;
+                }
+            }
+        };
+        let (permissions, hoist, mentionable) = (settings.role_perms, settings.role_hoist, settings.role_mentionable);
+        if settings.creating_role {
+            self.request(
+                Pending::Server,
+                RestRequest::CreateRole { guild_id, name, color, permissions, hoist, mentionable },
+            );
+            self.toast_text("role created");
+        } else if let Some(role_id) = settings.editing_role {
+            self.request(
+                Pending::Server,
+                RestRequest::EditRole { guild_id, role_id, name: name.clone(), color, permissions, hoist, mentionable },
+            );
+            if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+                if let Some(role) = guild.roles.iter_mut().find(|r| r.id == role_id) {
+                    role.name = name;
+                    role.color = color;
+                    role.permissions = permissions;
+                    role.hoist = hoist;
+                    role.mentionable = mentionable;
+                }
+            }
+            self.toast_text("role updated");
+        } else {
+            return;
+        }
+        if let Some(settings) = &mut self.server_settings {
+            settings.creating_role = false;
+            settings.editing_role = None;
+            settings.role_focus = 0;
+        }
+        self.dirty = true;
+    }
+
+    pub fn delete_role(&mut self, role_id: Snowflake) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        self.request(Pending::Server, RestRequest::DeleteRole { guild_id, role_id });
+        if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+            guild.roles.retain(|r| r.id != role_id);
+        }
+        if let Some(settings) = &mut self.server_settings {
+            if settings.editing_role == Some(role_id) {
+                settings.editing_role = None;
+                settings.role_focus = 0;
+            }
+        }
+        self.toast_text("role deleted");
         self.dirty = true;
     }
 

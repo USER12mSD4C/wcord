@@ -1709,8 +1709,13 @@ impl WcordApp {
                 .as_ref()
                 .map(|settings| {
                     (
-                        settings.name_focused || settings.channel_focused || settings.edit_focus != 0,
-                        settings.editing_channel.is_some(),
+                        settings.name_focused
+                            || settings.channel_focused
+                            || settings.edit_focus != 0
+                            || settings.role_focus != 0,
+                        settings.editing_channel.is_some()
+                            || settings.editing_role.is_some()
+                            || settings.creating_role,
                     )
                 })
                 .unwrap_or((false, false));
@@ -1718,12 +1723,16 @@ impl WcordApp {
                 if let Some(settings) = &mut self.server_settings {
                     settings.editing_channel = None;
                     settings.edit_focus = 0;
+                    settings.editing_role = None;
+                    settings.creating_role = false;
+                    settings.role_focus = 0;
                 }
             } else if focused {
                 if let Some(settings) = &mut self.server_settings {
                     settings.name_focused = false;
                     settings.channel_focused = false;
                     settings.edit_focus = 0;
+                    settings.role_focus = 0;
                 }
             } else {
                 self.close_server_settings();
@@ -1732,12 +1741,21 @@ impl WcordApp {
             return;
         }
         if named == Some(NamedKey::Enter) {
-            let (name_focused, channel_focused, edit_focus) = self
+            let (name_focused, channel_focused, edit_focus, role_focus) = self
                 .server_settings
                 .as_ref()
-                .map(|settings| (settings.name_focused, settings.channel_focused, settings.edit_focus))
-                .unwrap_or((false, false, 0));
-            if edit_focus != 0 {
+                .map(|settings| {
+                    (
+                        settings.name_focused,
+                        settings.channel_focused,
+                        settings.edit_focus,
+                        settings.role_focus,
+                    )
+                })
+                .unwrap_or((false, false, 0, 0));
+            if role_focus != 0 {
+                self.save_role();
+            } else if edit_focus != 0 {
                 self.save_channel_edit();
             } else if name_focused {
                 self.save_server_name();
@@ -1748,7 +1766,11 @@ impl WcordApp {
             return;
         }
         if let Some(settings) = &mut self.server_settings {
-            let input = if settings.edit_focus == 1 {
+            let input = if settings.role_focus == 1 {
+                Some(&mut settings.role_name)
+            } else if settings.role_focus == 2 {
+                Some(&mut settings.role_color)
+            } else if settings.edit_focus == 1 {
                 Some(&mut settings.edit_name)
             } else if settings.edit_focus == 2 {
                 Some(&mut settings.edit_topic)
@@ -1831,6 +1853,42 @@ impl WcordApp {
                     settings.edit_focus = 0;
                 }
             }
+            Action::CreateRole => self.begin_create_role(),
+            Action::EditRole(role_id) => self.begin_edit_role(role_id),
+            Action::FocusRoleName => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.role_focus = 1;
+                }
+            }
+            Action::FocusRoleColor => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.role_focus = 2;
+                }
+            }
+            Action::ToggleRolePerm(bit) => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.role_perms ^= bit;
+                }
+            }
+            Action::ToggleRoleHoist => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.role_hoist = !settings.role_hoist;
+                }
+            }
+            Action::ToggleRoleMentionable => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.role_mentionable = !settings.role_mentionable;
+                }
+            }
+            Action::SaveRole => self.save_role(),
+            Action::CancelRoleEdit => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.editing_role = None;
+                    settings.creating_role = false;
+                    settings.role_focus = 0;
+                }
+            }
+            Action::DeleteRole(role_id) => self.delete_role(role_id),
             Action::CreateInvite => self.create_server_invite(),
             Action::FetchInvites => self.fetch_server_invites(),
             Action::RevokeInvite(code) => self.revoke_server_invite(code),
@@ -2718,6 +2776,72 @@ mod tests {
     }
 
     #[test]
+    fn roles_tab_edits_role_color_and_permissions() {
+        use crate::app::{Pending, ServerSettingsAction, ServerSettingsTab};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, PERM_ADMINISTRATOR};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "roles": [
+                {"id": "10", "name": "@everyone", "position": 0, "permissions": "1048576"},
+                {"id": "13", "name": "mods", "color": 3447003, "position": 3, "permissions": "0"}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        app.open_server_settings(10);
+        app.draw(&mut canvas);
+        let (_, tab) = app
+            .hit
+            .server_settings_tabs
+            .iter()
+            .find(|(t, _)| *t == ServerSettingsTab::Roles)
+            .cloned()
+            .expect("roles tab");
+        app.on_click(glam::Vec2::new(tab.x + 8.0, tab.y + 8.0));
+        app.draw(&mut canvas);
+        let (_, edit_rect) = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find(|(action, _)| matches!(action, ServerSettingsAction::EditRole(13)))
+            .cloned()
+            .expect("edit button for mods role");
+        app.on_click(glam::Vec2::new(edit_rect.x + 8.0, edit_rect.y + 8.0));
+        {
+            let settings = app.server_settings.as_ref().unwrap();
+            assert_eq!(settings.editing_role, Some(13));
+            assert_eq!(settings.role_name.text, "mods");
+            assert_eq!(settings.role_perms, 0);
+        }
+        app.draw(&mut canvas);
+        // Toggle Administrator on, recolor, save.
+        let (_, perm_rect) = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find(|(action, _)| matches!(action, ServerSettingsAction::ToggleRolePerm(PERM_ADMINISTRATOR)))
+            .cloned()
+            .expect("administrator toggle");
+        app.on_click(glam::Vec2::new(perm_rect.x + 8.0, perm_rect.y + 8.0));
+        assert_ne!(app.server_settings.as_ref().unwrap().role_perms & PERM_ADMINISTRATOR, 0);
+        app.server_settings.as_mut().unwrap().role_color.set("#FF0000");
+        app.save_role();
+        let role = app.state.guilds.get(&10).unwrap().roles.iter().find(|r| r.id == 13).unwrap();
+        assert_eq!(role.color, 0xFF0000);
+        assert_ne!(role.permissions & PERM_ADMINISTRATOR, 0);
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)));
+        assert_eq!(app.server_settings.as_ref().and_then(|s| s.editing_role), None);
+    }
+
+    #[test]
     fn voice_panel_appears_above_the_user_panel_in_a_call() {
         let mut app = chat_app();
         let mut canvas = test_canvas();
@@ -2837,7 +2961,7 @@ mod tests {
         assert!(app.server_settings.is_some());
         app.draw(&mut canvas);
         assert!(app.hit.server_settings_panel.w > 700.0);
-        assert_eq!(app.hit.server_settings_tabs.len(), 3);
+        assert_eq!(app.hit.server_settings_tabs.len(), 4);
 
         // Channels tab: focus the name field, type, create.
         let (_, channels_tab) = app

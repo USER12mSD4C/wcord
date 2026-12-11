@@ -156,6 +156,10 @@ pub struct Role {
     pub position: i32,
     #[serde(default)]
     pub hoist: bool,
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default)]
+    pub mentionable: bool,
     #[serde(default, with = "permission_bits")]
     pub permissions: u64,
 }
@@ -165,6 +169,14 @@ pub const PERM_ADMINISTRATOR: u64 = 1 << 3;
 pub const PERM_MANAGE_CHANNELS: u64 = 1 << 4;
 pub const PERM_MANAGE_MESSAGES: u64 = 1 << 13;
 pub const PERM_SEND_MESSAGES: u64 = 1 << 11;
+pub const PERM_KICK_MEMBERS: u64 = 1 << 1;
+pub const PERM_BAN_MEMBERS: u64 = 1 << 2;
+pub const PERM_MANAGE_GUILD: u64 = 1 << 5;
+pub const PERM_VIEW_CHANNEL: u64 = 1 << 10;
+pub const PERM_MENTION_EVERYONE: u64 = 1 << 17;
+pub const PERM_CONNECT: u64 = 1 << 20;
+pub const PERM_SPEAK_MEMBERS: u64 = 1 << 21;
+pub const PERM_MANAGE_ROLES: u64 = 1 << 28;
 pub const PERM_SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
 
 /// A channel or category permission overwrite.

@@ -103,6 +103,9 @@ pub enum GatewayEvent {
     ReactionRemoveEmoji { channel_id: Snowflake, message_id: Snowflake, emoji: ReactionEmoji },
     TypingStart { channel_id: Snowflake, user_id: Snowflake },
     PresenceUpdate { guild_id: Option<Snowflake>, presence: Presence },
+    GuildRoleCreate { guild_id: Snowflake, role: Role },
+    GuildRoleUpdate { guild_id: Snowflake, role: Role },
+    GuildRoleDelete { guild_id: Snowflake, role_id: Snowflake },
     GuildMemberAdd { guild_id: Snowflake, member: Member },
     GuildMemberRemove { guild_id: Snowflake, user: User },
     GuildMemberUpdate { guild_id: Snowflake, member: Member },
@@ -643,6 +646,26 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
         "CHANNEL_CREATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelCreate(Box::new(c))),
         "CHANNEL_UPDATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelUpdate(Box::new(c))),
         "CHANNEL_DELETE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelDelete(Box::new(c))),
+        "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let role = d.get("role").cloned().and_then(|v| serde_json::from_value::<Role>(v).ok());
+            if let (Some(guild_id), Some(role)) = (guild_id, role) {
+                emit(if name == "GUILD_ROLE_CREATE" {
+                    GatewayEvent::GuildRoleCreate { guild_id, role }
+                } else {
+                    GatewayEvent::GuildRoleUpdate { guild_id, role }
+                });
+            }
+            return;
+        }
+        "GUILD_ROLE_DELETE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let role_id = d.get("role_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let (Some(guild_id), Some(role_id)) = (guild_id, role_id) {
+                emit(GatewayEvent::GuildRoleDelete { guild_id, role_id });
+            }
+            return;
+        }
         "THREAD_CREATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelCreate(Box::new(c))),
         "THREAD_UPDATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelUpdate(Box::new(c))),
         "THREAD_DELETE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelDelete(Box::new(c))),
@@ -888,6 +911,34 @@ mod tests {
         assert!(matches!(events[1], GatewayEvent::MessageCreate(_)));
         assert!(matches!(events[2], GatewayEvent::MessageUpdate(_)));
         assert!(matches!(events[3], GatewayEvent::MessageDelete { .. }));
+    }
+
+    #[test]
+    fn dispatches_role_events() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        dispatch(
+            "GUILD_ROLE_CREATE",
+            json!({"guild_id": "10", "role": {"id": "13", "name": "mods", "color": 3447003, "position": 3, "permissions": "8"}}),
+            &emit,
+        );
+        dispatch(
+            "GUILD_ROLE_UPDATE",
+            json!({"guild_id": "10", "role": {"id": "13", "name": "moderators", "color": 3447003, "position": 4, "permissions": "16"}}),
+            &emit,
+        );
+        dispatch("GUILD_ROLE_DELETE", json!({"guild_id": "10", "role_id": "13"}), &emit);
+        let events = events.into_inner();
+        assert!(matches!(events[0], GatewayEvent::GuildRoleCreate { guild_id: 10, .. }));
+        match &events[1] {
+            GatewayEvent::GuildRoleUpdate { guild_id: 10, role } => {
+                assert_eq!(role.name, "moderators");
+                assert_eq!(role.permissions, 16);
+            }
+            other => panic!("expected role update, got {other:?}"),
+        }
+        assert!(matches!(events[2], GatewayEvent::GuildRoleDelete { guild_id: 10, role_id: 13 }));
     }
 
     #[test]

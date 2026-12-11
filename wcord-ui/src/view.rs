@@ -2904,6 +2904,7 @@ impl WcordApp {
         let tabs = [
             (ServerSettingsTab::Overview, "Overview"),
             (ServerSettingsTab::Channels, "Channels"),
+            (ServerSettingsTab::Roles, "Roles"),
             (ServerSettingsTab::Invites, "Invites"),
         ];
         let mut tab_y = nav.y + 66.0;
@@ -2924,6 +2925,7 @@ impl WcordApp {
         let heading = match settings.tab {
             ServerSettingsTab::Overview => "Overview",
             ServerSettingsTab::Channels => "Channels",
+            ServerSettingsTab::Roles => "Roles",
             ServerSettingsTab::Invites => "Invites",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
@@ -3047,6 +3049,134 @@ impl WcordApp {
                     }
                     icon(paint, delete, ICON_DELETE, 12.0, self.theme.danger);
                     self.hit.server_settings_rows.push((ServerSettingsAction::DeleteChannel(channel_id), delete));
+                }
+            }
+            ServerSettingsTab::Roles => {
+                use wcord_core::discord::model as m;
+                const ROLE_PERMS: [(&str, u64); 12] = [
+                    ("Administrator", m::PERM_ADMINISTRATOR),
+                    ("Manage Server", m::PERM_MANAGE_GUILD),
+                    ("Manage Channels", m::PERM_MANAGE_CHANNELS),
+                    ("Manage Roles", m::PERM_MANAGE_ROLES),
+                    ("Kick Members", m::PERM_KICK_MEMBERS),
+                    ("Ban Members", m::PERM_BAN_MEMBERS),
+                    ("View Channels", m::PERM_VIEW_CHANNEL),
+                    ("Send Messages", m::PERM_SEND_MESSAGES),
+                    ("Manage Messages", m::PERM_MANAGE_MESSAGES),
+                    ("Mention @everyone", m::PERM_MENTION_EVERYONE),
+                    ("Connect", m::PERM_CONNECT),
+                    ("Speak", m::PERM_SPEAK_MEMBERS),
+                ];
+                let create = Rect::new(content.x, y, 140.0, 32.0);
+                paint.rounded(create, 6.0, if hovered(self.mouse, create) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+                paint.centered_text(create.x + create.w / 2.0, create.y + 8.0, "Create role", 12.0, [1.0; 4], false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::CreateRole, create));
+                y += 44.0;
+
+                // Role editor panel (create or edit).
+                if settings.creating_role || settings.editing_role.is_some() {
+                    let panel_h = 370.0;
+                    let panel = Rect::new(content.x, y, content.w, panel_h);
+                    paint.rounded(panel, 8.0, self.theme.background_secondary);
+                    let mut ey = y + 10.0;
+                    let field = |paint: &mut Paint, fy: f32, label: &str, value: &str, focused: bool, rect: Rect| {
+                        paint.text_top(rect.x, fy, label, 11.0, self.theme.text_muted, false);
+                        paint.rounded(rect, 6.0, self.theme.background_input);
+                        paint.bordered(rect, 6.0, [0.0; 4], 1.0, if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.8) });
+                        paint.text_in(Rect::new(rect.x + 10.0, rect.y, rect.w - 20.0, rect.h), value, 13.0, self.theme.text_normal, false, rect.w - 20.0);
+                    };
+                    let name_rect = Rect::new(panel.x + 12.0, ey + 16.0, 320.0, 30.0);
+                    field(paint, ey, "Name", &settings.role_name.text, settings.role_focus == 1, name_rect);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::FocusRoleName, name_rect));
+                    ey += 52.0;
+                    let color_rect = Rect::new(panel.x + 12.0, ey + 16.0, 160.0, 30.0);
+                    field(paint, ey, "Color (RRGGBB)", &settings.role_color.text, settings.role_focus == 2, color_rect);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::FocusRoleColor, color_rect));
+                    // Live swatch of the typed color.
+                    let swatch = Rect::new(color_rect.right() + 10.0, ey + 16.0, 30.0, 30.0);
+                    let parsed = u32::from_str_radix(settings.role_color.text.trim().trim_start_matches('#'), 16).ok().filter(|v| *v != 0);
+                    paint.rounded(swatch, 6.0, parsed.map(role_color).unwrap_or(self.theme.background_tertiary));
+                    paint.bordered(swatch, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.8));
+                    ey += 52.0;
+                    // Hoist + mentionable checkboxes.
+                    let checkbox = |paint: &mut Paint, on: bool, rect: Rect| {
+                        paint.rounded(rect, 4.0, if on { self.theme.accent } else { self.theme.background_tertiary });
+                        paint.bordered(rect, 4.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                        if on {
+                            icon(paint, rect, ICON_CHECK, 12.0, [1.0; 4]);
+                        }
+                    };
+                    let hoist_box = Rect::new(panel.x + 12.0, ey + 2.0, 18.0, 18.0);
+                    checkbox(paint, settings.role_hoist, hoist_box);
+                    paint.text_top(hoist_box.right() + 8.0, ey + 4.0, "Display role separately", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::ToggleRoleHoist, Rect::new(hoist_box.x, ey, 240.0, 24.0)));
+                    ey += 26.0;
+                    let mention_box = Rect::new(panel.x + 12.0, ey + 2.0, 18.0, 18.0);
+                    checkbox(paint, settings.role_mentionable, mention_box);
+                    paint.text_top(mention_box.right() + 8.0, ey + 4.0, "Allow anyone to @mention this role", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::ToggleRoleMentionable, Rect::new(mention_box.x, ey, 320.0, 24.0)));
+                    ey += 34.0;
+                    paint.text_top(panel.x + 12.0, ey, "Permissions", 11.0, self.theme.text_muted, false);
+                    ey += 18.0;
+                    for (i, (label, bit)) in ROLE_PERMS.iter().enumerate() {
+                        let col = (i % 2) as f32;
+                        let row_i = (i / 2) as f32;
+                        let bx = panel.x + 12.0 + col * 300.0;
+                        let by = ey + row_i * 26.0;
+                        let on = settings.role_perms & bit != 0;
+                        checkbox(paint, on, Rect::new(bx, by + 2.0, 18.0, 18.0));
+                        paint.text_top(bx + 26.0, by + 4.0, label, 12.0, if on { self.theme.text_bright } else { self.theme.text_normal }, false);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::ToggleRolePerm(*bit), Rect::new(bx, by, 290.0, 24.0)));
+                    }
+                    ey += 6.0 * 26.0 + 8.0;
+                    let save = Rect::new(panel.x + 12.0, ey, 90.0, 30.0);
+                    paint.rounded(save, 6.0, if hovered(self.mouse, save) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+                    paint.centered_text(save.x + save.w / 2.0, save.y + 8.0, "Save", 12.0, [1.0; 4], false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::SaveRole, save));
+                    let cancel = Rect::new(save.right() + 8.0, ey, 90.0, 30.0);
+                    paint.rounded(cancel, 6.0, if hovered(self.mouse, cancel) { self.theme.background_hover } else { self.theme.background_selected });
+                    paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 8.0, "Cancel", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::CancelRoleEdit, cancel));
+                    y += panel_h + 12.0;
+                    max_y = max_y.max(y);
+                }
+
+                // Role list, highest position first (like Discord).
+                let Some(guild) = self.state.guilds.get(&settings.guild_id) else { return };
+                let mut roles: Vec<&m::Role> = guild.roles.iter().collect();
+                roles.sort_by_key(|r| std::cmp::Reverse(r.position));
+                let members_snapshot: Vec<Vec<Snowflake>> = guild.members.iter().map(|mem| mem.roles.clone()).collect();
+                for role in roles {
+                    let row = Rect::new(content.x, y, content.w, 34.0);
+                    y += 38.0;
+                    max_y = max_y.max(row.bottom());
+                    if row.bottom() < content.y || row.y > content.bottom() {
+                        continue;
+                    }
+                    if hovered(self.mouse, row) {
+                        paint.rounded(row, 5.0, self.theme.background_hover);
+                    }
+                    let dot_color = if role.color != 0 { role_color(role.color) } else { self.theme.text_muted };
+                    paint.circle(Vec2::new(row.x + 14.0, row.y + 17.0), 6.0, dot_color);
+                    let name_color = if role.color != 0 { role_color(role.color) } else { self.theme.text_normal };
+                    paint.text_clipped(row.x + 28.0, row.y + 9.0, &role.name, 13.0, name_color, false, row.w - 220.0);
+                    let count = members_snapshot.iter().filter(|roles_of| roles_of.contains(&role.id)).count();
+                    let managed_note = if role.managed { " (managed)" } else { "" };
+                    paint.text_top(row.right() - 210.0, row.y + 10.0, &format!("{count} members{managed_note}"), 11.0, self.theme.text_muted, false);
+                    let edit = Rect::new(row.right() - 92.0, row.y + 6.0, 56.0, 22.0);
+                    if hovered(self.mouse, edit) {
+                        paint.rounded(edit, 4.0, self.theme.background_hover);
+                    }
+                    paint.centered_text(edit.x + edit.w / 2.0, edit.y + 6.0, "Edit", 11.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::EditRole(role.id), edit));
+                    if role.id != settings.guild_id && !role.managed {
+                        let delete = Rect::new(row.right() - 28.0, row.y + 6.0, 22.0, 22.0);
+                        if hovered(self.mouse, delete) {
+                            paint.rounded(delete, 4.0, with_alpha(self.theme.danger, 0.25));
+                        }
+                        icon(paint, delete, ICON_DELETE, 12.0, self.theme.danger);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::DeleteRole(role.id), delete));
+                    }
                 }
             }
             ServerSettingsTab::Invites => {

@@ -796,6 +796,20 @@ impl ClientState {
                     self.presences.insert((key_guild, user.id), presence.clone());
                 }
             }
+            GatewayEvent::GuildRoleCreate { guild_id, role } | GatewayEvent::GuildRoleUpdate { guild_id, role } => {
+                if let Some(guild) = self.guilds.get_mut(guild_id) {
+                    if let Some(existing) = guild.roles.iter_mut().find(|r| r.id == role.id) {
+                        *existing = role.clone();
+                    } else {
+                        guild.roles.push(role.clone());
+                    }
+                }
+            }
+            GatewayEvent::GuildRoleDelete { guild_id, role_id } => {
+                if let Some(guild) = self.guilds.get_mut(guild_id) {
+                    guild.roles.retain(|r| r.id != *role_id);
+                }
+            }
             GatewayEvent::GuildMemberAdd { guild_id, member } => {
                 if let Some(user) = &member.user {
                     self.remember_user(user);
@@ -1112,6 +1126,31 @@ mod tests {
         assert!(state.dm_channels().is_empty());
         assert_eq!(state.unread(30), 0);
         assert_eq!(state.last_read(30), None);
+    }
+
+    #[test]
+    fn role_events_update_guild_roles() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10", "name": "G", "channels": [],
+            "roles": [{"id": "10", "name": "@everyone", "position": 0, "permissions": "1048576"}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let role: crate::discord::model::Role = serde_json::from_value(json!({
+            "id": "13", "name": "mods", "color": 3447003, "position": 3, "permissions": "8"
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildRoleCreate { guild_id: 10, role: role.clone() });
+        assert_eq!(state.guilds.get(&10).unwrap().roles.len(), 2);
+        let mut updated = role.clone();
+        updated.name = "moderators".into();
+        state.apply(&GatewayEvent::GuildRoleUpdate { guild_id: 10, role: updated });
+        let roles = &state.guilds.get(&10).unwrap().roles;
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles.iter().find(|r| r.id == 13).unwrap().name, "moderators");
+        state.apply(&GatewayEvent::GuildRoleDelete { guild_id: 10, role_id: 13 });
+        assert_eq!(state.guilds.get(&10).unwrap().roles.len(), 1);
     }
 
     #[test]
