@@ -2308,12 +2308,22 @@ impl WcordApp {
         let title = self.channel_title();
         let left_x = chat.x + 16.0;
         let avail_right = search.x - 16.0;
-        let (hash_w, name) = match title.strip_prefix("# ") {
-            Some(rest) => {
-                paint.text_clipped(left_x, chat.y + 21.0, "#", 16.0, self.theme.text_muted, false, 20.0);
-                (text_width("#", 16.0, false) + 6.0, rest.to_string())
+        let is_voice_view = self
+            .active_channel
+            .and_then(|id| self.state.channel(id))
+            .map(|c| c.kind == wcord_core::discord::model::CHANNEL_VOICE)
+            .unwrap_or(false);
+        let (hash_w, name) = if is_voice_view {
+            icon(paint, Rect::new(left_x, chat.y + 14.0, 18.0, 18.0), ICON_VOLUME, 16.0, self.theme.text_muted);
+            (24.0, title.clone())
+        } else {
+            match title.strip_prefix("# ") {
+                Some(rest) => {
+                    paint.text_clipped(left_x, chat.y + 21.0, "#", 16.0, self.theme.text_muted, false, 20.0);
+                    (text_width("#", 16.0, false) + 6.0, rest.to_string())
+                }
+                None => (0.0, title.clone()),
             }
-            None => (0.0, title.clone()),
         };
         let name_x = left_x + hash_w;
         let name_w = text_width(&name, 16.0, true).min((avail_right - name_x).max(40.0));
@@ -2345,6 +2355,13 @@ impl WcordApp {
                 with_alpha(self.theme.text_muted, 0.8),
                 false,
             );
+            return;
+        }
+
+        // Voice channels are stages, not message lists: no composer,
+        // no history, just the call (or an invitation to join it).
+        if is_voice_view {
+            self.draw_voice_view(paint, chat);
             return;
         }
 
@@ -2884,7 +2901,11 @@ impl WcordApp {
         let on_stage = match self.active_channel {
             Some(channel_id)
                 if self.voice_channel == Some(channel_id)
-                    && self.state.channel(channel_id).map(|c| c.is_dm()).unwrap_or(false) =>
+                    && self
+                        .state
+                        .channel(channel_id)
+                        .map(|c| c.is_dm() || c.kind == wcord_core::discord::model::CHANNEL_VOICE)
+                        .unwrap_or(false) =>
             {
                 self.voice_participants(channel_id).iter().map(|(id, ..)| *id).collect::<std::collections::HashSet<_>>()
             }
@@ -2996,6 +3017,37 @@ impl WcordApp {
         50.0
     }
 
+    /// Full-height voice channel view: the stage fills the chat column
+    /// while connected; otherwise a join invitation.
+    fn draw_voice_view(&mut self, paint: &mut Paint, chat: Rect) {
+        let Some(channel_id) = self.active_channel else { return };
+        let panel = Rect::new(
+            chat.x + FRAME_GAP,
+            chat.y + HEADER_H + FRAME_GAP,
+            chat.w - FRAME_GAP * 2.0,
+            chat.h - HEADER_H - FRAME_GAP * 2.0,
+        );
+        if self.voice_channel == Some(channel_id) {
+            paint.rounded(panel, PANEL_RADIUS, [0.0, 0.0, 0.0, 1.0]);
+            self.draw_stage_contents(paint, panel, channel_id);
+            return;
+        }
+        paint.rounded(panel, PANEL_RADIUS, self.theme.background_primary);
+        let cx = panel.x + panel.w / 2.0;
+        let cy = panel.y + panel.h / 2.0;
+        icon(paint, Rect::new(cx - 24.0, cy - 74.0, 48.0, 48.0), ICON_VOLUME, 40.0, self.theme.text_muted);
+        let name = self.state.channel_name(channel_id);
+        paint.centered_text(cx, cy - 8.0, &name, 18.0, self.theme.text_bright, true);
+        paint.centered_text(cx, cy + 16.0, "You are not connected to this voice channel", 13.0, self.theme.text_muted, false);
+        let join = Rect::new(cx - 75.0, cy + 36.0, 150.0, 38.0);
+        paint.rounded(join, 8.0, self.theme.accent);
+        if hovered(self.mouse, join) {
+            paint.rounded(join, 8.0, self.theme.background_hover);
+        }
+        paint.centered_text(cx, cy + 55.0, "Join Voice", 14.0, [1.0; 4], true);
+        self.hit.voice_join = join;
+    }
+
     /// Full-width black stage panel for the DM call being viewed.
     fn draw_call_stage(
         &mut self,
@@ -3004,7 +3056,6 @@ impl WcordApp {
         incoming: Option<wcord_core::discord::model::User>,
         active_call: Option<Snowflake>,
     ) -> f32 {
-        let mouse = self.mouse;
         let ringing = incoming.is_some() && active_call.is_none();
         let stage_h = if ringing {
             148.0
@@ -3062,6 +3113,15 @@ impl WcordApp {
         }
 
         let channel = active_call.unwrap();
+        self.draw_stage_contents(paint, panel, channel);
+        stage_h + FRAME_GAP * 2.0
+    }
+
+    /// Header, participant row and control bar inside a stage panel.
+    /// Shared by the DM call stage and the guild voice channel view;
+    /// taller panels get larger tiles.
+    fn draw_stage_contents(&mut self, paint: &mut Paint, panel: Rect, channel: Snowflake) {
+        let mouse = self.mouse;
         let name = self.state.channel_name(channel);
         // Header row: partner name, then the call state in green.
         paint.text_in(
@@ -3099,12 +3159,14 @@ impl WcordApp {
                     Some(video) => {
                         let fw = video.frame.width.max(1) as f32;
                         let fh = video.frame.height.max(1) as f32;
-                        let h = (area.h - 8.0).min(136.0).max(56.0);
+                        let max_h = if panel.h > 300.0 { (area.h - 8.0).min(360.0) } else { 136.0 };
+                        let h = (area.h - 8.0).min(max_h).max(40.0);
                         let w = (h * fw / fh).min(320.0);
                         items.push((*user_id, uname.clone(), initials.clone(), *mute, *deaf, Some(video), w, w * fh / fw));
                     }
                     None => {
-                        let d = 76.0f32.min(area.h - 8.0).max(40.0);
+                        let cap: f32 = if panel.h > 300.0 { 160.0 } else { 76.0 };
+                        let d = cap.min(area.h - 8.0).max(40.0);
                         items.push((*user_id, uname.clone(), initials.clone(), *mute, *deaf, None, d, d));
                     }
                 }
@@ -3190,8 +3252,6 @@ impl WcordApp {
         paint.rounded(hangup, 8.0, self.theme.danger);
         icon(paint, hangup, ICON_CALL_END, 18.0, [1.0; 4]);
         self.hit.call_hangup = hangup;
-
-        stage_h + FRAME_GAP * 2.0
     }
 
     fn draw_messages(&mut self, paint: &mut Paint, area: Rect) {

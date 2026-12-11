@@ -1026,7 +1026,13 @@ impl WcordApp {
         if let Some((channel, _)) = self.hit.channel_rows.iter().find(|(_, rect)| rect.contains(position)) {
             let channel = *channel;
             if self.state.channel(channel).map(|c| c.kind) == Some(wcord_core::discord::model::CHANNEL_VOICE) {
-                self.join_voice(channel);
+                // Clicking a voice channel joins it and opens the voice
+                // view, like Discord. Clicking the channel we are
+                // already in just returns to that view.
+                if self.voice_channel != Some(channel) {
+                    self.join_voice(channel);
+                }
+                self.select_channel(channel);
             } else {
                 self.select_channel(channel);
             }
@@ -1057,6 +1063,12 @@ impl WcordApp {
         }
         if self.hit.voice_leave.contains(position) {
             self.leave_voice();
+            return;
+        }
+        if self.hit.voice_join.w > 0.0 && self.hit.voice_join.contains(position) {
+            if let Some(channel) = self.active_channel {
+                self.join_voice(channel);
+            }
             return;
         }
         if self.hit.voice_screen.contains(position)
@@ -1728,13 +1740,13 @@ mod tests {
         let point = glam::Vec2::new(rect.x + 10.0, rect.y + 10.0);
         app.on_click(point);
         assert_eq!(app.voice_channel, Some(12), "click joins the voice channel");
-        // While still connecting a repeat click retries rather than cancels.
-        app.on_click(point);
-        assert_eq!(app.voice_channel, Some(12), "repeat click keeps joining");
-        // Once connected, clicking the channel leaves it.
+        assert_eq!(app.active_channel, Some(12), "and opens its voice view");
+        // Once connected, clicking the channel returns to its view
+        // instead of leaving (leaving is the panel's hang-up button).
         app.voice_connected = true;
         app.on_click(point);
-        assert_eq!(app.voice_channel, None, "click while connected leaves");
+        assert_eq!(app.voice_channel, Some(12), "click while connected keeps the call");
+        assert_eq!(app.active_channel, Some(12));
     }
 
     /// A main-screen app with one guild, one text channel and one message.
@@ -2016,6 +2028,52 @@ mod tests {
         assert!(app.self_mute, "stage mic mutes");
         app.on_click(glam::Vec2::new(mic.x + mic.w / 2.0, mic.y + mic.h / 2.0));
         assert!(!app.self_mute, "stage mic unmutes");
+    }
+
+    #[test]
+    fn clicking_a_voice_channel_joins_and_opens_its_view() {
+        use wcord_core::discord::model::{Channel, Member, VoiceState};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let voice: Channel = serde_json::from_value(serde_json::json!({
+            "id": "15", "type": 2, "name": "Lounge", "guild_id": "10", "position": 5
+        }))
+        .unwrap();
+        let state: VoiceState = serde_json::from_value(serde_json::json!({
+            "guild_id": "10", "channel_id": "15", "user_id": "2", "session_id": "s"
+        }))
+        .unwrap();
+        let bob: Member = serde_json::from_value(serde_json::json!({
+            "user": {"id": "2", "username": "bob"}, "roles": []
+        }))
+        .unwrap();
+        app.state.insert_channel(voice.clone());
+        {
+            let guild = app.state.guilds.get_mut(&10).unwrap();
+            guild.channels.push(voice);
+            guild.voice_states.push(state);
+            guild.members.push(bob);
+        }
+        app.draw(&mut canvas);
+        let row = app.hit.channel_rows.iter().find(|(id, _)| *id == 15).map(|(_, r)| *r).expect("voice row");
+        app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        assert_eq!(app.voice_channel, Some(15), "row click joins the channel");
+        assert_eq!(app.active_channel, Some(15), "and opens its voice view");
+
+        app.draw(&mut canvas);
+        let mic = app.hit.stage_mute;
+        assert!(mic.w > 0.0, "stage mic is drawn in the voice view");
+        app.on_click(glam::Vec2::new(mic.x + mic.w / 2.0, mic.y + mic.h / 2.0));
+        assert!(app.self_mute);
+
+        // After leaving, the view shows the Join button, which reconnects.
+        app.leave_voice();
+        app.draw(&mut canvas);
+        let join = app.hit.voice_join;
+        assert!(join.w > 0.0, "join button is drawn when not connected");
+        app.on_click(glam::Vec2::new(join.x + join.w / 2.0, join.y + join.h / 2.0));
+        assert_eq!(app.voice_channel, Some(15));
     }
 
     #[test]

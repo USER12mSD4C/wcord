@@ -460,6 +460,9 @@ pub struct Hitboxes {
     /// voice panel has its own rects for the same actions).
     pub stage_mute: Rect,
     pub stage_screen: Rect,
+    /// "Join voice" button shown when viewing a voice channel we are
+    /// not connected to.
+    pub voice_join: Rect,
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_message: Rect,
@@ -1703,7 +1706,11 @@ impl WcordApp {
         if let Some(channel) = self.state.channel(channel_id) {
             if let Some(guild_id) = channel.guild_id {
                 self.active_guild = Some(guild_id);
-                self.last_channel.insert(guild_id, channel_id);
+                // Voice channels are views, not readable history: do not
+                // restore into them on the next visit.
+                if channel.is_text_like() {
+                    self.last_channel.insert(guild_id, channel_id);
+                }
             }
             // Threads are not readable until the account joins them, and
             // Discord does not auto-join on click the way the web client does.
@@ -1718,11 +1725,14 @@ impl WcordApp {
         }
         self.channel_scroll = 0.0;
         self.member_scroll = 0.0;
-        if let Some(last) = self.state.last_message_id(channel_id) {
-            self.mark_read(channel_id, last);
-        }
-        if self.state.messages(channel_id).next().is_none() {
-            self.fetch_history(channel_id);
+        let text_like = self.state.channel(channel_id).map(|c| c.is_text_like()).unwrap_or(false);
+        if text_like {
+            if let Some(last) = self.state.last_message_id(channel_id) {
+                self.mark_read(channel_id, last);
+            }
+            if self.state.messages(channel_id).next().is_none() {
+                self.fetch_history(channel_id);
+            }
         }
         self.scroll.insert(channel_id, 0.0);
         self.dispatch_plugins(PluginEvent::ChannelSelected(self.channel_view(channel_id)));
@@ -3176,7 +3186,9 @@ impl WcordApp {
             Some(id) => {
                 let name = self.state.channel_name(id);
                 match self.state.channel(id) {
-                    Some(channel) if channel.is_dm() => display_text(&name),
+                    Some(channel) if channel.is_dm() || channel.kind == wcord_core::discord::model::CHANNEL_VOICE => {
+                        display_text(&name)
+                    }
                     _ => format!("# {}", display_text(&name)),
                 }
             }

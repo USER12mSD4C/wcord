@@ -849,6 +849,55 @@ fn call_stage_shows_participants_controls_and_video_once() {
 }
 
 #[test]
+fn guild_voice_view_shows_stage_when_connected_and_join_when_not() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [
+            {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+            {"id": "15", "type": 2, "name": "Lounge", "guild_id": "10", "position": 1}
+        ],
+        "members": [
+            {"user": {"id": "1", "username": "alice"}},
+            {"user": {"id": "2", "username": "bob"}}
+        ],
+        "voice_states": [
+            {"guild_id": "10", "channel_id": "15", "user_id": "2", "session_id": "s"}
+        ],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "1", "username": "alice"})).unwrap());
+    app.active_guild = Some(10);
+    app.active_channel = Some(15);
+
+    // Not connected: join invitation, no stage controls.
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Join Voice"), "{text}");
+    assert!(app.hit.voice_join.w > 0.0);
+    assert_eq!(app.hit.stage_mute.w, 0.0);
+
+    // Connected: full stage with participants and controls, no join panel.
+    app.voice_channel = Some(15);
+    app.voice_connected = true;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("In a call"), "{text}");
+    assert!(text.contains("bob"), "{text}");
+    assert!(!text.contains("Join Voice"), "{text}");
+    assert!(app.hit.stage_mute.w > 0.0 && app.hit.call_hangup.w > 0.0);
+    assert_eq!(app.hit.voice_join.w, 0.0);
+    // The composer is not part of the voice view.
+    assert_eq!(app.hit.composer.w, 0.0);
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;
