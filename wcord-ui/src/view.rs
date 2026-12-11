@@ -5,7 +5,7 @@
 use crate::app::{now_millis, AddServerTab, ContextIcon, FriendAction, Hitboxes, LoginField, LoginMode, MediaKind, Rect, Screen, ServerSettingsAction, ServerSettingsTab, SettingsEntry, SettingsTab, WcordApp, APP_VERSION};
 use crate::theme::{Color, Theme};
 use crate::widgets::{
-    display_text, display_text_keep_emoji, message_date, message_time, mix, qr_layout, role_color,
+    display_text, display_text_keep_emoji, message_date, message_time, mix, pretty_date, qr_layout, role_color,
     icon_baseline, text_width, truncate_width, with_alpha, wrap_text, lighten,
 };
 use glam::{Vec2, Vec4};
@@ -368,6 +368,8 @@ pub struct MsgPlan {
     /// Subset of `mentions` that mention the account itself; drawn
     /// with the highlighted pill background.
     self_mentions: Vec<String>,
+    /// Pretty date label when this message starts a new day.
+    date_label: Option<String>,
     height: f32,
     y: f32,
 }
@@ -641,6 +643,9 @@ impl WcordApp {
         };
         let mut height = 6.0 + 4.0;
         height += if compact { 2.0 } else { 20.0 };
+        if date_changed {
+            height += 22.0;
+        }
         if reply.is_some() {
             height += 17.0;
         }
@@ -687,6 +692,7 @@ impl WcordApp {
             highlight: self.message_highlights.get(&(message.channel_id, message.id)).copied(),
             mentions,
             self_mentions,
+            date_label: if date_changed { Some(pretty_date(&date)) } else { None },
             height,
             y: 0.0,
         }
@@ -3466,6 +3472,18 @@ impl WcordApp {
 
             let mut line_y = plan.y + 6.0;
             let avatar_x = area.x + 16.0;
+            if let Some(label) = &plan.date_label {
+                if line_y >= area.y && line_y + 22.0 <= area.bottom() {
+                    let cy = line_y + 11.0;
+                    let line = Rect::new(area.x + 16.0, cy - 0.5, area.w - 32.0, 1.0);
+                    paint.rounded(line, 0.5, self.theme.background_hover);
+                    let w = text_width(label, 11.0, true);
+                    let pill = Rect::new(area.x + area.w / 2.0 - w / 2.0 - 10.0, cy - 9.0, w + 20.0, 18.0);
+                    paint.rounded(pill, 9.0, self.theme.background_primary);
+                    paint.centered_text(area.x + area.w / 2.0, cy + 4.0, label, 11.0, self.theme.text_muted, true);
+                }
+                line_y += 22.0;
+            }
             if !plan.compact {
                 if line_y >= area.y && line_y + 36.0 <= area.bottom() {
                     let avatar_rect = Rect::new(avatar_x, line_y - 4.0, AVATAR, AVATAR);

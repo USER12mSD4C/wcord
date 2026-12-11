@@ -347,6 +347,25 @@ pub fn message_date(timestamp: &str) -> String {
     iso_parts(timestamp).map(|(date, _)| date.to_string()).unwrap_or_default()
 }
 
+/// `2026-12-08` -> `December 8, 2026`, for date dividers. Input that
+/// does not parse is returned unchanged.
+pub fn pretty_date(date: &str) -> String {
+    let parts: Vec<&str> = date.split('-').collect();
+    if parts.len() != 3 {
+        return date.to_string();
+    }
+    let month: u32 = parts[1].parse().unwrap_or(0);
+    let day: u32 = parts[2].parse().unwrap_or(0);
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December",
+    ];
+    match MONTHS.get((month as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        Some(name) if day >= 1 => format!("{} {}, {}", name, day, parts[0]),
+        _ => date.to_string(),
+    }
+}
+
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -435,6 +454,15 @@ pub fn role_color(raw: u32) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pretty_dates() {
+        assert_eq!(pretty_date("2026-12-08"), "December 8, 2026");
+        assert_eq!(pretty_date("2026-01-01"), "January 1, 2026");
+        assert_eq!(pretty_date("2026-11-30"), "November 30, 2026");
+        assert_eq!(pretty_date("garbage"), "garbage");
+        assert_eq!(pretty_date("2026-13-40"), "2026-13-40");
+    }
 
     #[test]
     fn input_editing() {

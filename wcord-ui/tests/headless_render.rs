@@ -963,6 +963,28 @@ fn mentions_are_colored_and_self_mentions_get_a_pill() {
 }
 
 #[test]
+fn date_dividers_split_days() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let next: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "next day",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-09T09:00:00.123000+00:00"
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(next)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("December 8, 2026"), "{text}");
+    assert!(text.contains("December 9, 2026"), "{text}");
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;
