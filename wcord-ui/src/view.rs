@@ -365,6 +365,9 @@ pub struct MsgPlan {
     avatar: Color,
     avatar_url: Option<String>,
     author_color: Color,
+    bot: bool,
+    edited: bool,
+    edited_fits: bool,
     time: String,
     compact: bool,
     pending: bool,
@@ -727,10 +730,19 @@ impl WcordApp {
         } else {
             message_time(&message.timestamp)
         };
+        let edited = message.edited_timestamp.is_some();
+        let edited_fits = !edited
+            || lines
+                .last()
+                .map(|line| text_width(line, MSG_FONT, false) + 76.0 < width)
+                .unwrap_or(true);
         let mut height = 6.0 + 4.0;
         height += if compact { 2.0 } else { 20.0 };
         if date_changed {
             height += 22.0;
+        }
+        if edited && !edited_fits {
+            height += 14.0;
         }
         if reply.is_some() {
             height += 17.0;
@@ -765,6 +777,9 @@ impl WcordApp {
             avatar: avatar_color(message.author.id),
             avatar_url: crate::media::avatar_url(&message.author, crate::media::AVATAR_SIZE),
             author_color,
+            bot: message.author.bot,
+            edited,
+            edited_fits,
             time,
             compact,
             pending: message.pending,
@@ -3880,9 +3895,18 @@ impl WcordApp {
                     };
                     paint.text_top(author_x, line_y, &plan.author, 15.0, plan.author_color, false);
                     let author_w = text_width(&plan.author, 15.0, false);
-                    paint.text_top(author_x + author_w + 8.0, line_y + 2.0, &plan.time, 11.0, time_color, false);
+                    let mut time_x = author_x + author_w + 8.0;
+                    if plan.bot {
+                        let chip_w = text_width("BOT", 9.0, true) + 8.0;
+                        let chip = Rect::new(author_x + author_w + 6.0, line_y + 3.0, chip_w, 14.0);
+                        paint.rounded(chip, 3.0, self.theme.accent);
+                        paint.centered_text(chip.x + chip.w / 2.0, chip.y + 11.0, "BOT", 9.0, [1.0; 4], true);
+                        time_x = chip.right() + 6.0;
+                    }
+                    paint.text_top(time_x, line_y + 2.0, &plan.time, 11.0, time_color, false);
                     if plan.pending {
-                        paint.text_top(author_x + author_w + 48.0, line_y + 2.0, "sending...", 11.0, time_color, false);
+                        let pending_x = time_x + text_width(&plan.time, 11.0, false) + 6.0;
+                        paint.text_top(pending_x, line_y + 2.0, "sending...", 11.0, time_color, false);
                     }
                     // Hover actions: threads for every message, edit/delete
                     // only for the account's own messages.
@@ -3937,12 +3961,25 @@ impl WcordApp {
             } else {
                 self.theme.text_normal
             };
+            let mut last_content_y = line_y;
             for line in &plan.content {
                 if line_y >= area.y && line_y + MSG_LINE_H <= area.bottom() {
                     let line = line.clone();
                     self.draw_content_line(paint, text_x, line_y + 13.0, &line, content_color, &plan, width);
                 }
+                last_content_y = line_y;
                 line_y += MSG_LINE_H;
+            }
+            if plan.edited && !plan.content.is_empty() {
+                let (ex, ey) = if plan.edited_fits {
+                    let last_w = plan.content.last().map(|l| text_width(l, MSG_FONT, false)).unwrap_or(0.0);
+                    (text_x + last_w + 6.0, last_content_y + 5.0)
+                } else {
+                    (text_x, last_content_y + MSG_LINE_H + 2.0)
+                };
+                if ey >= area.y && ey + 12.0 <= area.bottom() {
+                    paint.text_top(ex, ey, "(edited)", 10.0, self.theme.text_muted, false);
+                }
             }
             for attachment in &plan.attachments {
                 if line_y >= area.y && line_y + 17.0 <= area.bottom() {
@@ -4522,6 +4559,14 @@ impl WcordApp {
             paint.circle(Vec2::new(rect.x + 22.0, rect.y + 22.0), 6.0, self.theme.background_secondary);
             paint.circle(Vec2::new(rect.x + 22.0, rect.y + 22.0), 4.5, dot_color(&self.theme, &row.status));
             paint.text_in(Rect::new(rect.x + 32.0, rect.y, rect.w - 40.0, rect.h), &row.name, 13.0, color, false, rect.w - 40.0);
+            if row.bot {
+                let chip_w = text_width("BOT", 9.0, true) + 8.0;
+                let chip = Rect::new(rect.x + 32.0 + text_width(&row.name, 13.0, false) + 6.0, rect.y + 8.0, chip_w, 14.0);
+                if chip.right() < rect.right() - 4.0 {
+                    paint.rounded(chip, 3.0, self.theme.accent);
+                    paint.centered_text(chip.x + chip.w / 2.0, chip.y + 11.0, "BOT", 9.0, [1.0; 4], true);
+                }
+            }
             self.hit.member_rows.push((row.user_id, rect));
         }
         self.max_member_scroll = (max_y + self.member_scroll - area.bottom() + 12.0).max(0.0);

@@ -1277,6 +1277,32 @@ fn rich_embeds_draw_author_fields_image_area_and_footer() {
 }
 
 #[test]
+fn bot_chip_and_edited_marker_are_drawn() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "beep boop",
+        "author": {"id": "3", "username": "robotto", "bot": true},
+        "timestamp": "2026-12-08T15:52:20.123000+00:00",
+        "edited_timestamp": "2026-12-08T15:53:00.123000+00:00"
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("BOT"), "{text}");
+    assert!(text.contains("(edited)"), "{text}");
+    // The human seed message gets neither marker as its own span.
+    let spans: Vec<&str> = canvas.texts.iter().flat_map(|c| c.spans.iter().map(|s| s.text.as_str())).collect();
+    assert_eq!(spans.iter().filter(|s| **s == "BOT").count(), 1, "one BOT chip (message only; member list is for alice)");
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;
