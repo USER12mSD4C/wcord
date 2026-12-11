@@ -3293,15 +3293,60 @@ impl WcordApp {
                     }
                 }
             }
+            // Pack tiles into centered rows (a grid in busy voice
+            // channels), then shrink uniformly only if the whole grid
+            // still does not fit the stage.
             let gap = 16.0;
-            let total: f32 = items.iter().map(|i| i.6).sum::<f32>() + gap * (items.len() - 1) as f32;
-            let scale = if total > area.w { area.w / total } else { 1.0 };
-            let total = total * scale;
-            let mut x = panel.x + (panel.w - total) / 2.0;
-            for (user_id, uname, initials, mute, deaf, video, w, h) in &items {
-                let (w, h) = (w * scale, h * scale);
-                let y = area.y + (area.h - h) / 2.0;
-                let rect = Rect::new(x, y, w, h);
+            let mut rows: Vec<Vec<usize>> = Vec::new();
+            let mut row_w = 0.0f32;
+            for (i, item) in items.iter().enumerate() {
+                let add = if row_w > 0.0 { gap + item.6 } else { item.6 };
+                if row_w > 0.0 && row_w + add > area.w {
+                    rows.push(Vec::new());
+                    row_w = 0.0;
+                }
+                if rows.is_empty() {
+                    rows.push(Vec::new());
+                }
+                if row_w > 0.0 {
+                    row_w += gap;
+                }
+                row_w += item.6;
+                rows.last_mut().unwrap().push(i);
+            }
+            let row_gaps = gap * (rows.len().saturating_sub(1)) as f32;
+            let grid_h: f32 = rows
+                .iter()
+                .map(|row| row.iter().map(|&i| items[i].7).fold(0.0f32, f32::max))
+                .sum::<f32>()
+                + row_gaps * 0.75;
+            let mut scale = 1.0f32;
+            if grid_h > area.h {
+                scale = scale.min(area.h / grid_h);
+            }
+            for row in &rows {
+                let w: f32 = row.iter().map(|&i| items[i].6).sum::<f32>() + gap * (row.len().saturating_sub(1)) as f32;
+                if w * scale > area.w {
+                    scale = scale.min(area.w / w);
+                }
+            }
+            let mut rects: Vec<Rect> = vec![Rect::default(); items.len()];
+            let total_h = grid_h * scale;
+            let mut y = area.y + ((area.h - total_h) / 2.0).max(0.0);
+            for row in &rows {
+                let row_h = row.iter().map(|&i| items[i].7).fold(0.0f32, f32::max) * scale;
+                let row_w: f32 =
+                    (row.iter().map(|&i| items[i].6).sum::<f32>() + gap * (row.len().saturating_sub(1)) as f32) * scale;
+                let mut x = area.x + ((area.w - row_w) / 2.0).max(0.0);
+                for &i in row {
+                    let (w, h) = (items[i].6 * scale, items[i].7 * scale);
+                    rects[i] = Rect::new(x, y + (row_h - h) / 2.0, w, h);
+                    x += w + gap * scale;
+                }
+                y += row_h + gap * 0.75 * scale;
+            }
+            for ((user_id, uname, initials, mute, deaf, video, _, _), rect) in items.iter().zip(rects.iter().copied()) {
+                let (w, h) = (rect.w, rect.h);
                 if let Some(video) = video {
                     paint.image_frame(
                         video.texture_id,
@@ -3346,7 +3391,6 @@ impl WcordApp {
                         );
                     }
                 }
-                x += w + gap;
             }
         }
 

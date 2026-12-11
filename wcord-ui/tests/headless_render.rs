@@ -1100,6 +1100,59 @@ fn forum_header_uses_forum_icon_and_stage_opens_voice_view() {
 }
 
 #[test]
+fn voice_view_grid_wraps_many_participants_at_full_size() {
+    let members: Vec<_> = (0..10)
+        .map(|i| serde_json::json!({"user": {"id": (100 + i).to_string(), "username": format!("bot{i}")}}))
+        .collect();
+    let voice_states: Vec<_> = (0..10)
+        .map(|i| serde_json::json!({"guild_id": "10", "channel_id": "15", "user_id": (100 + i).to_string(), "session_id": "s"}))
+        .collect();
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [
+            {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+            {"id": "15", "type": 2, "name": "Lounge", "guild_id": "10", "position": 1}
+        ],
+        "members": members,
+        "voice_states": voice_states,
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "1", "username": "alice"})).unwrap());
+    app.active_guild = Some(10);
+    app.active_channel = Some(15);
+    app.voice_channel = Some(15);
+    app.voice_connected = true;
+    app.config.show_member_list = false;
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let chat_left = app.hit.sidebar_area.right();
+    // 11 participants (10 bots + me). In the full-height voice view the
+    // tiles wrap into rows at the 160px cap instead of shrinking into
+    // one long row: avatar circles have radius 80.
+    let big: Vec<_> = canvas
+        .primitives
+        .iter()
+        .filter(|p| p.border_radius >= 79.0 && p.rect.x > chat_left)
+        .collect();
+    assert!(big.len() >= 11, "expected at least 11 full-size stage avatars, got {}", big.len());
+    for p in &big {
+        assert!(p.rect.z > 150.0 && p.rect.z < 170.0, "tile diameter ~160, got rect {:?}", p.rect);
+        assert!(p.rect.x > chat_left && p.rect.x + p.rect.z <= 1280.0, "tile inside the stage: {:?}", p.rect);
+    }
+    // More than one row: avatar centers span multiple distinct y bands.
+    let mut ys: Vec<i32> = big.iter().map(|p| p.rect.y as i32).collect();
+    ys.sort();
+    ys.dedup();
+    assert!(ys.len() >= 2, "tiles wrapped into multiple rows, ys={ys:?}");
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;
