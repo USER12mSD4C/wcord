@@ -1402,6 +1402,37 @@ fn profile_popout_shows_editable_note_field() {
 }
 
 #[test]
+fn own_profile_hides_the_note_field() {
+    use wcord_core::discord::model::{ProfileDetails, UserProfile};
+    use wcord_ui::app::ProfileView;
+    use wcord_ui::widgets::TextInput;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "1", "username": "alice"})).unwrap());
+    let profile = UserProfile {
+        user: serde_json::from_value::<User>(serde_json::json!({"id": "1", "username": "alice"})).unwrap(),
+        user_profile: Some(ProfileDetails { bio: Some("mine".into()), banner: None, accent_color: None, pronouns: None }),
+        mutual_guilds: Vec::new(),
+        guild_member: None,
+    };
+    app.profile = Some(ProfileView {
+        user_id: 1,
+        loading: false,
+        data: Some(profile),
+        note: TextInput::new("should not show"),
+        note_focus: false,
+    });
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(!text.contains("should not show"), "no note field on own profile: {text}");
+    assert_eq!(app.hit.profile_note_field.w, 0.0);
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

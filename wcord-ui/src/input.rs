@@ -562,7 +562,9 @@ impl WcordApp {
             },
             Screen::Main => match &key.logical_key {
                 Key::Named(NamedKey::Escape) => {
-                    if self.reply_to.is_some() {
+                    if self.status_menu {
+                        self.status_menu = false;
+                    } else if self.reply_to.is_some() {
                         self.reply_to = None;
                     } else if self.editing.is_some() {
                         self.editing = None;
@@ -823,6 +825,23 @@ impl WcordApp {
             if let Some(view) = &mut self.profile {
                 view.note_focus = false;
             }
+        }
+        // Presence status menu (opened from our own avatar).
+        if self.status_menu {
+            if let Some((status, _)) = self.hit.status_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                self.set_status(&status);
+                return;
+            }
+            if self.hit.own_avatar.contains(position) {
+                self.status_menu = false;
+                return;
+            }
+            self.status_menu = false; // outside click: close, then fall through
+        }
+        if self.hit.own_avatar.contains(position) {
+            self.status_menu = !self.status_menu;
+            self.dirty = true;
+            return;
         }
         // Volume slider inside an open context menu: pressing it sets
         // the volume and starts a drag (menu stays open).
@@ -2675,6 +2694,27 @@ mod tests {
         assert_eq!(channel.rate_limit_per_user, 15);
         assert!(app.pending.values().any(|p| matches!(p, Pending::Server)));
         assert_eq!(app.server_settings.as_ref().and_then(|s| s.editing_channel), None);
+    }
+
+    #[test]
+    fn avatar_opens_status_menu_and_pick_sets_presence() {
+        use wcord_core::discord::model::User;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "9", "username": "me"})).unwrap());
+        app.draw(&mut canvas);
+        let avatar = app.hit.own_avatar;
+        assert!(avatar.w > 0.0, "own avatar hitbox drawn");
+        app.on_click(glam::Vec2::new(avatar.x + avatar.w / 2.0, avatar.y + avatar.h / 2.0));
+        assert!(app.status_menu, "avatar click opens the status menu");
+        app.draw(&mut canvas);
+        let labels: Vec<&str> = app.hit.status_rows.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(labels, vec!["online", "idle", "dnd", "invisible"]);
+        let (_, dnd_row) = app.hit.status_rows.iter().find(|(s, _)| s == "dnd").cloned().unwrap();
+        app.on_click(glam::Vec2::new(dnd_row.x + 10.0, dnd_row.y + 10.0));
+        assert_eq!(app.config.status, "dnd");
+        assert!(!app.status_menu, "picking closes the menu");
     }
 
     #[test]

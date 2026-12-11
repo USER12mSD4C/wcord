@@ -2468,6 +2468,41 @@ impl WcordApp {
         self.hit.voice_mute = mic;
         self.hit.voice_deaf = deaf;
         self.hit.settings_buttons.push(gear);
+        self.hit.own_avatar = avatar_rect;
+
+        // Presence status menu, anchored above the user panel.
+        if self.status_menu {
+            let labels: [(&str, &str); 4] = [
+                ("online", "Online"),
+                ("idle", "Idle"),
+                ("dnd", "Do Not Disturb"),
+                ("invisible", "Invisible"),
+            ];
+            let mw = 220.0f32.min(panel.w);
+            let mh = labels.len() as f32 * 34.0 + 8.0;
+            let menu = Rect::new(panel.x, (panel.y - mh - 8.0).max(8.0), mw, mh);
+            paint.rounded(menu, 8.0, self.theme.background_secondary);
+            paint.bordered(menu, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+            for (i, (status, label)) in labels.iter().enumerate() {
+                let row = Rect::new(menu.x + 4.0, menu.y + 4.0 + i as f32 * 34.0, menu.w - 8.0, 34.0);
+                if hovered(self.mouse, row) {
+                    paint.rounded(row, 5.0, self.theme.background_hover);
+                }
+                paint.circle(Vec2::new(row.x + 16.0, row.y + 17.0), 5.0, self.status_color(status));
+                paint.text_in(
+                    Rect::new(row.x + 28.0, row.y, row.w - 56.0, row.h),
+                    label,
+                    13.0,
+                    self.theme.text_normal,
+                    false,
+                    row.w - 56.0,
+                );
+                if self.config.status == *status {
+                    icon(paint, Rect::new(row.right() - 26.0, row.y + 7.0, 20.0, 20.0), ICON_CHECK, 15.0, self.theme.text_bright);
+                }
+                self.hit.status_rows.push((status.to_string(), row));
+            }
+        }
 
         paint.clip = old_clip;
     }
@@ -4896,7 +4931,9 @@ impl WcordApp {
         }
 
         // Private note about this user (only visible to us), editable
-        // in place like Discord's popout note field.
+        // in place like Discord's popout note field. Not shown on
+        // our own profile.
+        if self.state.me.as_ref().map(|me| me.id) != Some(user.id) {
         paint.text_top(area.x + 16.0, y, "NOTE", 10.0, self.theme.text_muted, true);
         y += 16.0;
         {
@@ -4924,6 +4961,7 @@ impl WcordApp {
             }
             self.hit.profile_note_field = field;
             y += 40.0;
+        }
         }
 
         let message = Rect::new(area.x + 16.0, (area.bottom() - 46.0).max(y + 6.0), area.w - 32.0, 32.0);

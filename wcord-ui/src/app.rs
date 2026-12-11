@@ -451,6 +451,10 @@ pub struct Hitboxes {
     pub context_rows: Vec<(usize, Rect)>,
     /// Volume slider inside the open context menu, if any.
     pub context_slider: Option<(Snowflake, Rect)>,
+    /// Own avatar in the user panel (opens the presence status menu).
+    pub own_avatar: Rect,
+    /// Rows of the presence status menu.
+    pub status_rows: Vec<(String, Rect)>,
     pub pins_button: Rect,
     pub pins_panel: Rect,
     pub pins_close: Rect,
@@ -641,6 +645,8 @@ pub struct WcordApp {
     pub user_volumes: std::collections::HashMap<Snowflake, f32>,
     /// User whose volume slider is currently being dragged.
     pub volume_drag_user: Option<Snowflake>,
+    /// Presence status menu open from the user panel avatar.
+    pub status_menu: bool,
     /// Per-channel slowmode deadline after our last sent message.
     pub slowmode_until: std::collections::HashMap<Snowflake, Instant>,
     /// Per channel: (last-read message when the channel was opened,
@@ -823,6 +829,7 @@ impl WcordApp {
             speaking: std::collections::HashMap::new(),
             user_volumes: std::collections::HashMap::new(),
             volume_drag_user: None,
+            status_menu: false,
             slowmode_until: std::collections::HashMap::new(),
             unread_anchor: std::collections::HashMap::new(),
             mention_open: false,
@@ -1959,6 +1966,16 @@ impl WcordApp {
             (Some(channel), Some(me)) => self.state.can_send_messages(channel, me.id),
             _ => true,
         }
+    }
+
+    /// Set our presence status (online/idle/dnd/invisible), persist
+    /// it and tell the gateway.
+    pub fn set_status(&mut self, status: &str) {
+        self.config.status = status.to_string();
+        self.save_config();
+        self.network.set_presence(status);
+        self.status_menu = false;
+        self.dirty = true;
     }
 
     /// Playback volume multiplier for a user (1.0 = unchanged).
