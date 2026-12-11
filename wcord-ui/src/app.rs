@@ -1280,7 +1280,7 @@ impl WcordApp {
         self.dirty = true;
     }
 
-    fn handle_gateway(&mut self, event: GatewayEvent) {
+    pub(crate) fn handle_gateway(&mut self, event: GatewayEvent) {
         let dispatch_view = match &event {
             GatewayEvent::MessageCreate(message) => Some(PluginEvent::Message(self.message_view(message))),
             _ => None,
@@ -1423,6 +1423,21 @@ impl WcordApp {
                 if self.state.channel(call.channel_id).map(|channel| channel.is_dm()).unwrap_or(false) {
                     if matches!(&event, GatewayEvent::CallCreate(_)) {
                         self.call_dismissed = false;
+                        // Ring loudly even when looking at another
+                        // screen: in-app toast + desktop notification.
+                        let me_id = self.state.me.as_ref().map(|me| me.id);
+                        let already_in = self.voice_channel == Some(call.channel_id)
+                            || call.voice_states.iter().any(|v| v.user.as_ref().map(|u| u.id) == me_id && me_id.is_some());
+                        if !already_in {
+                            let name = call
+                                .voice_states
+                                .iter()
+                                .find_map(|v| v.user.clone().filter(|u| Some(u.id) != me_id))
+                                .map(|u| u.display_name().to_string())
+                                .unwrap_or_else(|| self.state.channel_name(call.channel_id));
+                            self.toast_text(format!("{name} is calling"));
+                            desktop_notify("wcord", &format!("{name} is calling"));
+                        }
                     }
                     self.call = Some((**call).clone());
                 }
@@ -1887,12 +1902,7 @@ impl WcordApp {
         } else {
             format!("{}: {content}", message.author.display_name())
         };
-        let _ = std::process::Command::new("notify-send")
-            .arg(&title)
-            .arg(&body)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        desktop_notify(&title, &body);
     }
 
     pub fn mark_read(&mut self, channel_id: Snowflake, message_id: Snowflake) {        self.state.mark_read(channel_id, Some(message_id));
@@ -3352,6 +3362,20 @@ impl WcordApp {
 
 /// Add `gif` to `list` or remove it when already present. Returns whether it
 /// is saved afterwards.
+/// Fire-and-forget desktop notification (skipped when
+/// `WCORD_NO_NOTIFY` is set, e.g. in tests).
+pub fn desktop_notify(title: &str, body: &str) {
+    if std::env::var_os("WCORD_NO_NOTIFY").is_some() {
+        return;
+    }
+    let _ = std::process::Command::new("notify-send")
+        .arg(title)
+        .arg(body)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 /// Only plain http(s) URLs may be handed to the system browser.
 pub fn is_openable_url(url: &str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://"))

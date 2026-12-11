@@ -2270,6 +2270,44 @@ mod tests {
     }
 
     #[test]
+    fn incoming_call_toasts_and_own_call_does_not() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Call, Channel, User};
+
+        std::env::set_var("WCORD_NO_NOTIFY", "1");
+        let mut app = chat_app();
+        app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "9", "username": "me"})).unwrap());
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        let call: Call = serde_json::from_value(serde_json::json!({
+            "channel_id": "30",
+            "voice_states": [{"user": {"id": "2", "username": "bob"}, "session_id": "s"}]
+        }))
+        .unwrap();
+        app.handle_gateway(GatewayEvent::CallCreate(Box::new(call)));
+        let toast = app.toast.as_ref().expect("incoming call toasts").text.clone();
+        assert!(toast.contains("bob is calling"), "{toast}");
+
+        // Accepting (joining) and a fresh create for a call we are
+        // already in must not ring again.
+        app.voice_channel = Some(30);
+        app.toast = None;
+        let own: Call = serde_json::from_value(serde_json::json!({
+            "channel_id": "30",
+            "voice_states": [
+                {"user": {"id": "2", "username": "bob"}, "session_id": "s"},
+                {"user": {"id": "9", "username": "me"}, "session_id": "s2"}
+            ]
+        }))
+        .unwrap();
+        app.handle_gateway(GatewayEvent::CallCreate(Box::new(own)));
+        assert!(app.toast.is_none(), "no ring for a call we are already in");
+    }
+
+    #[test]
     fn voice_panel_appears_above_the_user_panel_in_a_call() {
         let mut app = chat_app();
         let mut canvas = test_canvas();
