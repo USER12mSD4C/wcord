@@ -226,6 +226,8 @@ pub struct Guild {
     pub name: String,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub banner: Option<String>,
     #[serde(default, with = "snowflake::option")]
     pub owner_id: Option<Snowflake>,
     #[serde(default)]

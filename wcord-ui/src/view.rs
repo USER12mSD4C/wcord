@@ -1790,15 +1790,59 @@ impl WcordApp {
         };
         // The sidebar panel itself is painted by draw_main (rounded, on
         // the frame colour); only its contents are drawn here.
-        paint.text_top(sidebar.x + 16.0, sidebar.y + 15.0, &title, 15.0, self.theme.text_bright, false);
+        //
+        // A guild with a banner gets the tall banner header (name over
+        // the image, channel list below it) like real Discord; the DM
+        // sidebar gets the "Find or start a conversation" pill.
+        let banner_hash = match self.active_guild {
+            Some(guild_id) => self
+                .state
+                .guilds
+                .get(&guild_id)
+                .and_then(|g| g.banner.clone())
+                .map(|hash| (guild_id, hash)),
+            None => None,
+        };
+        let header_h = if let Some((guild_id, hash)) = &banner_hash {
+            let banner_h = (sidebar.w * 0.44).clamp(84.0, 156.0);
+            let banner_rect = Rect::new(sidebar.x, sidebar.y, sidebar.w, banner_h);
+            paint.rounded(banner_rect, PANEL_RADIUS, self.theme.background_tertiary);
+            let url = crate::media::guild_banner_url(*guild_id, hash, 600);
+            let id = crate::media::url_id(&url);
+            if let Some(image) = self.media.get(id) {
+                let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
+                paint.image(id, banner_rect, w, h, rgba, [1.0; 4], PANEL_RADIUS);
+            } else {
+                self.media.request(id, url, 600);
+            }
+            banner_h
+        } else if self.active_guild.is_none() {
+            let pill = Rect::new(sidebar.x + 10.0, sidebar.y + 8.0, sidebar.w - 20.0, 32.0);
+            paint.rounded(pill, 6.0, self.theme.background_input);
+            paint.centered_text(
+                pill.x + pill.w / 2.0,
+                pill.y + 10.0,
+                "Find or start a conversation",
+                12.0,
+                self.theme.text_muted,
+                false,
+            );
+            self.hit.dm_search = pill;
+            HEADER_H
+        } else {
+            HEADER_H
+        };
+        if self.active_guild.is_some() {
+            paint.text_top(sidebar.x + 16.0, sidebar.y + 15.0, &title, 15.0, self.theme.text_bright, false);
+        }
 
         // Bottom user panel (avatar, name, status, settings), separated
         // from the channel list by a frame-colour gap like real Discord.
         let panel_h = 54.0;
         let content_bottom = sidebar.bottom() - panel_h - FRAME_GAP * 2.0;
-        let mut y = HEADER_H + 8.0 - self.channel_scroll;
+        let mut y = header_h + 8.0 - self.channel_scroll;
         let row_width = sidebar.w - 16.0;
-        let mut max_y = HEADER_H;
+        let mut max_y = header_h;
         match self.active_guild {
             Some(guild_id) => {
                 let rows = self.state.guild_sidebar(guild_id);
@@ -1811,7 +1855,7 @@ impl WcordApp {
                         wcord_core::SidebarRow::Category { id, name } => {
                             collapsed = self.collapsed_categories.contains(&id);
                             let header = Rect::new(sidebar.x + 8.0, y, row_width, 24.0);
-                            if y < HEADER_H || y + 24.0 > content_bottom {
+                            if y < header_h || y + 24.0 > content_bottom {
                                 y += 24.0;
                                 max_y = max_y.max(y);
                                 continue;
@@ -1850,7 +1894,7 @@ impl WcordApp {
                                 .unwrap_or(false);
                             let indent = if is_thread { 14.0 } else { 0.0 };
                             let rect = Rect::new(sidebar.x + 8.0, y, row_width, ROW_H);
-                            if rect.y < HEADER_H || rect.bottom() > content_bottom {
+                            if rect.y < header_h || rect.bottom() > content_bottom {
                                 y += ROW_H;
                                 max_y = max_y.max(rect.bottom());
                                 continue;
@@ -2028,7 +2072,7 @@ impl WcordApp {
                 }
                 for id in dms {
                     let rect = Rect::new(sidebar.x + 8.0, y, row_width, 40.0);
-                    if rect.y < HEADER_H || rect.bottom() > content_bottom {
+                    if rect.y < header_h || rect.bottom() > content_bottom {
                         y += 42.0;
                         max_y = max_y.max(rect.bottom());
                         continue;

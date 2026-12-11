@@ -1018,6 +1018,11 @@ impl WcordApp {
             self.select_guild(guild);
             return;
         }
+        if self.hit.dm_search.w > 0.0 && self.hit.dm_search.contains(position) {
+            self.open_quick_switcher();
+            return;
+        }
+
         if let Some((channel, _)) = self.hit.channel_rows.iter().find(|(_, rect)| rect.contains(position)) {
             let channel = *channel;
             if self.state.channel(channel).map(|c| c.kind) == Some(wcord_core::discord::model::CHANNEL_VOICE) {
@@ -1914,6 +1919,49 @@ mod tests {
         let after = listed(&app);
         assert!(!after.contains(&11), "the collapsed category's channel is hidden");
         assert!(after.contains(&14), "the other category stays open");
+    }
+
+    #[test]
+    fn guild_banner_pushes_channels_down_and_dm_pill_opens_switcher() {
+        use crate::app::{Screen, WcordApp};
+        use std::sync::Arc;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+        use wcord_core::{Config, Network};
+        use yhandi_engine::ui::{TextMeasurer, UiCanvas};
+
+        let waker: wcord_core::Waker = Arc::new(|| {});
+        let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
+        let mut app = WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker);
+        app.screen = Screen::Main;
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "banner": "abc123",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}
+            ],
+            "members": [],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        let mut canvas = UiCanvas::new(glam::Vec2::new(1532.0, 896.0), 1.0, TextMeasurer::new(7.5, 9.6));
+        app.draw(&mut canvas);
+        let first_row = app.hit.channel_rows.iter().find(|(id, _)| *id == 11).expect("channel row");
+        // Sidebar is 319 logical px at this width, so the banner header
+        // is ~140 px tall and the first row starts below it (plus the
+        // 8 px frame inset).
+        assert!(first_row.1.y > 130.0, "channel starts below the banner, got y={}", first_row.1.y);
+        assert_eq!(app.hit.dm_search.w, 0.0, "no DM pill inside a guild");
+
+        app.active_guild = None;
+        app.draw(&mut canvas);
+        let pill = app.hit.dm_search;
+        assert!(pill.w > 100.0, "DM search pill is drawn, got w={}", pill.w);
+        app.on_click(glam::Vec2::new(pill.x + 10.0, pill.y + 10.0));
+        assert!(app.quick_open, "the pill opens the quick switcher");
     }
 
     #[test]

@@ -388,6 +388,8 @@ impl Rect {
 #[derive(Default)]
 pub struct Hitboxes {
     pub guild_buttons: Vec<(Option<Snowflake>, Rect)>,
+    /// "Find or start a conversation" pill at the top of the DM sidebar.
+    pub dm_search: Rect,
     pub channel_rows: Vec<(Snowflake, Rect)>,
     pub member_rows: Vec<(Snowflake, Rect)>,
     pub message_rows: Vec<(Snowflake, Snowflake, Rect)>,

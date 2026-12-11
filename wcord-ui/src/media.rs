@@ -426,6 +426,12 @@ pub fn guild_icon_url(guild: &Guild, size: u16) -> Option<String> {
     ))
 }
 
+/// Guild banner image shown at the top of the channel sidebar.
+pub fn guild_banner_url(guild_id: u64, banner: &str, size: u16) -> String {
+    let ext = if banner.starts_with("a_") { "gif" } else { "png" };
+    format!("https://cdn.discordapp.com/banners/{guild_id}/{banner}.{ext}?size={size}")
+}
+
 /// Profile banner image (animated banners are GIFs, first frame shown).
 pub fn banner_url(user_id: u64, banner: &str, size: u16) -> String {
     let ext = if banner.starts_with("a_") { "gif" } else { "png" };
