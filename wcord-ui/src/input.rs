@@ -1965,6 +1965,29 @@ mod tests {
     }
 
     #[test]
+    fn voice_panel_appears_above_the_user_panel_in_a_call() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        assert_eq!(app.hit.voice_leave.w, 0.0, "no leave button outside a call");
+
+        app.voice_channel = Some(11);
+        app.voice_connected = true;
+        app.draw(&mut canvas);
+        // 720p canvas: user panel top is at 650, the voice panel sits
+        // above it (leave in its title row, device buttons below).
+        let leave = app.hit.voice_leave;
+        assert!(leave.w > 0.0 && leave.y < 600.0, "leave sits in the voice panel, got {leave:?}");
+        let mic = app.hit.voice_mute;
+        assert!(mic.y > leave.y && mic.y < 650.0, "mic moved into the voice panel, got {mic:?}");
+        assert!(app.hit.voice_screen.w > 0.0, "screen-share button exists in a call");
+        assert!(
+            app.hit.settings_buttons.iter().any(|r| r.y >= 650.0),
+            "the settings gear stays in the user panel"
+        );
+    }
+
+    #[test]
     fn the_sticker_picker_sends_a_sticker() {
         let mut app = chat_app();
         let mut canvas = test_canvas();

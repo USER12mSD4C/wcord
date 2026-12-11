@@ -1839,7 +1839,14 @@ impl WcordApp {
         // Bottom user panel (avatar, name, status, settings), separated
         // from the channel list by a frame-colour gap like real Discord.
         let panel_h = 54.0;
-        let content_bottom = sidebar.bottom() - panel_h - FRAME_GAP * 2.0;
+        let in_call = self.voice_channel.is_some();
+        // While in a call, a "Voice Connected" panel (status, channel,
+        // leave + device buttons) sits above the user panel, like
+        // real Discord; the channel list ends above it.
+        let voice_h = if in_call { 92.0 } else { 0.0 };
+        let user_y = sidebar.bottom() - FRAME_GAP - panel_h;
+        let strip_top = if in_call { user_y - FRAME_GAP - voice_h } else { user_y };
+        let content_bottom = strip_top - FRAME_GAP;
         let mut y = header_h + 8.0 - self.channel_scroll;
         let row_width = sidebar.w - 16.0;
         let mut max_y = header_h;
@@ -2131,7 +2138,7 @@ impl WcordApp {
         // Bottom user panel, like Discord's: avatar, name, status, settings.
         let panel = Rect::new(
             sidebar.x + FRAME_GAP,
-            content_bottom + FRAME_GAP,
+            user_y,
             sidebar.w - FRAME_GAP * 2.0,
             panel_h,
         );
@@ -2151,7 +2158,10 @@ impl WcordApp {
             paint.circle(Vec2::new(panel.x + 27.0, panel.y + 27.0), 17.0, avatar_color(id));
             paint.centered_text(panel.x + 27.0, panel.y + 21.0, &initials, 12.0, [1.0; 4], false);
         }
-        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - 196.0, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - 196.0);
+        // In a call the device buttons live in the voice panel, so the
+        // user panel only reserves room for the settings gear.
+        let controls_w = if in_call { 52.0 } else { 196.0 };
+        paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - controls_w, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - controls_w);
         paint.circle(Vec2::new(panel.x + 56.0, panel.y + 36.0), 3.0, self.status_color(&self.config.status));
         // Second line: transient notes (rate limits, voice joins, network
         // log lines) win over the configured presence text.
@@ -2166,26 +2176,65 @@ impl WcordApp {
                 Connection::Offline => "offline".into(),
             }
         };
-        paint.text_in(Rect::new(panel.x + 64.0, panel.y + 27.0, panel.w - 208.0, 18.0), &subline, 11.0, self.theme.text_muted, false, panel.w - 208.0);
+        paint.text_in(Rect::new(panel.x + 64.0, panel.y + 27.0, panel.w - controls_w - 12.0, 18.0), &subline, 11.0, self.theme.text_muted, false, panel.w - controls_w - 12.0);
 
-        // Leave voice / screen share / mic / deafen / settings.
-        let leave = Rect::new(panel.right() - 186.0, panel.y + 14.0, 32.0, 26.0);
-        let in_call = self.voice_channel.is_some();
+        // Device controls: inside the voice panel while in a call,
+        // otherwise in the user panel (leave/screen only exist in a call).
+        let (mic, deaf, screen_opt);
         if in_call {
+            let vp = Rect::new(panel.x, strip_top, panel.w, voice_h);
+            paint.rounded(vp, 8.0, self.theme.background_rail);
+            let (label, color) = if self.voice_connected {
+                ("Voice Connected", self.theme.success)
+            } else {
+                ("Connecting...", self.theme.warning)
+            };
+            let chan = self.voice_channel.map(|id| self.state.channel_name(id)).unwrap_or_default();
+            icon(paint, Rect::new(vp.x + 10.0, vp.y + 10.0, 18.0, 18.0), ICON_VOLUME, 16.0, color);
+            paint.text_top(vp.x + 34.0, vp.y + 11.0, label, 13.0, color, true);
+            paint.text_top(vp.x + 34.0, vp.y + 28.0, &chan, 11.0, self.theme.text_muted, false);
+            let leave = Rect::new(vp.right() - 40.0, vp.y + 8.0, 32.0, 26.0);
             if hovered(mouse, leave) {
                 paint.rounded(leave, 5.0, self.theme.background_hover);
             }
             icon(paint, leave, ICON_CALL_END, 17.0, self.theme.danger);
             self.hit.voice_leave = leave;
-        }
-        let screen = Rect::new(panel.right() - 150.0, panel.y + 14.0, 32.0, 26.0);
-        let mic = Rect::new(panel.right() - 114.0, panel.y + 14.0, 32.0, 26.0);
-        let deaf = Rect::new(panel.right() - 78.0, panel.y + 14.0, 32.0, 26.0);
-        let gear = Rect::new(panel.right() - 42.0, panel.y + 14.0, 32.0, 26.0);
-        for rect in [screen, mic, deaf, gear] {
-            if hovered(mouse, rect) {
-                paint.rounded(rect, 5.0, self.theme.background_hover);
+
+            let btn_w = (vp.w - 16.0 - 12.0) / 3.0;
+            let btn_y = vp.y + 46.0;
+            let screen_r = Rect::new(vp.x + 8.0, btn_y, btn_w, 34.0);
+            let mic_r = Rect::new(screen_r.right() + 6.0, btn_y, btn_w, 34.0);
+            let deaf_r = Rect::new(mic_r.right() + 6.0, btn_y, btn_w, 34.0);
+            for rect in [screen_r, mic_r, deaf_r] {
+                paint.rounded(
+                    rect,
+                    5.0,
+                    if hovered(mouse, rect) {
+                        self.theme.background_hover
+                    } else {
+                        with_alpha(self.theme.background_hover, 0.5)
+                    },
+                );
             }
+            icon(paint, screen_r, ICON_SCREEN_SHARE, 18.0, if self.screen_sharing { self.theme.success } else { self.theme.text_muted });
+            self.hit.voice_screen = screen_r;
+            mic = mic_r;
+            deaf = deaf_r;
+            screen_opt = Some(screen_r);
+        } else {
+            mic = Rect::new(panel.right() - 114.0, panel.y + 14.0, 32.0, 26.0);
+            deaf = Rect::new(panel.right() - 78.0, panel.y + 14.0, 32.0, 26.0);
+            screen_opt = None;
+            for rect in [mic, deaf] {
+                if hovered(mouse, rect) {
+                    paint.rounded(rect, 5.0, self.theme.background_hover);
+                }
+            }
+        }
+        let _ = screen_opt;
+        let gear = Rect::new(panel.right() - 42.0, panel.y + 14.0, 32.0, 26.0);
+        if hovered(mouse, gear) {
+            paint.rounded(gear, 5.0, self.theme.background_hover);
         }
         icon(
             paint,
@@ -2201,16 +2250,6 @@ impl WcordApp {
             18.0,
             if self.self_deaf { self.theme.danger } else { self.theme.text_muted },
         );
-        if in_call {
-            icon(
-                paint,
-                screen,
-                ICON_SCREEN_SHARE,
-                18.0,
-                if self.screen_sharing { self.theme.success } else { self.theme.text_muted },
-            );
-            self.hit.voice_screen = screen;
-        }
         icon(paint, gear, ICON_SETTINGS, 18.0, self.theme.text_muted);
         self.hit.voice_mute = mic;
         self.hit.voice_deaf = deaf;
