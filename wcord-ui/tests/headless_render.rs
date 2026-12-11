@@ -1333,6 +1333,38 @@ fn reply_preview_is_a_jump_target() {
 }
 
 #[test]
+fn slowmode_blocks_the_next_send_and_shows_a_countdown() {
+    use wcord_core::discord::model::Channel;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let slow: Channel = serde_json::from_value(serde_json::json!({
+        "id": "11", "type": 0, "name": "general", "guild_id": "10", "rate_limit_per_user": 30
+    }))
+    .unwrap();
+    app.state.insert_channel(slow);
+    app.active_guild = Some(10);
+    app.active_channel = Some(11);
+
+    app.composer.set("first");
+    app.send_composer();
+    assert_eq!(app.pending.len(), 1, "first message goes out");
+    let remaining = app.slowmode_remaining(11).expect("slowmode window started");
+    assert!(remaining.as_secs() >= 29 && remaining.as_secs() <= 30, "{remaining:?}");
+
+    app.composer.set("second");
+    app.send_composer();
+    assert_eq!(app.pending.len(), 1, "second send blocked by slowmode");
+    assert_eq!(app.composer.text, "second", "blocked text stays in the composer");
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Slowmode is enabled"), "{text}");
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

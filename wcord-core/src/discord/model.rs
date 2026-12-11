@@ -162,6 +162,8 @@ pub struct Role {
 
 /// VIEW_AUDIT_LOG and friends live above this, SEND_MESSAGES is bit 11.
 pub const PERM_ADMINISTRATOR: u64 = 1 << 3;
+pub const PERM_MANAGE_CHANNELS: u64 = 1 << 4;
+pub const PERM_MANAGE_MESSAGES: u64 = 1 << 13;
 pub const PERM_SEND_MESSAGES: u64 = 1 << 11;
 pub const PERM_SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
 
@@ -295,6 +297,9 @@ pub struct Channel {
     pub last_message_id: Option<Snowflake>,
     #[serde(default)]
     pub nsfw: bool,
+    /// Slowmode delay in seconds (0 = off).
+    #[serde(default)]
+    pub rate_limit_per_user: u32,
     #[serde(default)]
     pub thread_metadata: Option<ThreadMetadata>,
     #[serde(default)]
@@ -924,6 +929,15 @@ mod tests {
         assert!(!embed.fields[1].inline);
         assert_eq!(embed.footer.unwrap().text, "today");
         assert_eq!(embed.image.unwrap().width, Some(800));
+    }
+
+    #[test]
+    fn channel_slowmode_parses() {
+        let channel: Channel =
+            serde_json::from_str(r#"{"id":"1","type":0,"guild_id":"9","rate_limit_per_user":30}"#).unwrap();
+        assert_eq!(channel.rate_limit_per_user, 30);
+        let plain: Channel = serde_json::from_str(r#"{"id":"1","type":0}"#).unwrap();
+        assert_eq!(plain.rate_limit_per_user, 0);
     }
 
     #[test]

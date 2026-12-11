@@ -4367,6 +4367,22 @@ impl WcordApp {
     }
 
     fn draw_composer(&mut self, paint: &mut Paint, composer: Rect, inner_width: f32, banners: f32) {
+        if let Some(channel_id) = self.active_channel {
+            if let Some(remaining) = self.slowmode_remaining(channel_id) {
+                let bar = Rect::new(composer.x, composer.y, composer.w, composer.h.min(46.0));
+                paint.rounded(bar, 8.0, with_alpha(self.theme.background_input, 0.6));
+                let secs = remaining.as_secs_f32().ceil() as u64;
+                paint.text_in(
+                    bar,
+                    &format!("Slowmode is enabled - try again in {secs}s"),
+                    12.0,
+                    self.theme.text_muted,
+                    false,
+                    bar.w - 20.0,
+                );
+                return;
+            }
+        }
         if !self.can_send_here() {
             let bar = Rect::new(composer.x, composer.y, composer.w, composer.h.min(46.0));
             paint.rounded(bar, 8.0, with_alpha(self.theme.background_input, 0.6));

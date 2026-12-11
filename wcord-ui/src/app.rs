@@ -624,6 +624,8 @@ pub struct WcordApp {
     pub user_volumes: std::collections::HashMap<Snowflake, f32>,
     /// User whose volume slider is currently being dragged.
     pub volume_drag_user: Option<Snowflake>,
+    /// Per-channel slowmode deadline after our last sent message.
+    pub slowmode_until: std::collections::HashMap<Snowflake, Instant>,
     /// Per channel: (last-read message when the channel was opened,
     /// newest message at that moment). Drives the "N new messages
     /// since HH:MM" bar while the reader is scrolled up.
@@ -804,6 +806,7 @@ impl WcordApp {
             speaking: std::collections::HashMap::new(),
             user_volumes: std::collections::HashMap::new(),
             volume_drag_user: None,
+            slowmode_until: std::collections::HashMap::new(),
             unread_anchor: std::collections::HashMap::new(),
             mention_open: false,
             mention_results: Vec::new(),
@@ -1987,6 +1990,32 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Whether slowmode is currently bypassed for this channel
+    /// (administrators and channel/message managers, plus DMs).
+    pub fn slowmode_bypass(&self, channel_id: Snowflake) -> bool {
+        let Some(me) = &self.state.me else { return false };
+        let perms = self.state.permissions_for(channel_id, me.id);
+        perms & (wcord_core::discord::model::PERM_ADMINISTRATOR
+            | wcord_core::discord::model::PERM_MANAGE_CHANNELS
+            | wcord_core::discord::model::PERM_MANAGE_MESSAGES)
+            != 0
+    }
+
+    /// Remaining slowmode wait in this channel, if any is in effect
+    /// for us right now.
+    pub fn slowmode_remaining(&self, channel_id: Snowflake) -> Option<std::time::Duration> {
+        if self.slowmode_bypass(channel_id) {
+            return None;
+        }
+        let until = *self.slowmode_until.get(&channel_id)?;
+        let remaining = until.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            None
+        } else {
+            Some(remaining)
+        }
+    }
+
     pub fn send_composer(&mut self) {
         let Some(channel_id) = self.active_channel else { return };
         // In a forum's create-post mode, Enter publishes the post
@@ -2033,6 +2062,10 @@ impl WcordApp {
             self.editing = None;
             return;
         }
+        if let Some(remaining) = self.slowmode_remaining(channel_id) {
+            self.toast_text(format!("Slow down - try again in {}s", remaining.as_secs().max(1)));
+            return;
+        }
         let reply_to = self.reply_to.as_ref().map(|r| r.message_id);
         let nonce = format!("{}-{}", now_millis(), self.next_request_id);
         let local_id = u64::MAX - self.next_request_id;
@@ -2077,6 +2110,11 @@ impl WcordApp {
             },
             request,
         );
+        let rate = self.state.channel(channel_id).map(|c| c.rate_limit_per_user).unwrap_or(0);
+        if rate > 0 && !self.slowmode_bypass(channel_id) {
+            self.slowmode_until
+                .insert(channel_id, Instant::now() + std::time::Duration::from_secs(rate as u64));
+        }
         self.composer.clear();
         self.reply_to = None;
         self.scroll.insert(channel_id, 0.0);
