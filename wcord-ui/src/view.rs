@@ -2875,12 +2875,27 @@ impl WcordApp {
     }
 
     /// Picture-in-picture tiles for live video from call participants.
+    /// Participants already shown on the call stage are skipped here so
+    /// their video is not drawn twice.
     fn draw_voice_video(&mut self, paint: &mut Paint, area: Rect) {
         if self.voice_video.is_empty() {
             return;
         }
-        let mut tiles: Vec<(u64, crate::app::VoiceVideo)> =
-            self.voice_video.iter().map(|(user, video)| (*user, video.clone())).collect();
+        let on_stage = match self.active_channel {
+            Some(channel_id)
+                if self.voice_channel == Some(channel_id)
+                    && self.state.channel(channel_id).map(|c| c.is_dm()).unwrap_or(false) =>
+            {
+                self.voice_participants(channel_id).iter().map(|(id, ..)| *id).collect::<std::collections::HashSet<_>>()
+            }
+            _ => std::collections::HashSet::new(),
+        };
+        let mut tiles: Vec<(u64, crate::app::VoiceVideo)> = self
+            .voice_video
+            .iter()
+            .filter(|(user, _)| !on_stage.contains(user))
+            .map(|(user, video)| (*user, video.clone()))
+            .collect();
         tiles.sort_by_key(|(user, _)| *user);
         let mut bottom = area.bottom() - 10.0;
         for (user_id, video) in tiles {
@@ -2913,8 +2928,11 @@ impl WcordApp {
         }
     }
 
-    /// Ringing-call banner or in-call bar under the header. Returns the space
-    /// it occupies so the message list can start below it.
+    /// Call stage under the header. While viewing the DM the call is in,
+    /// this is the full stage from real Discord: black panel, participant
+    /// avatars/video tiles with speaking rings and mute badges, and a
+    /// centered control bar. From anywhere else it is the compact bar.
+    /// Returns the space it occupies so messages start below it.
     fn draw_call_bar(&mut self, paint: &mut Paint, chat: Rect) -> f32 {
         let incoming = self.incoming_caller();
         let active_call = self.voice_channel.filter(|id| {
@@ -2923,6 +2941,13 @@ impl WcordApp {
         if incoming.is_none() && active_call.is_none() {
             return 0.0;
         }
+        let viewing_call = active_call.is_some() && active_call == self.active_channel;
+        let viewing_incoming = incoming.is_some()
+            && self.call.as_ref().map(|call| call.channel_id) == self.active_channel;
+        if viewing_call || viewing_incoming {
+            return self.draw_call_stage(paint, chat, incoming, active_call);
+        }
+        // Compact bar: the call is in another DM than the one on screen.
         let bar = Rect::new(chat.x + 12.0, chat.y + HEADER_H + 6.0, chat.w - 24.0, 38.0);
         paint.rounded(bar, 8.0, self.theme.background_secondary);
         if let Some(caller) = incoming {
@@ -2969,6 +2994,204 @@ impl WcordApp {
             self.hit.call_hangup = hangup;
         }
         50.0
+    }
+
+    /// Full-width black stage panel for the DM call being viewed.
+    fn draw_call_stage(
+        &mut self,
+        paint: &mut Paint,
+        chat: Rect,
+        incoming: Option<wcord_core::discord::model::User>,
+        active_call: Option<Snowflake>,
+    ) -> f32 {
+        let mouse = self.mouse;
+        let ringing = incoming.is_some() && active_call.is_none();
+        let stage_h = if ringing {
+            148.0
+        } else if chat.h < 520.0 {
+            176.0
+        } else {
+            220.0
+        };
+        let panel = Rect::new(
+            chat.x + FRAME_GAP,
+            chat.y + HEADER_H + FRAME_GAP,
+            chat.w - FRAME_GAP * 2.0,
+            stage_h,
+        );
+        paint.rounded(panel, PANEL_RADIUS, [0.0, 0.0, 0.0, 1.0]);
+
+        if ringing {
+            let caller = incoming.unwrap();
+            let d = 72.0;
+            let avatar_rect = Rect::new(panel.x + 24.0, panel.y + (stage_h - d) / 2.0, d, d);
+            let center = Vec2::new(avatar_rect.x + d / 2.0, avatar_rect.y + d / 2.0);
+            let url = crate::media::avatar_url(&caller, 128);
+            if !self.try_draw_avatar_image(paint, avatar_rect, url, d / 2.0) {
+                paint.circle(center, d / 2.0, avatar_color(caller.id));
+                paint.centered_text(center.x, center.y + 4.0, &caller.initials(), 22.0, [1.0; 4], false);
+            }
+            let text_x = avatar_rect.right() + 20.0;
+            paint.text_clipped(
+                text_x,
+                panel.y + stage_h / 2.0 - 24.0,
+                &format!("{} is calling", caller.display_name()),
+                17.0,
+                [1.0; 4],
+                true,
+                panel.right() - text_x - 190.0,
+            );
+            paint.text_clipped(
+                text_x,
+                panel.y + stage_h / 2.0 + 4.0,
+                "Answer to join the voice call",
+                12.0,
+                self.theme.text_muted,
+                false,
+                panel.right() - text_x - 190.0,
+            );
+            let accept = Rect::new(panel.right() - 176.0, panel.y + stage_h / 2.0 - 19.0, 80.0, 38.0);
+            let decline = Rect::new(accept.right() + 8.0, accept.y, 80.0, 38.0);
+            paint.rounded(accept, 8.0, self.theme.success);
+            paint.rounded(decline, 8.0, self.theme.danger);
+            icon(paint, accept, ICON_CALL, 18.0, [1.0; 4]);
+            icon(paint, decline, ICON_CALL_END, 18.0, [1.0; 4]);
+            self.hit.call_accept = accept;
+            self.hit.call_decline = decline;
+            return stage_h + FRAME_GAP * 2.0;
+        }
+
+        let channel = active_call.unwrap();
+        let name = self.state.channel_name(channel);
+        // Header row: partner name, then the call state in green.
+        paint.text_in(
+            Rect::new(panel.x + 16.0, panel.y + 2.0, panel.w * 0.45, 36.0),
+            &name,
+            14.0,
+            [1.0; 4],
+            true,
+            panel.w * 0.45,
+        );
+        let state_x = panel.x + 16.0 + text_width(&name, 14.0, true).min(panel.w * 0.45) + 14.0;
+        icon(paint, Rect::new(state_x, panel.y + 11.0, 16.0, 16.0), ICON_CALL, 13.0, self.theme.success);
+        let state = if self.voice_connected { "In a call" } else { "Connecting..." };
+        paint.text_top(state_x + 20.0, panel.y + 11.0, state, 12.0, self.theme.success, false);
+
+        // Participants: video tiles for people on camera/sharing, big
+        // avatar circles for everyone else, centered as a row.
+        let controls_y = panel.bottom() - 52.0;
+        let area = Rect::new(panel.x + 16.0, panel.y + 40.0, panel.w - 32.0, controls_y - 8.0 - (panel.y + 40.0));
+        let participants = self.voice_participants(channel);
+        if participants.is_empty() {
+            paint.centered_text(
+                panel.x + panel.w / 2.0,
+                panel.y + panel.h / 2.0 + 4.0,
+                "Connecting...",
+                14.0,
+                self.theme.text_muted,
+                false,
+            );
+        } else {
+            #[allow(clippy::type_complexity)]
+            let mut items: Vec<(Snowflake, String, String, bool, bool, Option<crate::app::VoiceVideo>, f32, f32)> = Vec::new();
+            for (user_id, uname, initials, mute, deaf) in &participants {
+                match self.voice_video.get(user_id).cloned() {
+                    Some(video) => {
+                        let fw = video.frame.width.max(1) as f32;
+                        let fh = video.frame.height.max(1) as f32;
+                        let h = (area.h - 8.0).min(136.0).max(56.0);
+                        let w = (h * fw / fh).min(320.0);
+                        items.push((*user_id, uname.clone(), initials.clone(), *mute, *deaf, Some(video), w, w * fh / fw));
+                    }
+                    None => {
+                        let d = 76.0f32.min(area.h - 8.0).max(40.0);
+                        items.push((*user_id, uname.clone(), initials.clone(), *mute, *deaf, None, d, d));
+                    }
+                }
+            }
+            let gap = 16.0;
+            let total: f32 = items.iter().map(|i| i.6).sum::<f32>() + gap * (items.len() - 1) as f32;
+            let scale = if total > area.w { area.w / total } else { 1.0 };
+            let total = total * scale;
+            let mut x = panel.x + (panel.w - total) / 2.0;
+            for (user_id, uname, initials, mute, deaf, video, w, h) in &items {
+                let (w, h) = (w * scale, h * scale);
+                let y = area.y + (area.h - h) / 2.0;
+                let rect = Rect::new(x, y, w, h);
+                if let Some(video) = video {
+                    paint.image_frame(
+                        video.texture_id,
+                        rect,
+                        video.frame.width,
+                        video.frame.height,
+                        video.frame.rgba.clone(),
+                        [1.0; 4],
+                        8.0,
+                        video.frame.generation,
+                    );
+                    if self.is_speaking(*user_id) {
+                        paint.bordered(rect, 8.0, [0.0, 0.0, 0.0, 0.0], 2.0, self.theme.success);
+                    }
+                    if !uname.is_empty() && w > 70.0 {
+                        let chip = Rect::new(rect.x + 6.0, rect.bottom() - 20.0, (uname.len() as f32 * 6.6 + 12.0).min(rect.w - 12.0), 15.0);
+                        paint.rounded(chip, 4.0, [0.0, 0.0, 0.0, 0.65]);
+                        paint.text_in(chip, uname, 10.0, [1.0; 4], false, chip.w);
+                    }
+                } else {
+                    let center = Vec2::new(rect.x + w / 2.0, rect.y + h / 2.0);
+                    if self.is_speaking(*user_id) {
+                        paint.circle(center, w / 2.0 + 3.0, self.theme.success);
+                    }
+                    let url = self
+                        .state
+                        .user(*user_id)
+                        .and_then(|user| crate::media::avatar_url(user, 128));
+                    if !self.try_draw_avatar_image(paint, rect, url, w / 2.0) {
+                        paint.circle(center, w / 2.0, avatar_color(*user_id));
+                        paint.centered_text(center.x, center.y + 4.0, initials, (w * 0.32).min(26.0), [1.0; 4], false);
+                    }
+                    if *mute || *deaf {
+                        let badge = Vec2::new(rect.right() - 7.0, rect.bottom() - 7.0);
+                        paint.circle(badge, 10.0, self.theme.danger);
+                        icon(
+                            paint,
+                            Rect::new(badge.x - 8.0, badge.y - 8.0, 16.0, 16.0),
+                            if *deaf { ICON_HEADPHONES } else { ICON_MIC_OFF },
+                            12.0,
+                            [1.0; 4],
+                        );
+                    }
+                }
+                x += w + gap;
+            }
+        }
+
+        // Centered control bar: mic, screen share, then the wide
+        // red hangup button standing apart, like real Discord.
+        let btn_h = 40.0;
+        let group_w = 48.0 + 8.0 + 48.0 + 14.0 + 68.0;
+        let gx = panel.x + (panel.w - group_w) / 2.0;
+        let mic = Rect::new(gx, controls_y, 48.0, btn_h);
+        let share = Rect::new(mic.right() + 8.0, controls_y, 48.0, btn_h);
+        let hangup = Rect::new(share.right() + 14.0, controls_y, 68.0, btn_h);
+        let ctrl_bg = with_alpha(self.theme.background_hover, 0.55);
+        paint.rounded(mic, 8.0, if self.self_mute { self.theme.danger } else { ctrl_bg });
+        if hovered(mouse, mic) && !self.self_mute {
+            paint.rounded(mic, 8.0, self.theme.background_hover);
+        }
+        icon(paint, mic, if self.self_mute { ICON_MIC_OFF } else { ICON_MIC }, 18.0, [1.0; 4]);
+        self.hit.stage_mute = mic;
+        paint.rounded(share, 8.0, if self.screen_sharing { with_alpha(self.theme.success, 0.85) } else { ctrl_bg });
+        if hovered(mouse, share) && !self.screen_sharing {
+            paint.rounded(share, 8.0, self.theme.background_hover);
+        }
+        icon(paint, share, ICON_SCREEN_SHARE, 18.0, [1.0; 4]);
+        self.hit.stage_screen = share;
+        paint.rounded(hangup, 8.0, self.theme.danger);
+        icon(paint, hangup, ICON_CALL_END, 18.0, [1.0; 4]);
+        self.hit.call_hangup = hangup;
+
+        stage_h + FRAME_GAP * 2.0
     }
 
     fn draw_messages(&mut self, paint: &mut Paint, area: Rect) {

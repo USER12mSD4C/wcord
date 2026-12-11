@@ -456,6 +456,10 @@ pub struct Hitboxes {
     pub call_accept: Rect,
     pub call_decline: Rect,
     pub call_hangup: Rect,
+    /// Mic / screen-share buttons on the in-call stage (the sidebar
+    /// voice panel has its own rects for the same actions).
+    pub stage_mute: Rect,
+    pub stage_screen: Rect,
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_message: Rect,

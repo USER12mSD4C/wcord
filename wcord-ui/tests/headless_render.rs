@@ -790,16 +790,62 @@ fn dm_call_rings_accepts_and_hangs_up() {
 
     app.accept_call();
     assert_eq!(app.voice_channel, Some(30));
+    app.voice_connected = true;
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
     let text = all_text(&canvas);
-    assert!(text.contains("In call"), "{text}");
+    assert!(text.contains("In a call"), "{text}");
     assert!(app.hit.call_hangup.w > 0.0);
 
     app.decline_call();
     app.hang_up_call();
     assert_eq!(app.voice_channel, None);
     assert!(app.call.is_none());
+}
+
+#[test]
+fn call_stage_shows_participants_controls_and_video_once() {
+    use wcord_core::video::VideoFrame;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "1", "username": "me"})).unwrap());
+    let dm: Channel = serde_json::from_value(serde_json::json!({
+        "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+    }))
+    .unwrap();
+    app.state.insert_channel(dm);
+    app.active_channel = Some(30);
+    app.call = Some(serde_json::from_value::<Call>(serde_json::json!({
+        "channel_id": "30",
+        "voice_states": [{"user": {"id": "2", "username": "bob"}, "session_id": "s"}]
+    }))
+    .unwrap());
+    app.accept_call();
+    app.voice_connected = true;
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    // Stage buttons exist and messages start below the ~220px stage.
+    assert!(app.hit.stage_mute.w > 0.0 && app.hit.stage_screen.w > 0.0, "stage controls drawn");
+    assert!(app.hit.call_hangup.w > 0.0);
+    assert!(app.hit.messages_area.y > 250.0, "stage pushes messages down, got y={}", app.hit.messages_area.y);
+    assert!(all_text(&canvas).contains("bob"));
+
+    // Bob's video renders on the stage exactly once (no PiP duplicate).
+    app.voice_video.insert(
+        2,
+        wcord_ui::app::VoiceVideo {
+            ssrc: 9,
+            frame: VideoFrame { width: 320, height: 180, rgba: Arc::from(vec![0u8; 320 * 180 * 4]), generation: 3 },
+            texture_id: 4242,
+        },
+    );
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let shown = canvas.images.iter().filter(|image| image.id == 4242).count();
+    assert_eq!(shown, 1, "stage tile drawn once, PiP suppressed");
 }
 
 #[test]

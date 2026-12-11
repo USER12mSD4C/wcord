@@ -1059,11 +1059,15 @@ impl WcordApp {
             self.leave_voice();
             return;
         }
-        if self.hit.voice_screen.contains(position) {
+        if self.hit.voice_screen.contains(position)
+            || (self.hit.stage_screen.w > 0.0 && self.hit.stage_screen.contains(position))
+        {
             self.toggle_screen_share();
             return;
         }
-        if self.hit.voice_mute.contains(position) {
+        if self.hit.voice_mute.contains(position)
+            || (self.hit.stage_mute.w > 0.0 && self.hit.stage_mute.contains(position))
+        {
             self.toggle_mute();
             return;
         }
@@ -1978,6 +1982,40 @@ mod tests {
         assert_eq!(app.hit.member_toggle.w, 30.0, "member toggle is an icon button now");
         app.on_click(glam::Vec2::new(pill.x + 8.0, pill.y + 8.0));
         assert!(app.search_open, "the pill opens search");
+    }
+
+    #[test]
+    fn call_stage_mute_button_toggles_mute() {
+        use wcord_core::discord::model::{Call, Channel, User};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "9", "username": "me"})).unwrap());
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        app.active_guild = None;
+        app.active_channel = Some(30);
+        app.call = Some(
+            serde_json::from_value::<Call>(serde_json::json!({
+                "channel_id": "30",
+                "voice_states": [{"user": {"id": "2", "username": "bob"}, "session_id": "s"}]
+            }))
+            .unwrap(),
+        );
+        app.accept_call();
+        app.voice_connected = true;
+        app.draw(&mut canvas);
+
+        let mic = app.hit.stage_mute;
+        assert!(mic.w > 0.0, "stage mic button is drawn");
+        assert!(app.hit.stage_screen.w > 0.0, "stage share button is drawn");
+        app.on_click(glam::Vec2::new(mic.x + mic.w / 2.0, mic.y + mic.h / 2.0));
+        assert!(app.self_mute, "stage mic mutes");
+        app.on_click(glam::Vec2::new(mic.x + mic.w / 2.0, mic.y + mic.h / 2.0));
+        assert!(!app.self_mute, "stage mic unmutes");
     }
 
     #[test]
