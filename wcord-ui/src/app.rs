@@ -120,6 +120,8 @@ pub enum ContextIcon {
     Join,
     Pin,
     Settings,
+    MarkRead,
+    Close,
 }
 
 /// One entry of a right-click menu.
@@ -158,6 +160,8 @@ pub enum ContextAction {
     ServerSettings(Snowflake),
     Unpin { channel: Snowflake, message: Snowflake },
     ViewPins { channel: Snowflake },
+    MarkChannelRead(Snowflake),
+    CloseDm(Snowflake),
 }
 
 /// An open right-click menu.
@@ -1922,6 +1926,39 @@ impl WcordApp {
             (Some(channel), Some(me)) => self.state.can_send_messages(channel, me.id),
             _ => true,
         }
+    }
+
+    /// Mark a channel read up to its newest known message (the
+    /// context menu's "Mark As Read").
+    pub fn mark_channel_read(&mut self, channel_id: Snowflake) {
+        match self.state.last_message_id(channel_id) {
+            Some(last) => self.mark_read(channel_id, last),
+            None => self.state.mark_read(channel_id, None),
+        }
+        if self.active_channel == Some(channel_id) {
+            self.unread_anchor.remove(&channel_id);
+        }
+        self.dirty = true;
+    }
+
+    /// Close a DM conversation (the context menu's "Close DM").
+    pub fn close_dm(&mut self, channel_id: Snowflake) {
+        let was_active = self.active_channel == Some(channel_id);
+        self.state.remove_dm(channel_id);
+        self.unread_anchor.remove(&channel_id);
+        if was_active {
+            self.composer.clear();
+            match self.state.dm_channels().into_iter().next() {
+                Some(next) => self.select_channel(next),
+                None => {
+                    self.active_channel = None;
+                    if let Some(guild) = self.state.guild_order.first().copied() {
+                        self.select_guild(Some(guild));
+                    }
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     pub fn send_composer(&mut self) {

@@ -1451,13 +1451,37 @@ impl WcordApp {
             self.hit.channel_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
         {
             use crate::app::{ContextAction, ContextEntry, ContextIcon};
-            entries.push(ContextEntry::new("Open", ContextIcon::Join, ContextAction::JoinChannel(channel)));
-            if self.state.channel(channel).map(|c| c.is_text_like()).unwrap_or(false) {
+            let channel_obj = self.state.channel(channel).cloned();
+            let is_dm = channel_obj.as_ref().map(|c| c.is_dm()).unwrap_or(false);
+            if self.state.unread(channel) > 0 {
                 entries.push(ContextEntry::new(
-                    "Pinned messages",
-                    ContextIcon::Pin,
-                    ContextAction::ViewPins { channel },
+                    "Mark as read",
+                    ContextIcon::MarkRead,
+                    ContextAction::MarkChannelRead(channel),
                 ));
+            }
+            if is_dm {
+                if let Some(recipient) = channel_obj.as_ref().and_then(|c| c.recipients.first()) {
+                    entries.push(ContextEntry::new(
+                        "View profile",
+                        ContextIcon::Profile,
+                        ContextAction::ViewProfile(recipient.id),
+                    ));
+                }
+                entries.push(ContextEntry::new(
+                    "Close DM",
+                    ContextIcon::Close,
+                    ContextAction::CloseDm(channel),
+                ));
+            } else {
+                entries.push(ContextEntry::new("Open", ContextIcon::Join, ContextAction::JoinChannel(channel)));
+                if channel_obj.as_ref().map(|c| c.is_text_like()).unwrap_or(false) {
+                    entries.push(ContextEntry::new(
+                        "Pinned messages",
+                        ContextIcon::Pin,
+                        ContextAction::ViewPins { channel },
+                    ));
+                }
             }
             entries.push(ContextEntry::new(
                 "Copy channel ID",
@@ -1521,6 +1545,8 @@ impl WcordApp {
             ContextAction::JoinChannel(channel) => self.select_channel(channel),
             ContextAction::Pin { channel, message } => self.pin_message(channel, message),
             ContextAction::Unpin { channel, message } => self.unpin_message(channel, message),
+            ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
+            ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
             ContextAction::ViewPins { channel } => {
                 if self.active_channel != Some(channel) {
@@ -2305,6 +2331,59 @@ mod tests {
         .unwrap();
         app.handle_gateway(GatewayEvent::CallCreate(Box::new(own)));
         assert!(app.toast.is_none(), "no ring for a call we are already in");
+    }
+
+    #[test]
+    fn dm_row_context_menu_marks_read_and_closes_the_dm() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Channel, Message};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "40", "channel_id": "30", "content": "ping",
+            "author": {"id": "2", "username": "bob"},
+            "timestamp": "2026-12-08T15:52:20.123000+00:00"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        assert_eq!(app.state.unread(30), 1);
+
+        app.active_guild = None;
+        app.draw(&mut canvas);
+        let row = app.hit.channel_rows.iter().find(|(id, _)| *id == 30).map(|(_, r)| *r).expect("dm row");
+        app.on_right_click(glam::Vec2::new(row.x + 20.0, row.y + 10.0));
+        let menu = app.context_menu.clone().expect("context menu");
+        let labels: Vec<&str> = menu.entries.iter().map(|e| e.label.as_str()).collect();
+        assert!(labels.contains(&"Mark as read"), "{labels:?}");
+        assert!(labels.contains(&"View profile"), "{labels:?}");
+        assert!(labels.contains(&"Close DM"), "{labels:?}");
+
+        app.draw(&mut canvas);
+        let click_label = |app: &mut crate::app::WcordApp, menu: &crate::app::ContextMenu, label: &str| {
+            let (_, row) = app
+                .hit
+                .context_rows
+                .iter()
+                .find(|(index, _)| menu.entries.get(*index).map(|e| e.label == label).unwrap_or(false))
+                .cloned()
+                .expect("menu row");
+            app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        };
+        click_label(&mut app, &menu, "Mark as read");
+        assert_eq!(app.state.unread(30), 0, "mark as read clears the badge");
+
+        app.on_right_click(glam::Vec2::new(row.x + 20.0, row.y + 10.0));
+        let menu = app.context_menu.clone().expect("context menu again");
+        app.draw(&mut canvas);
+        click_label(&mut app, &menu, "Close DM");
+        assert!(app.state.channel(30).is_none(), "DM removed from state");
+        assert!(!app.state.dm_channels().contains(&30), "DM gone from the sidebar list");
     }
 
     #[test]

@@ -5299,6 +5299,8 @@ fn context_icon(icon: ContextIcon) -> Option<char> {
         ContextIcon::Join => ICON_FORUM,
         ContextIcon::Pin => ICON_PIN,
         ContextIcon::Settings => ICON_SETTINGS,
+        ContextIcon::MarkRead => ICON_CHECK,
+        ContextIcon::Close => ICON_CLOSE,
     })
 }
 

@@ -210,6 +210,18 @@ impl ClientState {
         posts
     }
 
+    /// Forget a DM entirely (the "Close DM" action): it disappears
+    /// from the sidebar until the other person messages again.
+    pub fn remove_dm(&mut self, channel_id: Snowflake) {
+        self.channels.remove(&channel_id);
+        self.messages.remove(&channel_id);
+        self.private_channels.retain(|id| *id != channel_id);
+        self.unread.remove(&channel_id);
+        self.mentions.remove(&channel_id);
+        self.last_read.remove(&channel_id);
+        self.typing.remove(&channel_id);
+    }
+
     pub fn dm_channels(&self) -> Vec<Snowflake> {
         let mut ids: Vec<Snowflake> = self
             .private_channels
@@ -1077,6 +1089,29 @@ mod tests {
         state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
         let posts: Vec<u64> = state.forum_posts(20).iter().map(|c| c.id).collect();
         assert_eq!(posts, vec![22, 21]);
+    }
+
+    #[test]
+    fn remove_dm_forgets_the_conversation() {
+        let mut state = ClientState::new(100);
+        let dm: Channel = serde_json::from_value(json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        state.insert_channel(dm);
+        let message: Message = serde_json::from_value(json!({
+            "id": "40", "channel_id": "30", "content": "ping",
+            "author": {"id": "2", "username": "bob"},
+            "timestamp": "2026-12-08T15:52:20.123000+00:00"
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        assert_eq!(state.unread(30), 1);
+        state.remove_dm(30);
+        assert!(state.channel(30).is_none());
+        assert!(state.dm_channels().is_empty());
+        assert_eq!(state.unread(30), 0);
+        assert_eq!(state.last_read(30), None);
     }
 
     #[test]
