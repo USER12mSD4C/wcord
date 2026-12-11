@@ -165,6 +165,11 @@ pub enum ContextAction {
     CloseDm(Snowflake),
     /// Per-user volume slider row (dragged, not clicked).
     UserVolume(Snowflake),
+    KickMember(Snowflake),
+    BanMember(Snowflake),
+    ConfirmKick(Snowflake),
+    ConfirmBan(Snowflake),
+    CancelAction,
 }
 
 /// An open right-click menu.
@@ -2930,15 +2935,14 @@ impl WcordApp {
 
     /// Whether we may assign roles in this guild, and the position of
     /// our highest role (i32::MAX for administrators/owners).
-    pub fn role_management(&self, guild_id: Snowflake) -> (bool, i32) {
-        let Some(me) = &self.state.me else { return (false, 0) };
-        if self.state.guilds.get(&guild_id).map(|g| g.owner_id) == Some(Some(me.id)) {
-            return (true, i32::MAX);
+    /// Our effective permissions in a guild and the position of our
+    /// highest role (i32::MAX for administrators and the owner).
+    pub fn guild_perms(&self, guild_id: Snowflake) -> (u64, i32) {
+        let Some(me) = &self.state.me else { return (0, 0) };
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return (0, 0) };
+        if guild.owner_id == Some(me.id) {
+            return (u64::MAX, i32::MAX);
         }
-        let Some(guild) = self.state.guilds.get(&guild_id) else { return (false, 0) };
-        let Some(member) = guild.members.iter().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(me.id)) else {
-            return (false, 0);
-        };
         let mut perms: u64 = guild
             .roles
             .iter()
@@ -2946,20 +2950,103 @@ impl WcordApp {
             .map(|r| r.permissions)
             .unwrap_or(0);
         let mut highest = 0i32;
-        for role_id in &member.roles {
-            if let Some(role) = guild.roles.iter().find(|r| r.id == *role_id) {
-                perms |= role.permissions;
-                highest = highest.max(role.position);
+        if let Some(member) = guild.members.iter().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(me.id)) {
+            for role_id in &member.roles {
+                if let Some(role) = guild.roles.iter().find(|r| r.id == *role_id) {
+                    perms |= role.permissions;
+                    highest = highest.max(role.position);
+                }
             }
         }
+        if perms & wcord_core::discord::model::PERM_ADMINISTRATOR != 0 {
+            highest = i32::MAX;
+        }
+        (perms, highest)
+    }
+
+    pub fn role_management(&self, guild_id: Snowflake) -> (bool, i32) {
+        let (perms, highest) = self.guild_perms(guild_id);
         let can = perms & wcord_core::discord::model::PERM_ADMINISTRATOR != 0
             || perms & wcord_core::discord::model::PERM_MANAGE_ROLES != 0;
-        let limit = if perms & wcord_core::discord::model::PERM_ADMINISTRATOR != 0 {
+        (can, highest)
+    }
+
+    /// Whether we may kick/ban this member in the active guild:
+    /// permission bit held and their highest role below ours.
+    pub fn moderation_power(&self, guild_id: Snowflake, target: Snowflake) -> (bool, bool) {
+        use wcord_core::discord::model::{PERM_ADMINISTRATOR, PERM_BAN_MEMBERS, PERM_KICK_MEMBERS};
+        let Some(me) = &self.state.me else { return (false, false) };
+        if target == me.id {
+            return (false, false);
+        }
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return (false, false) };
+        if guild.owner_id == Some(target) {
+            return (false, false);
+        }
+        let target_highest = guild
+            .members
+            .iter()
+            .find(|mem| mem.user.as_ref().map(|u| u.id) == Some(target))
+            .map(|mem| {
+                mem.roles
+                    .iter()
+                    .filter_map(|role_id| guild.roles.iter().find(|r| r.id == *role_id))
+                    .map(|r| r.position)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        // Hierarchy uses actual role positions even for administrators
+        // (only the server owner stands above everyone).
+        let my_highest = if guild.owner_id == Some(me.id) {
             i32::MAX
         } else {
-            highest
+            guild
+                .members
+                .iter()
+                .find(|mem| mem.user.as_ref().map(|u| u.id) == Some(me.id))
+                .map(|mem| {
+                    mem.roles
+                        .iter()
+                        .filter_map(|role_id| guild.roles.iter().find(|r| r.id == *role_id))
+                        .map(|r| r.position)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
         };
-        (can, limit)
+        if target_highest >= my_highest {
+            return (false, false);
+        }
+        let (perms, _) = self.guild_perms(guild_id);
+        (
+            perms & (PERM_ADMINISTRATOR | PERM_KICK_MEMBERS) != 0,
+            perms & (PERM_ADMINISTRATOR | PERM_BAN_MEMBERS) != 0,
+        )
+    }
+
+    /// Kick a member from the active guild (optimistic local removal).
+    pub fn kick_member(&mut self, user_id: Snowflake) {
+        let Some(guild_id) = self.active_guild else { return };
+        let name = self.state.user_name(user_id);
+        self.request(Pending::Server, RestRequest::KickMember { guild_id, user_id });
+        if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+            guild.members.retain(|mem| mem.user.as_ref().map(|u| u.id) != Some(user_id));
+        }
+        self.toast_text(format!("kicked {name}"));
+        self.dirty = true;
+    }
+
+    /// Ban a member from the active guild (optimistic local removal).
+    pub fn ban_member(&mut self, user_id: Snowflake) {
+        let Some(guild_id) = self.active_guild else { return };
+        let name = self.state.user_name(user_id);
+        self.request(Pending::Server, RestRequest::BanMember { guild_id, user_id });
+        if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+            guild.members.retain(|mem| mem.user.as_ref().map(|u| u.id) != Some(user_id));
+        }
+        self.toast_text(format!("banned {name}"));
+        self.dirty = true;
     }
 
     /// Grant or revoke one role on a guild member (profile popout).

@@ -862,10 +862,35 @@ impl WcordApp {
                 .and_then(|(index, _)| {
                     self.context_menu.as_ref()?.entries.get(*index).map(|entry| entry.action.clone())
                 });
+            let menu_snapshot = self.context_menu.clone();
             self.context_menu = None;
             self.dirty = true;
             if let Some(action) = action {
-                self.run_context_action(action);
+                // Destructive moderation asks once more, in place.
+                let confirm = match &action {
+                    crate::app::ContextAction::KickMember(user) => Some((*user, false)),
+                    crate::app::ContextAction::BanMember(user) => Some((*user, true)),
+                    _ => None,
+                };
+                if let Some((user, ban)) = confirm {
+                    let name = self.state.user_name(user);
+                    if let Some(mut menu) = menu_snapshot {
+                        use crate::app::{ContextAction, ContextEntry, ContextIcon};
+                        menu.entries = vec![
+                            ContextEntry::new(
+                                format!("Confirm {} of {name}", if ban { "ban" } else { "kick" }),
+                                ContextIcon::Delete,
+                                if ban { ContextAction::ConfirmBan(user) } else { ContextAction::ConfirmKick(user) },
+                            )
+                            .danger(),
+                            ContextEntry::new("Cancel", ContextIcon::Close, ContextAction::CancelAction),
+                        ];
+                        self.context_menu = Some(menu);
+                    }
+                    self.dirty = true;
+                } else {
+                    self.run_context_action(action);
+                }
             }
             return;
         }
@@ -1576,6 +1601,23 @@ impl WcordApp {
             if Some(user) != self.state.me.as_ref().map(|me| me.id) {
                 entries.push(ContextEntry::new("User volume", ContextIcon::Volume, ContextAction::UserVolume(user)));
             }
+            if let Some(guild_id) = self.active_guild {
+                let (can_kick, can_ban) = self.moderation_power(guild_id, user);
+                let target_name = self.state.user_name(user);
+                if can_kick {
+                    entries.push(ContextEntry::new(
+                        format!("Kick {target_name}"),
+                        ContextIcon::Close,
+                        ContextAction::KickMember(user),
+                    ));
+                }
+                if can_ban {
+                    entries.push(
+                        ContextEntry::new(format!("Ban {target_name}"), ContextIcon::Delete, ContextAction::BanMember(user))
+                            .danger(),
+                    );
+                }
+            }
             entries.push(ContextEntry::new(
                 "Copy user ID",
                 ContextIcon::Copy,
@@ -1690,7 +1732,9 @@ impl WcordApp {
             ContextAction::JoinChannel(channel) => self.select_channel(channel),
             ContextAction::Pin { channel, message } => self.pin_message(channel, message),
             ContextAction::Unpin { channel, message } => self.unpin_message(channel, message),
-            ContextAction::UserVolume(_) => {}
+            ContextAction::UserVolume(_) | ContextAction::CancelAction => {}
+            ContextAction::KickMember(user) | ContextAction::ConfirmKick(user) => self.kick_member(user),
+            ContextAction::BanMember(user) | ContextAction::ConfirmBan(user) => self.ban_member(user),
             ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
@@ -2925,6 +2969,79 @@ mod tests {
             .roles
             .clone();
         assert!(!bob_roles.contains(&13), "mods revoked: {bob_roles:?}");
+    }
+
+    #[test]
+    fn member_menu_kick_confirms_then_removes() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "9", "username": "me"})).unwrap());
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+            "members": [
+                {"user": {"id": "9", "username": "me"}, "roles": ["14"]},
+                {"user": {"id": "2", "username": "bob"}, "roles": ["13"]},
+                {"user": {"id": "3", "username": "carol"}, "roles": ["14"]},
+                {"user": {"id": "5", "username": "owner"}, "roles": []}
+            ],
+            "roles": [
+                {"id": "10", "name": "@everyone", "position": 0, "permissions": "1048576"},
+                {"id": "13", "name": "mods", "position": 3, "permissions": "0"},
+                {"id": "14", "name": "admins", "position": 10, "permissions": "8"}
+            ],
+            "owner_id": "5"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+
+        // Power checks: bob (below us) kickable; carol (equal) and the
+        // owner are not.
+        assert_eq!(app.moderation_power(10, 2), (true, true));
+        assert_eq!(app.moderation_power(10, 3), (false, false));
+        assert_eq!(app.moderation_power(10, 5), (false, false));
+        assert_eq!(app.moderation_power(10, 9), (false, false));
+
+        app.draw(&mut canvas);
+        let (_, row) = app.hit.member_rows.iter().find(|(id, _)| *id == 2).cloned().expect("bob row");
+        app.on_right_click(glam::Vec2::new(row.x + 10.0, row.y + 10.0));
+        let menu = app.context_menu.clone().expect("member menu");
+        let labels: Vec<String> = menu.entries.iter().map(|e| e.label.clone()).collect();
+        assert!(labels.iter().any(|l| l == "Kick bob"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Ban bob"), "{labels:?}");
+
+        // Picking Kick swaps the menu for a confirmation.
+        app.draw(&mut canvas);
+        let pick = |app: &mut crate::app::WcordApp, menu: &crate::app::ContextMenu, label: &str| {
+            let (_, row) = app
+                .hit
+                .context_rows
+                .iter()
+                .find(|(index, _)| menu.entries.get(*index).map(|e| e.label == label).unwrap_or(false))
+                .cloned()
+                .expect("menu row");
+            app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        };
+        pick(&mut app, &menu, "Kick bob");
+        let confirm_menu = app.context_menu.clone().expect("confirm menu replaces the first");
+        let confirm_labels: Vec<String> = confirm_menu.entries.iter().map(|e| e.label.clone()).collect();
+        assert!(confirm_labels.iter().any(|l| l.contains("Confirm")), "{confirm_labels:?}");
+        assert!(
+            app.state.guilds.get(&10).unwrap().members.iter().any(|mem| mem.user.as_ref().map(|u| u.id) == Some(2)),
+            "not kicked until confirmed"
+        );
+
+        app.draw(&mut canvas);
+        pick(&mut app, &confirm_menu, &confirm_labels[0].clone());
+        assert!(
+            !app.state.guilds.get(&10).unwrap().members.iter().any(|mem| mem.user.as_ref().map(|u| u.id) == Some(2)),
+            "bob removed after confirm"
+        );
     }
 
     #[test]
