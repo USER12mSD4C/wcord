@@ -315,11 +315,7 @@ fn normalize_text(input: &str, keep_emoji: bool) -> String {
     out
 }
 
-pub fn now_iso() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+pub fn format_iso(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
     let rem = secs.rem_euclid(86_400);
@@ -329,6 +325,23 @@ pub fn now_iso() -> String {
         rem % 3600 / 60,
         rem % 60
     )
+}
+
+pub fn now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_iso(secs)
+}
+
+/// ISO timestamp `add_secs` from now (member timeout deadlines).
+pub fn iso_after_secs(add_secs: u64) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_iso(secs + add_secs as i64)
 }
 
 /// Discord timestamps look like `2026-12-08T15:51:20.123000+00:00`.
@@ -454,6 +467,14 @@ pub fn role_color(raw: u32) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_formatting() {
+        assert_eq!(format_iso(0), "1970-01-01T00:00:00.000000+00:00");
+        assert_eq!(format_iso(86_400), "1970-01-02T00:00:00.000000+00:00");
+        assert_eq!(format_iso(1_700_000_000), "2023-11-14T22:13:20.000000+00:00");
+        assert!(iso_after_secs(3600) > now_iso());
+    }
 
     #[test]
     fn pretty_dates() {

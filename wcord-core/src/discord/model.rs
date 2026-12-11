@@ -176,6 +176,7 @@ pub const PERM_VIEW_CHANNEL: u64 = 1 << 10;
 pub const PERM_MENTION_EVERYONE: u64 = 1 << 17;
 pub const PERM_CONNECT: u64 = 1 << 20;
 pub const PERM_SPEAK_MEMBERS: u64 = 1 << 21;
+pub const PERM_MUTE_MEMBERS: u64 = 1 << 22;
 pub const PERM_MANAGE_ROLES: u64 = 1 << 28;
 pub const PERM_SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
 
@@ -203,6 +204,9 @@ pub struct Member {
     pub roles: Vec<Snowflake>,
     #[serde(default)]
     pub joined_at: Option<String>,
+    /// Timeout expiry (ISO timestamp) while the member is timed out.
+    #[serde(default)]
+    pub communication_disabled_until: Option<String>,
 }
 
 impl Member {

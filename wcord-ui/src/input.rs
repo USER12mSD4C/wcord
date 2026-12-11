@@ -982,6 +982,37 @@ impl WcordApp {
                         self.context_menu = Some(menu);
                     }
                     self.dirty = true;
+                } else if let crate::app::ContextAction::TimeoutMember(user) = action {
+                    // Swap the menu for duration choices.
+                    if let Some(mut menu) = menu_snapshot {
+                        use crate::app::{ContextAction, ContextEntry, ContextIcon};
+                        let mut entries: Vec<ContextEntry> = [
+                            ("5 minutes", 300u64),
+                            ("1 hour", 3600),
+                            ("1 day", 86_400),
+                            ("1 week", 604_800),
+                        ]
+                        .iter()
+                        .map(|(label, seconds)| {
+                            ContextEntry::new(
+                                format!("Timeout for {label}"),
+                                ContextIcon::Volume,
+                                ContextAction::TimeoutFor { user, seconds: *seconds },
+                            )
+                        })
+                        .collect();
+                        if self.active_guild.map(|g| self.is_timed_out(g, user)).unwrap_or(false) {
+                            entries.push(ContextEntry::new(
+                                "Remove timeout",
+                                ContextIcon::Check,
+                                ContextAction::TimeoutFor { user, seconds: 0 },
+                            ));
+                        }
+                        entries.push(ContextEntry::new("Cancel", ContextIcon::Close, ContextAction::CancelAction));
+                        menu.entries = entries;
+                        self.context_menu = Some(menu);
+                    }
+                    self.dirty = true;
                 } else {
                     self.run_context_action(action);
                 }
@@ -1711,7 +1742,7 @@ impl WcordApp {
                 entries.push(ContextEntry::new("User volume", ContextIcon::Volume, ContextAction::UserVolume(user)));
             }
             if let Some(guild_id) = self.active_guild {
-                let (can_kick, can_ban) = self.moderation_power(guild_id, user);
+                let (can_kick, can_ban, can_timeout) = self.moderation_power(guild_id, user);
                 let target_name = self.state.user_name(user);
                 if can_kick {
                     entries.push(ContextEntry::new(
@@ -1725,6 +1756,13 @@ impl WcordApp {
                         ContextEntry::new(format!("Ban {target_name}"), ContextIcon::Delete, ContextAction::BanMember(user))
                             .danger(),
                     );
+                }
+                if can_timeout {
+                    entries.push(ContextEntry::new(
+                        format!("Timeout {target_name}"),
+                        ContextIcon::Volume,
+                        ContextAction::TimeoutMember(user),
+                    ));
                 }
             }
             entries.push(ContextEntry::new(
@@ -1844,6 +1882,8 @@ impl WcordApp {
             ContextAction::UserVolume(_) | ContextAction::CancelAction => {}
             ContextAction::KickMember(user) | ContextAction::ConfirmKick(user) => self.kick_member(user),
             ContextAction::BanMember(user) | ContextAction::ConfirmBan(user) => self.ban_member(user),
+            ContextAction::TimeoutFor { user, seconds } => self.timeout_member(user, seconds),
+            ContextAction::TimeoutMember(_) => {}
             ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
@@ -3118,10 +3158,47 @@ mod tests {
 
         // Power checks: bob (below us) kickable; carol (equal) and the
         // owner are not.
-        assert_eq!(app.moderation_power(10, 2), (true, true));
-        assert_eq!(app.moderation_power(10, 3), (false, false));
-        assert_eq!(app.moderation_power(10, 5), (false, false));
-        assert_eq!(app.moderation_power(10, 9), (false, false));
+        assert_eq!(app.moderation_power(10, 2), (true, true, true));
+        assert_eq!(app.moderation_power(10, 3), (false, false, false));
+        assert_eq!(app.moderation_power(10, 5), (false, false, false));
+        assert_eq!(app.moderation_power(10, 9), (false, false, false));
+
+        // Timeout flow: pick a duration from the submenu, then remove it.
+        app.draw(&mut canvas);
+        let (_, bob_row) = app.hit.member_rows.iter().find(|(id, _)| *id == 2).cloned().expect("bob row");
+        let pick_label = |app: &mut crate::app::WcordApp, menu: &crate::app::ContextMenu, label: &str| {
+            let (_, row) = app
+                .hit
+                .context_rows
+                .iter()
+                .find(|(index, _)| menu.entries.get(*index).map(|e| e.label == label).unwrap_or(false))
+                .cloned()
+                .expect("menu row");
+            app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        };
+        app.on_right_click(glam::Vec2::new(bob_row.x + 10.0, bob_row.y + 10.0));
+        let menu = app.context_menu.clone().expect("member menu");
+        app.draw(&mut canvas);
+        pick_label(&mut app, &menu, "Timeout bob");
+        let durations = app.context_menu.clone().expect("duration menu");
+        let duration_labels: Vec<String> = durations.entries.iter().map(|e| e.label.clone()).collect();
+        assert!(duration_labels.iter().any(|l| l == "Timeout for 5 minutes"), "{duration_labels:?}");
+        app.draw(&mut canvas);
+        pick_label(&mut app, &durations, "Timeout for 5 minutes");
+        assert!(app.is_timed_out(10, 2), "bob is timed out");
+
+        app.on_right_click(glam::Vec2::new(bob_row.x + 10.0, bob_row.y + 10.0));
+        let menu = app.context_menu.clone().expect("member menu again");
+        app.draw(&mut canvas);
+        pick_label(&mut app, &menu, "Timeout bob");
+        let durations = app.context_menu.clone().expect("duration menu again");
+        assert!(
+            durations.entries.iter().any(|e| e.label == "Remove timeout"),
+            "timed-out member offers removal"
+        );
+        app.draw(&mut canvas);
+        pick_label(&mut app, &durations, "Remove timeout");
+        assert!(!app.is_timed_out(10, 2), "timeout removed");
 
         app.draw(&mut canvas);
         let (_, row) = app.hit.member_rows.iter().find(|(id, _)| *id == 2).cloned().expect("bob row");

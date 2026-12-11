@@ -5807,6 +5807,7 @@ fn context_icon(icon: ContextIcon) -> Option<char> {
         ContextIcon::MarkRead => ICON_CHECK,
         ContextIcon::Close => ICON_CLOSE,
         ContextIcon::Volume => ICON_VOLUME,
+        ContextIcon::Check => ICON_CHECK,
     })
 }
 

@@ -123,6 +123,7 @@ pub enum ContextIcon {
     MarkRead,
     Close,
     Volume,
+    Check,
 }
 
 /// One entry of a right-click menu.
@@ -167,6 +168,8 @@ pub enum ContextAction {
     UserVolume(Snowflake),
     KickMember(Snowflake),
     BanMember(Snowflake),
+    TimeoutMember(Snowflake),
+    TimeoutFor { user: Snowflake, seconds: u64 },
     ConfirmKick(Snowflake),
     ConfirmBan(Snowflake),
     CancelAction,
@@ -3012,17 +3015,19 @@ impl WcordApp {
         (can, highest)
     }
 
-    /// Whether we may kick/ban this member in the active guild:
+    /// Whether we may kick/ban/time out this member in a guild:
     /// permission bit held and their highest role below ours.
-    pub fn moderation_power(&self, guild_id: Snowflake, target: Snowflake) -> (bool, bool) {
-        use wcord_core::discord::model::{PERM_ADMINISTRATOR, PERM_BAN_MEMBERS, PERM_KICK_MEMBERS};
-        let Some(me) = &self.state.me else { return (false, false) };
+    pub fn moderation_power(&self, guild_id: Snowflake, target: Snowflake) -> (bool, bool, bool) {
+        use wcord_core::discord::model::{
+            PERM_ADMINISTRATOR, PERM_BAN_MEMBERS, PERM_KICK_MEMBERS, PERM_MUTE_MEMBERS,
+        };
+        let Some(me) = &self.state.me else { return (false, false, false) };
         if target == me.id {
-            return (false, false);
+            return (false, false, false);
         }
-        let Some(guild) = self.state.guilds.get(&guild_id) else { return (false, false) };
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return (false, false, false) };
         if guild.owner_id == Some(target) {
-            return (false, false);
+            return (false, false, false);
         }
         let target_highest = guild
             .members
@@ -3057,13 +3062,57 @@ impl WcordApp {
                 .unwrap_or(0)
         };
         if target_highest >= my_highest {
-            return (false, false);
+            return (false, false, false);
         }
         let (perms, _) = self.guild_perms(guild_id);
         (
             perms & (PERM_ADMINISTRATOR | PERM_KICK_MEMBERS) != 0,
             perms & (PERM_ADMINISTRATOR | PERM_BAN_MEMBERS) != 0,
+            perms & (PERM_ADMINISTRATOR | PERM_MUTE_MEMBERS) != 0,
         )
+    }
+
+    /// Whether this guild member is currently timed out.
+    pub fn is_timed_out(&self, guild_id: Snowflake, user_id: Snowflake) -> bool {
+        let Some(member) = self
+            .state
+            .guilds
+            .get(&guild_id)
+            .and_then(|g| g.members.iter().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(user_id)))
+        else {
+            return false;
+        };
+        member
+            .communication_disabled_until
+            .as_deref()
+            .map(|until| until > crate::widgets::now_iso().as_str())
+            .unwrap_or(false)
+    }
+
+    /// Time out a member for `seconds` (0 removes the timeout).
+    pub fn timeout_member(&mut self, user_id: Snowflake, seconds: u64) {
+        let Some(guild_id) = self.active_guild else { return };
+        let name = self.state.user_name(user_id);
+        let until = if seconds == 0 {
+            None
+        } else {
+            Some(crate::widgets::iso_after_secs(seconds))
+        };
+        self.request(
+            Pending::Server,
+            RestRequest::TimeoutMember { guild_id, user_id, until: until.clone() },
+        );
+        if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+            if let Some(member) = guild.members.iter_mut().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(user_id)) {
+                member.communication_disabled_until = until;
+            }
+        }
+        if seconds == 0 {
+            self.toast_text(format!("removed timeout from {name}"));
+        } else {
+            self.toast_text(format!("timed out {name}"));
+        }
+        self.dirty = true;
     }
 
     /// Kick a member from the active guild (optimistic local removal).
