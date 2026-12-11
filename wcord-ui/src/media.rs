@@ -57,7 +57,7 @@ impl MediaCache {
             entries: HashMap::new(),
             bytes: 0,
             // Decoded RGBA is the biggest heap user: keep it bounded.
-            max_bytes: 32 * 1024 * 1024,
+            max_bytes: 12 * 1024 * 1024,
             clock: 0,
             requested: HashSet::new(),
             failed: HashSet::new(),

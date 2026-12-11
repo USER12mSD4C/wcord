@@ -2884,7 +2884,7 @@ impl WcordApp {
                     if !editable {
                         let mut cache = self.plan_cache.borrow_mut();
                         // Bound the cache; layouts are cheap to rebuild.
-                        if cache.len() > 4096 {
+                        if cache.len() > 1024 {
                             cache.clear();
                         }
                         cache.insert(key, plan.clone());
