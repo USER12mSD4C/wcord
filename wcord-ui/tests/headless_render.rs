@@ -985,6 +985,50 @@ fn date_dividers_split_days() {
 }
 
 #[test]
+fn dm_rows_show_activity_group_size_and_call_state() {
+    use wcord_core::discord::model::Presence;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let dm: Channel = serde_json::from_value(serde_json::json!({
+        "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+    }))
+    .unwrap();
+    app.state.insert_channel(dm);
+    let group: Channel = serde_json::from_value(serde_json::json!({
+        "id": "31", "type": 3, "name": "squad",
+        "recipients": [
+            {"id": "2", "username": "bob"},
+            {"id": "3", "username": "carol"},
+            {"id": "4", "username": "dave"}
+        ]
+    }))
+    .unwrap();
+    app.state.insert_channel(group);
+    let presence: Presence = serde_json::from_value(serde_json::json!({
+        "user": {"id": "2", "username": "bob"},
+        "status": "online",
+        "activities": [{"name": "Rocket League", "type": 0}]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::PresenceUpdate { guild_id: None, presence });
+    app.active_channel = Some(30);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Rocket League"), "{text}");
+    assert!(text.contains("3 Members"), "{text}");
+
+    // While in the call, the DM row says so instead of the activity.
+    app.voice_channel = Some(30);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("In a call"), "{text}");
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

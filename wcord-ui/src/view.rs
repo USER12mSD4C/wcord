@@ -2018,11 +2018,12 @@ impl WcordApp {
                                 &name,
                                 14.0,
                                 color,
-                                false,
+                                unread > 0,
                                 row_width - 60.0 - indent,
                             );
                             if mentions > 0 {
-                                let badge = Rect::new(rect.right() - 28.0, y + 7.0, 20.0, 16.0);
+                                let badge_w = ((mentions.min(99).to_string().len() as f32) * 7.0 + 12.0).max(20.0);
+                                let badge = Rect::new(rect.right() - badge_w - 8.0, y + 7.0, badge_w, 16.0);
                                 paint.rounded(badge, 8.0, self.theme.danger);
                                 paint.centered_text(badge.x + badge.w / 2.0, badge.y + 2.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
                             } else if unread > 0 {
@@ -2193,7 +2194,32 @@ impl WcordApp {
                         paint.circle(Vec2::new(rect.x + 24.0, rect.y + 20.0), 14.0, avatar_color(id));
                         paint.centered_text(rect.x + 24.0, rect.y + 15.0, &initials, 11.0, [1.0; 4], false);
                     }
-                    paint.text_in(Rect::new(rect.x + 46.0, rect.y, row_width - 60.0, rect.h), &name, 14.0, color, false, row_width - 60.0);
+                    // Presence dot for 1:1 DMs, like Discord's list.
+                    if !is_group {
+                        if let Some(recipient) = self.state.channel(id).and_then(|c| c.recipients.first()) {
+                            let dot = Vec2::new(avatar_rect.right() - 1.0, avatar_rect.bottom() - 1.0);
+                            paint.circle(dot, 6.5, self.theme.background_secondary);
+                            paint.circle(dot, 4.5, dot_color(&self.theme, &self.state.status_of(recipient.id)));
+                        }
+                    }
+                    paint.text_in(Rect::new(rect.x + 46.0, rect.y - 4.0, row_width - 60.0, 24.0), &name, 14.0, color, unread > 0, row_width - 60.0);
+                    // Second line: group size, live call, or what the
+                    // other person is playing, as in real Discord.
+                    let subline: Option<(String, Color)> = if is_group {
+                        let n = self.state.channel(id).map(|c| c.recipients.len()).unwrap_or(0);
+                        Some((format!("{n} Members"), self.theme.text_muted))
+                    } else if self.voice_channel == Some(id) {
+                        Some(("In a call".into(), self.theme.success))
+                    } else {
+                        self.state
+                            .channel(id)
+                            .and_then(|c| c.recipients.first())
+                            .and_then(|u| self.state.activity_of(u.id))
+                            .map(|a| (a, self.theme.text_muted))
+                    };
+                    if let Some((sub, sub_color)) = subline {
+                        paint.text_clipped(rect.x + 46.0, rect.y + 20.0, &sub, 11.0, sub_color, false, row_width - 60.0);
+                    }
                     if unread > 0 && !selected {
                         paint.circle(Vec2::new(rect.right() - 14.0, rect.y + 20.0), 4.0, self.theme.text_bright);
                     }

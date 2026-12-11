@@ -351,6 +351,16 @@ impl ClientState {
 
     // -------------------------------------------------------------- members
 
+    /// First activity name a user is currently broadcasting, if any.
+    pub fn activity_of(&self, user_id: Snowflake) -> Option<String> {
+        self.presences
+            .values()
+            .find(|p| p.user.as_ref().map(|u| u.id) == Some(user_id))
+            .and_then(|p| p.activities.first())
+            .map(|a| a.name.clone())
+            .filter(|name| !name.is_empty())
+    }
+
     /// Best-known status for a user (first guild presence that has one).
     pub fn status_of(&self, user_id: Snowflake) -> String {
         self.presences
@@ -751,9 +761,11 @@ impl ClientState {
             GatewayEvent::PresenceUpdate { guild_id, presence } => {
                 if let Some(user) = &presence.user {
                     self.remember_user(user);
-                    if let Some(guild_id) = guild_id {
-                        self.presences.insert((*guild_id, user.id), presence.clone());
-                    }
+                    // Guild-less updates (DM partners, friends outside
+                    // shared servers) are keyed under guild 0; lookups
+                    // by user scan all keys.
+                    let key_guild = guild_id.unwrap_or(0);
+                    self.presences.insert((key_guild, user.id), presence.clone());
                 }
             }
             GatewayEvent::GuildMemberAdd { guild_id, member } => {
@@ -1000,6 +1012,21 @@ mod tests {
         assert_eq!(state.last_read(11), Some(20), "older acks never move it backwards");
         state.mark_read(11, Some(25));
         assert_eq!(state.last_read(11), Some(25));
+    }
+
+    #[test]
+    fn activity_of_reads_presences() {
+        let mut state = ClientState::new(100);
+        let presence: Presence = serde_json::from_value(json!({
+            "user": {"id": "5", "username": "alice"},
+            "status": "online",
+            "activities": [{"name": "Rocket League", "type": 0}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::PresenceUpdate { guild_id: None, presence });
+        assert_eq!(state.activity_of(5).as_deref(), Some("Rocket League"));
+        assert_eq!(state.activity_of(99), None);
+        assert_eq!(state.status_of(5), "online");
     }
 
     #[test]
