@@ -5002,30 +5002,73 @@ impl WcordApp {
             y += 18.0;
         }
 
-        // Role pills from the guild member.
+        // Role pills from the guild member. With Manage Roles (and
+        // looking at someone else) every assignable role is listed
+        // and clicking toggles it, like Discord's popout editor.
         if let (Some(member), Some(guild_id)) = (&profile.guild_member, self.active_guild) {
             if let Some(guild) = self.state.guilds.get(&guild_id) {
-                let mut roles: Vec<&wcord_core::discord::model::Role> = guild
-                    .roles
-                    .iter()
-                    .filter(|role| member.roles.contains(&role.id) && role.id != guild.id)
-                    .collect();
-                roles.sort_by_key(|role| std::cmp::Reverse(role.position));
-                let mut x = area.x + 16.0;
-                let mut drawn = false;
-                for role in roles.iter().take(6) {
-                    let w = text_width(&role.name, 10.0, false) + 14.0;
-                    if x + w > area.right() - 12.0 {
-                        break;
+                let (can_manage, limit) = self.role_management(guild_id);
+                let manageable = can_manage
+                    && self.state.me.as_ref().map(|me| me.id) != Some(user.id);
+                if manageable {
+                    let mut assignable: Vec<&wcord_core::discord::model::Role> = guild
+                        .roles
+                        .iter()
+                        .filter(|role| role.id != guild.id && !role.managed && role.position < limit)
+                        .collect();
+                    assignable.sort_by_key(|role| std::cmp::Reverse(role.position));
+                    let mut x = area.x + 16.0;
+                    let mut row_y = y;
+                    let mut rows = 0;
+                    for role in &assignable {
+                        let w = text_width(&role.name, 10.0, false) + 14.0;
+                        if x + w > area.right() - 12.0 {
+                            x = area.x + 16.0;
+                            row_y += 22.0;
+                            rows += 1;
+                            if rows > 2 {
+                                break;
+                            }
+                        }
+                        let assigned = member.roles.contains(&role.id);
+                        let pill = Rect::new(x, row_y, w, 18.0);
+                        let bg = if assigned {
+                            with_alpha(role_color(role.color), 0.35)
+                        } else {
+                            self.theme.background_tertiary
+                        };
+                        paint.rounded(pill, 9.0, if hovered(self.mouse, pill) { lighten(bg, 0.15) } else { bg });
+                        let text_color = if assigned { self.theme.text_normal } else { with_alpha(self.theme.text_muted, 0.75) };
+                        paint.text_in(pill, &role.name, 10.0, text_color, false, w);
+                        self.hit.profile_role_pills.push((role.id, pill));
+                        x += w + 6.0;
                     }
-                    let pill = Rect::new(x, y, w, 18.0);
-                    paint.rounded(pill, 9.0, with_alpha(role_color(role.color), 0.35));
-                    paint.text_in(pill, &role.name, 10.0, self.theme.text_normal, false, w);
-                    x += w + 6.0;
-                    drawn = true;
-                }
-                if drawn {
-                    y += 26.0;
+                    if !assignable.is_empty() {
+                        y = row_y + 26.0;
+                    }
+                } else {
+                    let mut roles: Vec<&wcord_core::discord::model::Role> = guild
+                        .roles
+                        .iter()
+                        .filter(|role| member.roles.contains(&role.id) && role.id != guild.id)
+                        .collect();
+                    roles.sort_by_key(|role| std::cmp::Reverse(role.position));
+                    let mut x = area.x + 16.0;
+                    let mut drawn = false;
+                    for role in roles.iter().take(6) {
+                        let w = text_width(&role.name, 10.0, false) + 14.0;
+                        if x + w > area.right() - 12.0 {
+                            break;
+                        }
+                        let pill = Rect::new(x, y, w, 18.0);
+                        paint.rounded(pill, 9.0, with_alpha(role_color(role.color), 0.35));
+                        paint.text_in(pill, &role.name, 10.0, self.theme.text_normal, false, w);
+                        x += w + 6.0;
+                        drawn = true;
+                    }
+                    if drawn {
+                        y += 26.0;
+                    }
                 }
             }
         }

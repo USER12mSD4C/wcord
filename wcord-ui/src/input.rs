@@ -1342,6 +1342,13 @@ impl WcordApp {
             self.composer_focused = false;
             return;
         }
+        if let Some((role_id, _)) = self.hit.profile_role_pills.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            if let Some(view) = &self.profile {
+                let user_id = view.user_id;
+                self.toggle_member_role(user_id, role_id);
+            }
+            return;
+        }
         if self.hit.profile_close.contains(position) {
             self.profile = None;
             self.dirty = true;
@@ -2839,6 +2846,85 @@ mod tests {
         assert_ne!(role.permissions & PERM_ADMINISTRATOR, 0);
         assert!(app.pending.values().any(|p| matches!(p, Pending::Server)));
         assert_eq!(app.server_settings.as_ref().and_then(|s| s.editing_role), None);
+    }
+
+    #[test]
+    fn profile_role_pills_toggle_assignment_for_managers() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User, UserProfile};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "9", "username": "me"})).unwrap());
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+            "members": [
+                {"user": {"id": "9", "username": "me"}, "roles": ["14"]},
+                {"user": {"id": "2", "username": "bob"}, "roles": ["13"]}
+            ],
+            "roles": [
+                {"id": "10", "name": "@everyone", "position": 0, "permissions": "1048576"},
+                {"id": "13", "name": "mods", "color": 3447003, "position": 3, "permissions": "0"},
+                {"id": "14", "name": "admins", "color": 16711680, "position": 10, "permissions": "8"},
+                {"id": "15", "name": "helpers", "color": 65280, "position": 2, "permissions": "0"},
+                {"id": "16", "name": "botrole", "color": 255, "position": 9, "permissions": "0", "managed": true}
+            ],
+            "owner_id": "9"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        let profile: UserProfile = serde_json::from_value(serde_json::json!({
+            "user": {"id": "2", "username": "bob"},
+            "user_profile": {},
+            "guild_member": {"user": {"id": "2", "username": "bob"}, "roles": ["13"], "joined_at": "2026-01-02T03:04:05+00:00"}
+        }))
+        .unwrap();
+        app.profile = Some(crate::app::ProfileView {
+            user_id: 2,
+            loading: false,
+            data: Some(profile),
+            ..Default::default()
+        });
+        app.draw(&mut canvas);
+        let pill_ids: Vec<u64> = app.hit.profile_role_pills.iter().map(|(id, _)| *id).collect();
+        assert!(pill_ids.contains(&13) && pill_ids.contains(&15), "assignable roles listed: {pill_ids:?}");
+        assert!(!pill_ids.contains(&16), "managed roles are not assignable");
+        assert!(!pill_ids.contains(&10), "@everyone is never assignable");
+
+        // Grant helpers (15), then revoke mods (13).
+        let (_, grant_rect) = app.hit.profile_role_pills.iter().find(|(id, _)| *id == 15).cloned().unwrap();
+        app.on_click(glam::Vec2::new(grant_rect.x + 8.0, grant_rect.y + 8.0));
+        let bob_roles: Vec<u64> = app
+            .state
+            .guilds
+            .get(&10)
+            .unwrap()
+            .members
+            .iter()
+            .find(|mem| mem.user.as_ref().map(|u| u.id) == Some(2))
+            .unwrap()
+            .roles
+            .clone();
+        assert!(bob_roles.contains(&15), "helpers granted optimistically: {bob_roles:?}");
+
+        app.draw(&mut canvas);
+        let (_, revoke_rect) = app.hit.profile_role_pills.iter().find(|(id, _)| *id == 13).cloned().unwrap();
+        app.on_click(glam::Vec2::new(revoke_rect.x + 8.0, revoke_rect.y + 8.0));
+        let bob_roles: Vec<u64> = app
+            .state
+            .guilds
+            .get(&10)
+            .unwrap()
+            .members
+            .iter()
+            .find(|mem| mem.user.as_ref().map(|u| u.id) == Some(2))
+            .unwrap()
+            .roles
+            .clone();
+        assert!(!bob_roles.contains(&13), "mods revoked: {bob_roles:?}");
     }
 
     #[test]

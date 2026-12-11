@@ -518,6 +518,8 @@ pub struct Hitboxes {
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_note_field: Rect,
+    /// Clickable role pills in the profile popout (role assignment).
+    pub profile_role_pills: Vec<(Snowflake, Rect)>,
     pub profile_message: Rect,
     pub add_server_button: Rect,
     pub add_server_panel: Rect,
@@ -2923,6 +2925,80 @@ impl WcordApp {
         });
         self.profile_scroll = 0.0;
         self.request(Pending::Profile { user_id }, RestRequest::FetchUserProfile { user_id });
+        self.dirty = true;
+    }
+
+    /// Whether we may assign roles in this guild, and the position of
+    /// our highest role (i32::MAX for administrators/owners).
+    pub fn role_management(&self, guild_id: Snowflake) -> (bool, i32) {
+        let Some(me) = &self.state.me else { return (false, 0) };
+        if self.state.guilds.get(&guild_id).map(|g| g.owner_id) == Some(Some(me.id)) {
+            return (true, i32::MAX);
+        }
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return (false, 0) };
+        let Some(member) = guild.members.iter().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(me.id)) else {
+            return (false, 0);
+        };
+        let mut perms: u64 = guild
+            .roles
+            .iter()
+            .find(|r| r.id == guild_id)
+            .map(|r| r.permissions)
+            .unwrap_or(0);
+        let mut highest = 0i32;
+        for role_id in &member.roles {
+            if let Some(role) = guild.roles.iter().find(|r| r.id == *role_id) {
+                perms |= role.permissions;
+                highest = highest.max(role.position);
+            }
+        }
+        let can = perms & wcord_core::discord::model::PERM_ADMINISTRATOR != 0
+            || perms & wcord_core::discord::model::PERM_MANAGE_ROLES != 0;
+        let limit = if perms & wcord_core::discord::model::PERM_ADMINISTRATOR != 0 {
+            i32::MAX
+        } else {
+            highest
+        };
+        (can, limit)
+    }
+
+    /// Grant or revoke one role on a guild member (profile popout).
+    pub fn toggle_member_role(&mut self, user_id: Snowflake, role_id: Snowflake) {
+        let Some(guild_id) = self.active_guild else { return };
+        let has = self
+            .state
+            .guilds
+            .get(&guild_id)
+            .and_then(|g| g.members.iter().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(user_id)))
+            .map(|mem| mem.roles.contains(&role_id))
+            .unwrap_or(false);
+        let request = if has {
+            RestRequest::RemoveMemberRole { guild_id, user_id, role_id }
+        } else {
+            RestRequest::AddMemberRole { guild_id, user_id, role_id }
+        };
+        self.request(Pending::Server, request);
+        if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+            if let Some(member) = guild.members.iter_mut().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(user_id)) {
+                if has {
+                    member.roles.retain(|r| *r != role_id);
+                } else {
+                    member.roles.push(role_id);
+                }
+            }
+        }
+        // The popout's cached guild_member copy must follow suit.
+        if let Some(view) = &mut self.profile {
+            if view.user_id == user_id {
+                if let Some(member) = &mut view.data.as_mut().and_then(|d| d.guild_member.as_mut()) {
+                    if has {
+                        member.roles.retain(|r| *r != role_id);
+                    } else if !member.roles.contains(&role_id) {
+                        member.roles.push(role_id);
+                    }
+                }
+            }
+        }
         self.dirty = true;
     }
 

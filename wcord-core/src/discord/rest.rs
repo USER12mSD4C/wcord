@@ -53,6 +53,10 @@ pub enum RestRequest {
     EditRole { guild_id: Snowflake, role_id: Snowflake, name: String, color: u32, permissions: u64, hoist: bool, mentionable: bool },
     /// Delete a role.
     DeleteRole { guild_id: Snowflake, role_id: Snowflake },
+    /// Grant a role to a guild member.
+    AddMemberRole { guild_id: Snowflake, user_id: Snowflake, role_id: Snowflake },
+    /// Remove a role from a guild member.
+    RemoveMemberRole { guild_id: Snowflake, user_id: Snowflake, role_id: Snowflake },
     /// Full profile of a user (bio, banner, mutual servers, guild member).
     FetchUserProfile { user_id: Snowflake },
     /// Save the private note about a user (profile popout).
@@ -192,7 +196,8 @@ impl RestRequest {
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
             RestRequest::EditRole { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
-            RestRequest::JoinThread { .. } => "PUT",
+            RestRequest::JoinThread { .. } | RestRequest::AddMemberRole { .. } => "PUT",
+            RestRequest::RemoveMemberRole { .. } => "DELETE",
             RestRequest::SearchGifs { .. }
             | RestRequest::FetchRelationships
             | RestRequest::FetchUserProfile { .. }
@@ -280,6 +285,9 @@ impl RestRequest {
             RestRequest::EditRole { guild_id, role_id, .. } | RestRequest::DeleteRole { guild_id, role_id } => {
                 format!("{api_base}/guilds/{guild_id}/roles/{role_id}")
             }
+            RestRequest::AddMemberRole { guild_id, user_id, role_id } | RestRequest::RemoveMemberRole { guild_id, user_id, role_id } => {
+                format!("{api_base}/guilds/{guild_id}/members/{user_id}/roles/{role_id}")
+            }
             RestRequest::ResolveInvite { code } => format!(
                 "{api_base}/invites/{}?with_counts=true&with_expiration=true",
                 percent_encode(code)
@@ -353,6 +361,9 @@ impl RestRequest {
             RestRequest::CreateRole { guild_id, .. } => format!("POST /guilds/{guild_id}/roles"),
             RestRequest::EditRole { guild_id, role_id, .. } | RestRequest::DeleteRole { guild_id, role_id } => {
                 format!("{} /guilds/{guild_id}/roles/{role_id}", self.method())
+            }
+            RestRequest::AddMemberRole { guild_id, user_id, role_id } | RestRequest::RemoveMemberRole { guild_id, user_id, role_id } => {
+                format!("{} /guilds/{guild_id}/members/{user_id}/roles/{role_id}", self.method())
             }
             RestRequest::JoinThread { thread_id } => {
                 format!("PUT /channels/{thread_id}/thread-members")
@@ -656,7 +667,9 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         | RestRequest::EditChannel { .. }
         | RestRequest::CreateRole { .. }
         | RestRequest::EditRole { .. }
-        | RestRequest::DeleteRole { .. } => RestOutcome::Done,
+        | RestRequest::DeleteRole { .. }
+        | RestRequest::AddMemberRole { .. }
+        | RestRequest::RemoveMemberRole { .. } => RestOutcome::Done,
         RestRequest::FetchRelationships => match serde_json::from_value::<Vec<Relationship>>(value) {
             Ok(relationships) => RestOutcome::Relationships(relationships),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad relationships payload: {e}"), retry_after: None },
@@ -754,7 +767,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -1081,6 +1094,12 @@ mod tests {
         let delete_role = RestRequest::DeleteRole { guild_id: 10, role_id: 13 };
         assert_eq!(delete_role.method(), "DELETE");
         assert_eq!(delete_role.path("https://x/api"), "https://x/api/guilds/10/roles/13");
+        let grant = RestRequest::AddMemberRole { guild_id: 10, user_id: 2, role_id: 13 };
+        assert_eq!(grant.method(), "PUT");
+        assert_eq!(grant.path("https://x/api"), "https://x/api/guilds/10/members/2/roles/13");
+        let revoke = RestRequest::RemoveMemberRole { guild_id: 10, user_id: 2, role_id: 13 };
+        assert_eq!(revoke.method(), "DELETE");
+        assert_eq!(revoke.path("https://x/api"), "https://x/api/guilds/10/members/2/roles/13");
 
         let join = RestRequest::JoinThread { thread_id: 21 };
         assert_eq!(join.method(), "PUT");
