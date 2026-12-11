@@ -1740,7 +1740,10 @@ mod tests {
         let guild: Guild = serde_json::from_value(serde_json::json!({
             "id": "10",
             "name": "Guild",
-            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+                {"id": "14", "type": 0, "name": "random", "guild_id": "10", "position": 1}
+            ],
             "members": [{"user": {"id": "1", "username": "alice"}}],
             "stickers": [{"id": "40", "name": "wave", "format_type": 1, "available": true}],
             "roles": []
@@ -1852,6 +1855,25 @@ mod tests {
                 "settings tab is missing a device row"
             );
         }
+    }
+
+    #[test]
+    fn drafts_stay_with_their_channel() {
+        let mut app = chat_app();
+        app.select_channel(11);
+        app.composer.set("draft in general");
+        app.select_channel(14);
+        assert_eq!(app.composer.text, "", "the other channel starts empty");
+        app.composer.set("draft in random");
+        app.select_channel(11);
+        assert_eq!(app.composer.text, "draft in general");
+        app.select_channel(14);
+        assert_eq!(app.composer.text, "draft in random");
+        // Sending clears only the active channel's draft.
+        app.select_channel(11);
+        app.composer.clear();
+        app.select_channel(14);
+        assert_eq!(app.composer.text, "draft in random");
     }
 
     #[test]

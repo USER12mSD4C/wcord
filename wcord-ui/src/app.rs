@@ -88,6 +88,24 @@ pub struct EditTarget {
     pub message_id: Snowflake,
 }
 
+/// What was being written in a channel when the user switched away.
+#[derive(Debug, Clone, Default)]
+pub struct Draft {
+    pub text: crate::widgets::TextInput,
+    pub reply: Option<ReplyTarget>,
+    pub editing: Option<EditTarget>,
+    pub attachments: Vec<std::path::PathBuf>,
+}
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        self.text.text.is_empty()
+            && self.reply.is_none()
+            && self.editing.is_none()
+            && self.attachments.is_empty()
+    }
+}
+
 /// Icon shown next to a context menu entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextIcon {
@@ -557,6 +575,8 @@ pub struct WcordApp {
     pub quick: crate::widgets::TextInput,
     pub quick_results: Vec<(Snowflake, String)>,
     pub quick_selected: usize,
+    /// Unfinished composer content per channel.
+    pub drafts: std::collections::HashMap<Snowflake, Draft>,
     /// Channel categories collapsed in the sidebar.
     pub collapsed_categories: std::collections::HashSet<Snowflake>,
     /// Users currently speaking, with the time of their last speaking event.
@@ -729,6 +749,7 @@ impl WcordApp {
             quick_results: Vec::new(),
             quick_selected: 0,
             collapsed_categories,
+            drafts: std::collections::HashMap::new(),
             speaking: std::collections::HashMap::new(),
             mention_open: false,
             mention_results: Vec::new(),
@@ -1648,6 +1669,11 @@ impl WcordApp {
     pub fn select_channel(&mut self, channel_id: Snowflake) {
         log::debug!("select_channel {channel_id}");
         self.friends_open = false;
+        // Park what was being written in the old channel and pick the new
+        // channel's draft back up, like Discord does.
+        if let Some(previous) = self.active_channel.filter(|previous| *previous != channel_id) {
+            self.save_draft(previous);
+        }
         if self.pinned_channel != Some(channel_id) {
             self.pins_open = false;
             self.pinned_channel = None;
@@ -1660,6 +1686,12 @@ impl WcordApp {
         self.composer_focused = true;
         self.reply_to = None;
         self.editing = None;
+        if let Some(draft) = self.drafts.remove(&channel_id) {
+            self.composer = draft.text;
+            self.reply_to = draft.reply;
+            self.editing = draft.editing;
+            self.attachments = draft.attachments;
+        }
         if let Some(channel) = self.state.channel(channel_id) {
             if let Some(guild_id) = channel.guild_id {
                 self.active_guild = Some(guild_id);
@@ -2245,6 +2277,21 @@ impl WcordApp {
         self.config.collapsed_categories = self.collapsed_categories.iter().copied().collect();
         self.save_config();
         self.dirty = true;
+    }
+
+    /// Keep the composer's content for `channel` while another channel opens.
+    fn save_draft(&mut self, channel: Snowflake) {
+        let draft = Draft {
+            text: std::mem::take(&mut self.composer),
+            reply: self.reply_to.take(),
+            editing: self.editing.take(),
+            attachments: std::mem::take(&mut self.attachments),
+        };
+        if draft.is_empty() {
+            self.drafts.remove(&channel);
+        } else {
+            self.drafts.insert(channel, draft);
+        }
     }
 
     /// Show or hide the sticker picker above the composer.
