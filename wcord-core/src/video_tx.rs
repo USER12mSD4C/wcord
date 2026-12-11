@@ -168,6 +168,23 @@ impl Drop for H264Encoder {
     }
 }
 
+/// ffmpeg input arguments capturing a V4L2 camera device.
+pub fn v4l2_input(device: &str, size: (u32, u32), fps: u32) -> Vec<String> {
+    [
+        "-f",
+        "v4l2",
+        "-video_size",
+        &format!("{}x{}", size.0, size.1),
+        "-framerate",
+        &fps.to_string(),
+        "-i",
+        device,
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect()
+}
+
 /// ffmpeg input arguments capturing an X11 screen region.
 pub fn x11_input(display: &str, offset: (i32, i32), size: (u32, u32), fps: u32) -> Vec<String> {
     [
@@ -216,6 +233,15 @@ mod tests {
         assert_eq!(args[0..2], ["-f".to_string(), "x11grab".to_string()]);
         assert!(args.contains(&"1280x720".to_string()));
         assert!(args.contains(&":1+0,0".to_string()));
+        assert!(args.contains(&"30".to_string()));
+    }
+
+    #[test]
+    fn v4l2_input_has_capture_arguments() {
+        let args = v4l2_input("/dev/video2", (1280, 720), 30);
+        assert_eq!(args[0..2], ["-f".to_string(), "v4l2".to_string()]);
+        assert!(args.contains(&"1280x720".to_string()));
+        assert_eq!(args[args.len() - 1], "/dev/video2");
         assert!(args.contains(&"30".to_string()));
     }
 

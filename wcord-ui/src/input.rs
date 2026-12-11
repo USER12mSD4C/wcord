@@ -1083,6 +1083,10 @@ impl WcordApp {
             self.toggle_mute();
             return;
         }
+        if self.hit.stage_camera.w > 0.0 && self.hit.stage_camera.contains(position) {
+            self.toggle_camera();
+            return;
+        }
         if self.hit.voice_deaf.contains(position) {
             self.toggle_deafen();
             return;
@@ -2119,6 +2123,42 @@ mod tests {
         app.on_click(glam::Vec2::new(bar.x + bar.w / 2.0, bar.y + bar.h / 2.0));
         assert!(!app.unread_anchor.contains_key(&11), "anchor cleared");
         assert_eq!(app.scroll.get(&11), Some(&0.0), "jumped to the newest message");
+    }
+
+    #[test]
+    fn call_stage_camera_button_toggles_the_camera() {
+        use wcord_core::discord::model::{Call, Channel, User};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "9", "username": "me"})).unwrap());
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        app.active_guild = None;
+        app.active_channel = Some(30);
+        app.call = Some(
+            serde_json::from_value::<Call>(serde_json::json!({
+                "channel_id": "30",
+                "voice_states": [{"user": {"id": "2", "username": "bob"}, "session_id": "s"}]
+            }))
+            .unwrap(),
+        );
+        app.cameras = vec!["/dev/video0".into()];
+        app.accept_call();
+        app.voice_connected = true;
+        app.draw(&mut canvas);
+
+        let cam = app.hit.stage_camera;
+        assert!(cam.w > 0.0, "stage camera button is drawn");
+        app.on_click(glam::Vec2::new(cam.x + cam.w / 2.0, cam.y + cam.h / 2.0));
+        assert!(app.camera_on, "camera button starts publishing");
+        // Publishing the camera clears any screen-share state.
+        assert!(!app.screen_sharing);
+        app.on_click(glam::Vec2::new(cam.x + cam.w / 2.0, cam.y + cam.h / 2.0));
+        assert!(!app.camera_on, "camera button stops publishing");
     }
 
     #[test]

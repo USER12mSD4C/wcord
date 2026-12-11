@@ -27,7 +27,7 @@ use tungstenite::stream::MaybeTlsStream;
 use crate::rtp_video::H264Payloader;
 use crate::video_rx::{VideoCodec, VideoReceiver};
 use crate::pipewire::{Pipewire, StreamDirection, VideoFormat};
-use crate::video_tx::{x11_input, H264Encoder};
+use crate::video_tx::{v4l2_input, x11_input, H264Encoder};
 use std::io::Write;
 use davey::{Codec, DaveSession, MediaType, ProposalsOperationType};
 
@@ -71,7 +71,9 @@ pub enum VoiceCommand {
     StartScreenShare { x: i32, y: i32, width: u32, height: u32, fps: u32 },
     /// Start sharing through the desktop portal's screen picker (PipeWire).
     StartScreenSharePortal { fps: u32 },
-    /// Stop sharing the screen.
+    /// Publish a V4L2 camera as the video track (replaces any share).
+    StartCamera { device: String, fps: u32 },
+    /// Stop sharing the screen (or the camera: one publish slot).
     StopScreenShare,
     /// Mute or unmute the microphone.
     SetMute { muted: bool },
@@ -259,7 +261,7 @@ fn voice_session(
         }
 
         // The portal picker may have finished (or been cancelled).
-        let mut pending_encoder: Option<(H264Encoder, u32, u32, u32)> = None;
+        let mut pending_encoder: Option<(H264Encoder, u32, u32, u32, &'static str)> = None;
         if let Some(receiver) = portal_request.take() {
             match receiver.try_recv() {
                 Ok(Ok(cast)) => {
@@ -269,7 +271,7 @@ fn voice_session(
                         cast.node_id
                     );
                     match pipewire_encoder(cast, portal_fps) {
-                        Ok(encoder) => pending_encoder = Some((encoder, width, height, portal_fps)),
+                        Ok(encoder) => pending_encoder = Some((encoder, width, height, portal_fps, "screen")),
                         Err(error) => {
                             debug!("voice: screen share: {error}");
                             emit(VoiceEvent::Error(format!("screen share: {error}")));
@@ -304,7 +306,7 @@ fn voice_session(
                         if udp.is_some() && server_addr.is_some() && secret_key.is_some() {
                             let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
                             match H264Encoder::spawn(&x11_input(&display, (x, y), (width, height), fps), fps) {
-                                Ok(encoder) => pending_encoder = Some((encoder, width, height, fps)),
+                                Ok(encoder) => pending_encoder = Some((encoder, width, height, fps, "screen")),
                                 Err(error) => {
                                     debug!("voice: screen share: {error}");
                                     emit(VoiceEvent::Error(format!("screen share: {error}")));
@@ -326,6 +328,21 @@ fn voice_session(
                         portal_fps = fps;
                     }
                 }
+                Ok(VoiceCommand::StartCamera { device, fps }) => {
+                    // One publish slot: a camera replaces a screen share.
+                    screen_share = None;
+                    if udp.is_some() && server_addr.is_some() && secret_key.is_some() {
+                        match H264Encoder::spawn(&v4l2_input(&device, (1280, 720), fps), fps) {
+                            Ok(encoder) => pending_encoder = Some((encoder, 1280, 720, fps, "video")),
+                            Err(error) => {
+                                debug!("voice: camera: {error}");
+                                emit(VoiceEvent::Error(format!("camera: {error}")));
+                            }
+                        }
+                    } else {
+                        emit(VoiceEvent::Error("camera: voice connection is not ready".into()));
+                    }
+                }
                 Ok(VoiceCommand::StopScreenShare) => screen_share = None,
                 Ok(VoiceCommand::Connect { .. }) | Ok(VoiceCommand::StreamConnect { .. }) => {}
                 Err(TryRecvError::Empty) => break,
@@ -334,7 +351,7 @@ fn voice_session(
         }
 
         // Announce and start sending any freshly created encoder.
-        if let Some((encoder, width, height, fps)) = pending_encoder {
+        if let Some((encoder, width, height, fps, stream_type)) = pending_encoder {
             if screen_share.is_none() {
                 if let (Some(socket_udp), Some(server), Some(key)) =
                     (udp.as_ref(), server_addr, secret_key)
@@ -351,7 +368,7 @@ fn voice_session(
                                     "video_ssrc": video_ssrc,
                                     "rtx_ssrc": rtx_ssrc,
                                     "streams": [{
-                                        "type": "screen",
+                                        "type": stream_type,
                                         "rid": "100",
                                         "ssrc": video_ssrc,
                                         "rtx_ssrc": rtx_ssrc,

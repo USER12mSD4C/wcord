@@ -460,6 +460,7 @@ pub struct Hitboxes {
     /// voice panel has its own rects for the same actions).
     pub stage_mute: Rect,
     pub stage_screen: Rect,
+    pub stage_camera: Rect,
     /// "Join voice" button shown when viewing a voice channel we are
     /// not connected to.
     pub voice_join: Rect,
@@ -579,6 +580,9 @@ pub struct WcordApp {
     pub self_deaf: bool,
     /// Whether the current voice connection is sharing the screen.
     pub screen_sharing: bool,
+    /// Whether the local camera is being published (one publish slot
+    /// shared with screen sharing).
+    pub camera_on: bool,
     /// Sources offered by the screen-share chooser while it is open.
     pub screen_picker: Option<Vec<crate::screen_pick::ScreenSource>>,
     /// The open right-click menu, if any.
@@ -760,6 +764,7 @@ impl WcordApp {
             self_mute: false,
             self_deaf: false,
             screen_sharing: false,
+            camera_on: false,
             screen_picker: None,
             context_menu: None,
             server_settings: None,
@@ -2847,9 +2852,37 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Publish or stop the local camera. Starting it replaces any
+    /// screen share (one video publish slot in our voice worker).
+    pub fn toggle_camera(&mut self) {
+        if self.camera_on {
+            self.camera_on = false;
+            self.network.stop_screen_share();
+            self.status_line = "camera off".into();
+        } else {
+            if self.cameras.is_empty() {
+                self.refresh_devices();
+            }
+            let device = self.config.camera.clone().or_else(|| self.cameras.first().cloned());
+            match device {
+                Some(device) => {
+                    self.camera_on = true;
+                    self.screen_sharing = false;
+                    self.network.start_camera(device, 30);
+                    self.status_line = "camera starting...".into();
+                }
+                None => {
+                    self.toast_text("no camera found");
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Share through the desktop portal's system screen picker (PipeWire).
     pub fn start_portal_screen_share(&mut self) {
         self.screen_picker = None;
+        self.camera_on = false;
         self.screen_sharing = true;
         self.network.start_screen_share_portal(30);
         self.status_line = "choose a screen in the system dialog".into();
@@ -2859,6 +2892,7 @@ impl WcordApp {
     /// Start sharing one capture rectangle (or the whole viewport).
     pub fn start_screen_share(&mut self, source: Option<crate::screen_pick::ScreenSource>) {
         self.screen_picker = None;
+        self.camera_on = false;
         self.screen_sharing = true;
         let (x, y, width, height) = match source {
             Some(source) => (

@@ -3389,6 +3389,14 @@ impl WcordApp {
                             12.0,
                             [1.0; 4],
                         );
+                    } else if self.camera_on
+                        && self.state.me.as_ref().map(|me| me.id) == Some(*user_id)
+                    {
+                        // Own tile while publishing the camera (no local
+                        // preview yet): mark it so the state is visible.
+                        let badge = Vec2::new(rect.right() - 7.0, rect.bottom() - 7.0);
+                        paint.circle(badge, 10.0, self.theme.success);
+                        icon(paint, Rect::new(badge.x - 8.0, badge.y - 8.0, 16.0, 16.0), ICON_VIDEOCAM, 12.0, [1.0; 4]);
                     }
                 }
             }
@@ -3397,10 +3405,11 @@ impl WcordApp {
         // Centered control bar: mic, screen share, then the wide
         // red hangup button standing apart, like real Discord.
         let btn_h = 40.0;
-        let group_w = 48.0 + 8.0 + 48.0 + 14.0 + 68.0;
+        let group_w = 48.0 + 8.0 + 48.0 + 8.0 + 48.0 + 14.0 + 68.0;
         let gx = panel.x + (panel.w - group_w) / 2.0;
         let mic = Rect::new(gx, controls_y, 48.0, btn_h);
-        let share = Rect::new(mic.right() + 8.0, controls_y, 48.0, btn_h);
+        let camera = Rect::new(mic.right() + 8.0, controls_y, 48.0, btn_h);
+        let share = Rect::new(camera.right() + 8.0, controls_y, 48.0, btn_h);
         let hangup = Rect::new(share.right() + 14.0, controls_y, 68.0, btn_h);
         let ctrl_bg = with_alpha(self.theme.background_hover, 0.55);
         paint.rounded(mic, 8.0, if self.self_mute { self.theme.danger } else { ctrl_bg });
@@ -3409,6 +3418,18 @@ impl WcordApp {
         }
         icon(paint, mic, if self.self_mute { ICON_MIC_OFF } else { ICON_MIC }, 18.0, [1.0; 4]);
         self.hit.stage_mute = mic;
+        paint.rounded(camera, 8.0, if self.camera_on { with_alpha(self.theme.success, 0.85) } else { ctrl_bg });
+        if hovered(mouse, camera) && !self.camera_on {
+            paint.rounded(camera, 8.0, self.theme.background_hover);
+        }
+        icon(
+            paint,
+            camera,
+            if self.camera_on { ICON_VIDEOCAM } else { ICON_VIDEOCAM_OFF },
+            18.0,
+            if self.camera_on { [1.0; 4] } else { self.theme.text_muted },
+        );
+        self.hit.stage_camera = camera;
         paint.rounded(share, 8.0, if self.screen_sharing { with_alpha(self.theme.success, 0.85) } else { ctrl_bg });
         if hovered(mouse, share) && !self.screen_sharing {
             paint.rounded(share, 8.0, self.theme.background_hover);
@@ -4962,6 +4983,8 @@ const ICON_COPY: char = '\u{e14d}';
 const ICON_MENTION: char = '\u{e935}';
 const ICON_PIN: char = '\u{f10d}';
 const ICON_STICKER: char = '\u{e707}';
+const ICON_VIDEOCAM: char = '\u{e04b}';
+const ICON_VIDEOCAM_OFF: char = '\u{e04c}';
 const ICON_SEARCH: char = '\u{e8b6}';
 
 /// The glyph for a context menu entry.
@@ -5035,7 +5058,7 @@ mod tests {
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
             ICON_REPLY, ICON_CHECK, ICON_CLOSE, ICON_PIN, ICON_COPY, ICON_MENTION,
-            ICON_STICKER, ICON_SEARCH,
+            ICON_STICKER, ICON_SEARCH, ICON_VIDEOCAM, ICON_VIDEOCAM_OFF,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

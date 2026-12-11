@@ -238,6 +238,11 @@ impl Network {
         let _ = self.voice_tx.send(VoiceCommand::StopScreenShare);
     }
 
+    /// Publish a V4L2 camera as the video track (replaces any share).
+    pub fn start_camera(&self, device: String, fps: u32) {
+        let _ = self.voice_tx.send(VoiceCommand::StartCamera { device, fps });
+    }
+
     /// Watch a Go Live stream (gateway op 20).
     pub fn stream_watch(&self, stream_key: String) {
         let _ = self.gateway_tx.send(GatewayCommand::StreamWatch { stream_key });
