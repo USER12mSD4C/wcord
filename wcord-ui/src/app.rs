@@ -486,6 +486,8 @@ pub struct Hitboxes {
     pub header_search: Rect,
     pub settings_buttons: Vec<Rect>,
     pub jump_bottom: Rect,
+    /// "Mark As Read" button on the new-messages bar.
+    pub mark_read_bar: Rect,
     pub messages_area: Rect,
     pub members_area: Rect,
     pub sidebar_area: Rect,
@@ -592,6 +594,10 @@ pub struct WcordApp {
     pub collapsed_categories: std::collections::HashSet<Snowflake>,
     /// Users currently speaking, with the time of their last speaking event.
     pub speaking: std::collections::HashMap<Snowflake, Instant>,
+    /// Per channel: (last-read message when the channel was opened,
+    /// newest message at that moment). Drives the "N new messages
+    /// since HH:MM" bar while the reader is scrolled up.
+    pub unread_anchor: std::collections::HashMap<Snowflake, (Snowflake, Snowflake)>,
     /// @-mention suggestions above the composer.
     pub mention_open: bool,
     pub mention_results: Vec<(Snowflake, String)>,
@@ -762,6 +768,7 @@ impl WcordApp {
             collapsed_categories,
             drafts: std::collections::HashMap::new(),
             speaking: std::collections::HashMap::new(),
+            unread_anchor: std::collections::HashMap::new(),
             mention_open: false,
             mention_results: Vec::new(),
             mention_selected: 0,
@@ -1727,6 +1734,16 @@ impl WcordApp {
         self.member_scroll = 0.0;
         let text_like = self.state.channel(channel_id).map(|c| c.is_text_like()).unwrap_or(false);
         if text_like {
+            // Snapshot the unread span before we mark everything read,
+            // so the new-messages bar can refer back to it.
+            match (self.state.last_read(channel_id), self.state.last_message_id(channel_id)) {
+                (Some(read), Some(last)) if read < last => {
+                    self.unread_anchor.insert(channel_id, (read, last));
+                }
+                _ => {
+                    self.unread_anchor.remove(&channel_id);
+                }
+            }
             if let Some(last) = self.state.last_message_id(channel_id) {
                 self.mark_read(channel_id, last);
             }
@@ -1854,7 +1871,7 @@ impl WcordApp {
             .spawn();
     }
 
-    fn mark_read(&mut self, channel_id: Snowflake, message_id: Snowflake) {        self.state.mark_read(channel_id, Some(message_id));
+    pub fn mark_read(&mut self, channel_id: Snowflake, message_id: Snowflake) {        self.state.mark_read(channel_id, Some(message_id));
         let now = Instant::now();
         let throttle = self.last_ack_sent.map(|t| now.duration_since(t) < Duration::from_secs(2)).unwrap_or(false);
         if !throttle {

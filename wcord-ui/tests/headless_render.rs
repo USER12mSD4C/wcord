@@ -898,6 +898,43 @@ fn guild_voice_view_shows_stage_when_connected_and_join_when_not() {
 }
 
 #[test]
+fn new_messages_bar_appears_when_scrolled_up_past_unread() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    // Twenty messages, 20..=39; the account read up to 24.
+    for id in 21..40u64 {
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": id.to_string(),
+            "channel_id": "11",
+            "content": format!("message {id}"),
+            "author": {"id": "1", "username": "alice"},
+            "timestamp": "2026-12-08T15:51:20.123000+00:00"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+    }
+    app.state.mark_read(11, Some(24));
+    app.select_channel(11);
+    assert_eq!(app.unread_anchor.get(&11), Some(&(24, 39)), "select snapshots the unread span");
+
+    // At the bottom the bar is hidden.
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(!all_text(&canvas).contains("new messages"), "{}", all_text(&canvas));
+    assert_eq!(app.hit.mark_read_bar.w, 0.0);
+
+    // Scrolled up: the bar shows the unread count and first-unread time.
+    app.scroll.insert(11, 100_000.0);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("10+ new messages since 15:51"), "{text}");
+    assert!(text.contains("Mark As Read"), "{text}");
+    assert!(app.hit.mark_read_bar.w > 0.0);
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

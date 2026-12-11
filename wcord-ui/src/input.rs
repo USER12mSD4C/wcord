@@ -1135,6 +1135,16 @@ impl WcordApp {
             }
             return;
         }
+        if self.hit.mark_read_bar.w > 0.0 && self.hit.mark_read_bar.contains(position) {
+            if let Some(channel) = self.active_channel {
+                self.unread_anchor.remove(&channel);
+                self.scroll.insert(channel, 0.0);
+                if let Some(last) = self.state.last_message_id(channel) {
+                    self.mark_read(channel, last);
+                }
+            }
+            return;
+        }
         if let Some((channel, message, emoji, me, _)) = self
             .hit
             .reaction_buttons
@@ -2074,6 +2084,37 @@ mod tests {
         assert!(join.w > 0.0, "join button is drawn when not connected");
         app.on_click(glam::Vec2::new(join.x + join.w / 2.0, join.y + join.h / 2.0));
         assert_eq!(app.voice_channel, Some(15));
+    }
+
+    #[test]
+    fn mark_as_read_bar_jumps_to_bottom_and_clears_the_anchor() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Message;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        for id in 21..40u64 {
+            let message: Message = serde_json::from_value(serde_json::json!({
+                "id": id.to_string(),
+                "channel_id": "11",
+                "content": format!("message {id}"),
+                "author": {"id": "1", "username": "alice"},
+                "timestamp": "2026-12-08T15:51:20.123000+00:00"
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        }
+        app.state.mark_read(11, Some(24));
+        app.select_channel(11);
+        assert!(app.unread_anchor.contains_key(&11));
+
+        app.scroll.insert(11, 100_000.0);
+        app.draw(&mut canvas);
+        let bar = app.hit.mark_read_bar;
+        assert!(bar.w > 0.0, "bar button is drawn while scrolled up");
+        app.on_click(glam::Vec2::new(bar.x + bar.w / 2.0, bar.y + bar.h / 2.0));
+        assert!(!app.unread_anchor.contains_key(&11), "anchor cleared");
+        assert_eq!(app.scroll.get(&11), Some(&0.0), "jumped to the newest message");
     }
 
     #[test]

@@ -307,6 +307,11 @@ impl ClientState {
         self.unread.get(&channel_id).copied().unwrap_or(0)
     }
 
+    /// Newest message the account has read in this channel, if known.
+    pub fn last_read(&self, channel_id: Snowflake) -> Option<Snowflake> {
+        self.last_read.get(&channel_id).copied()
+    }
+
     pub fn mentions(&self, channel_id: Snowflake) -> u32 {
         self.mentions.get(&channel_id).copied().unwrap_or(0)
     }
@@ -976,6 +981,25 @@ mod tests {
         assert_eq!(state.guild_order, vec![10]);
         assert_eq!(state.guilds.get(&10).unwrap().name, "Test Guild");
         assert!(state.channel(11).is_some());
+    }
+
+    #[test]
+    fn last_read_tracks_ready_and_acks() {
+        let mut state = ClientState::new(100);
+        let ready: Ready = serde_json::from_value(json!({
+            "user": {"id": "1", "username": "me"},
+            "session_id": "s",
+            "private_channels": [],
+            "read_state": [{"id": "11", "last_message_id": "20", "mention_count": 0}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::Ready(Box::new(ready)));
+        assert_eq!(state.last_read(11), Some(20));
+        assert_eq!(state.last_read(99), None);
+        state.mark_read(11, Some(15));
+        assert_eq!(state.last_read(11), Some(20), "older acks never move it backwards");
+        state.mark_read(11, Some(25));
+        assert_eq!(state.last_read(11), Some(25));
     }
 
     #[test]

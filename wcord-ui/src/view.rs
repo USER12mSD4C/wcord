@@ -3318,6 +3318,46 @@ impl WcordApp {
         self.scroll.insert(channel_id, scroll);
         let top_offset = (total - area.h).max(0.0) - scroll;
 
+        // "N new messages since HH:MM" bar, shown while scrolled up in a
+        // channel that had unread messages when it was opened.
+        if scroll > 1.0 {
+            if let Some((read_id, last_id)) = self.unread_anchor.get(&channel_id).copied() {
+                let mut count = 0u32;
+                let mut first_time = String::new();
+                for message in self.state.messages(channel_id) {
+                    if message.id > read_id && message.id <= last_id {
+                        count += 1;
+                        if first_time.is_empty() {
+                            first_time = message_time(&message.timestamp);
+                        }
+                    }
+                }
+                if count > 0 {
+                    let bar = Rect::new(area.x + 8.0, area.y + 8.0, area.w - 16.0, 28.0);
+                    paint.rounded(bar, 6.0, [0.10, 0.62, 0.95, 1.0]);
+                    let label = if count >= 10 {
+                        format!("10+ new messages since {first_time}")
+                    } else if count == 1 {
+                        format!("1 new message since {first_time}")
+                    } else {
+                        format!("{count} new messages since {first_time}")
+                    };
+                    paint.text_in(
+                        Rect::new(bar.x + 12.0, bar.y, (bar.w - 150.0).max(40.0), bar.h),
+                        &label,
+                        12.0,
+                        [1.0; 4],
+                        true,
+                        (bar.w - 150.0).max(40.0),
+                    );
+                    let w = text_width("Mark As Read", 12.0, true);
+                    let btn = Rect::new(bar.right() - w - 12.0, bar.y, w + 12.0, bar.h);
+                    paint.text_in(btn, "Mark As Read", 12.0, [1.0; 4], true, w + 12.0);
+                    self.hit.mark_read_bar = btn;
+                }
+            }
+        }
+
         if plans.is_empty() {
             let text = if self.state.channel(channel_id).is_some() {
                 "No messages yet - say hi!"
