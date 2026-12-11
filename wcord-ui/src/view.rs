@@ -362,6 +362,12 @@ pub struct MsgPlan {
     reaction_rows: Vec<Vec<Reaction>>,
     embeds: Vec<EmbedPlan>,
     highlight: Option<Color>,
+    /// Display tokens ("@alice", "#general", ...) of the content's
+    /// mentions, colored like Discord at draw time.
+    mentions: Vec<String>,
+    /// Subset of `mentions` that mention the account itself; drawn
+    /// with the highlighted pill background.
+    self_mentions: Vec<String>,
     height: f32,
     y: f32,
 }
@@ -413,6 +419,65 @@ impl WcordApp {
         let content = strip_markdown(&content);
         // Keep emoji: draw_emoji_text renders them as images.
         display_text_keep_emoji(&content)
+    }
+
+    /// Mention tokens exactly as `render_content` displays them, plus
+    /// which of them mention the account itself.
+    fn mention_tokens(&self, message: &Message) -> (Vec<String>, Vec<String>) {
+        let mut mentions: Vec<String> = Vec::new();
+        let mut self_mentions: Vec<String> = Vec::new();
+        let me_id = self.state.me.as_ref().map(|me| me.id);
+        let my_roles: Vec<Snowflake> = self
+            .state
+            .channel(message.channel_id)
+            .and_then(|c| c.guild_id)
+            .and_then(|guild_id| {
+                self.state
+                    .guilds
+                    .get(&guild_id)
+                    .and_then(|g| g.members.iter().find(|m| m.user.as_ref().map(|u| u.id) == me_id))
+                    .map(|m| m.roles.clone())
+            })
+            .unwrap_or_default();
+        replace_angle_tokens(&message.content, |kind, inner| {
+            let (token, is_self) = match kind {
+                '@' => {
+                    let is_role = inner.starts_with('&');
+                    let id: u64 = inner.trim_start_matches(['&', '!']).parse().ok()?;
+                    if is_role {
+                        let guild_id = self.state.channel(message.channel_id).and_then(|c| c.guild_id)?;
+                        let guild = self.state.guilds.get(&guild_id)?;
+                        let role = guild.roles.iter().find(|r| r.id == id)?;
+                        (format!("@{}", role.name), my_roles.contains(&id))
+                    } else {
+                        (format!("@{}", self.state.user_name(id)), Some(id) == me_id)
+                    }
+                }
+                '#' => {
+                    let id: u64 = inner.parse().ok()?;
+                    (format!("#{}", self.state.channel_name(id)), false)
+                }
+                _ => return None,
+            };
+            if !mentions.contains(&token) {
+                mentions.push(token.clone());
+            }
+            if is_self && !self_mentions.contains(&token) {
+                self_mentions.push(token.clone());
+            }
+            Some(token)
+        });
+        for special in ["@everyone", "@here"] {
+            if message.content.contains(special) {
+                if !mentions.iter().any(|t| t == special) {
+                    mentions.push(special.to_string());
+                }
+                if !self_mentions.iter().any(|t| t == special) {
+                    self_mentions.push(special.to_string());
+                }
+            }
+        }
+        (mentions, self_mentions)
     }
 
     fn plan_message(&self, message: &Message, previous: Option<&Message>, width: f32) -> MsgPlan {
@@ -600,6 +665,7 @@ impl WcordApp {
                 }
             }
         }
+        let (mentions, self_mentions) = self.mention_tokens(message);
         MsgPlan {
             id: message.id,
             author_id: message.author.id,
@@ -619,6 +685,8 @@ impl WcordApp {
             reaction_rows,
             embeds,
             highlight: self.message_highlights.get(&(message.channel_id, message.id)).copied(),
+            mentions,
+            self_mentions,
             height,
             y: 0.0,
         }
@@ -3473,7 +3541,8 @@ impl WcordApp {
             };
             for line in &plan.content {
                 if line_y >= area.y && line_y + MSG_LINE_H <= area.bottom() {
-                    self.draw_emoji_text(paint, text_x, line_y + 13.0, line, MSG_FONT, content_color, false, width);
+                    let line = line.clone();
+                    self.draw_content_line(paint, text_x, line_y + 13.0, &line, content_color, &plan, width);
                 }
                 line_y += MSG_LINE_H;
             }
@@ -3610,6 +3679,66 @@ impl WcordApp {
     /// Draw a line of text, painting emoji codepoints as Twemoji images (the
     /// font atlas has no colour emoji glyphs).
     #[allow(clippy::too_many_arguments)]
+    /// One content line with mention tokens colored like Discord:
+    /// accent text for others, a highlighted pill for mentions of the
+    /// account itself.
+    fn draw_content_line(&mut self, paint: &mut Paint, x: f32, baseline: f32, line: &str, color: Color, plan: &MsgPlan, width: f32) {
+        if plan.mentions.is_empty() {
+            self.draw_emoji_text(paint, x, baseline, line, MSG_FONT, color, false, width);
+            return;
+        }
+        let mut tokens: Vec<(&String, bool)> = plan
+            .mentions
+            .iter()
+            .map(|t| (t, plan.self_mentions.contains(t)))
+            .collect();
+        tokens.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
+        let mention_color = mix(self.theme.accent, self.theme.text_bright, 0.35);
+        let mut cursor = x;
+        let mut plain_start = 0usize;
+        let mut i = 0usize;
+        let bytes = line.as_bytes();
+        while i < line.len() {
+            let mut matched: Option<(&String, bool)> = None;
+            if bytes[i] == b'@' || bytes[i] == b'#' {
+                for (token, is_self) in &tokens {
+                    if line[i..].starts_with(token.as_str()) {
+                        matched = Some((token, *is_self));
+                        break;
+                    }
+                }
+            }
+            match matched {
+                Some((token, is_self)) => {
+                    if i > plain_start {
+                        let seg = &line[plain_start..i];
+                        self.draw_emoji_text(paint, cursor, baseline, seg, MSG_FONT, color, false, (width - (cursor - x)).max(0.0));
+                        cursor += text_width(seg, MSG_FONT, false);
+                    }
+                    let w = text_width(token, MSG_FONT, false);
+                    if is_self {
+                        let pill = Rect::new(cursor - 3.0, baseline - MSG_FONT * 0.98, w + 10.0, MSG_FONT * 1.22);
+                        paint.rounded(pill, 4.0, with_alpha(self.theme.accent, 0.5));
+                        self.draw_emoji_text(paint, cursor + 2.0, baseline, token, MSG_FONT, [1.0; 4], false, (width - (cursor - x)).max(0.0));
+                        cursor += w + 10.0;
+                    } else {
+                        self.draw_emoji_text(paint, cursor, baseline, token, MSG_FONT, mention_color, false, (width - (cursor - x)).max(0.0));
+                        cursor += w;
+                    }
+                    i += token.len();
+                    plain_start = i;
+                }
+                None => {
+                    i += line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                }
+            }
+        }
+        if plain_start < line.len() {
+            let seg = &line[plain_start..];
+            self.draw_emoji_text(paint, cursor, baseline, seg, MSG_FONT, color, false, (width - (cursor - x)).max(0.0));
+        }
+    }
+
     fn draw_emoji_text(
         &mut self,
         paint: &mut Paint,

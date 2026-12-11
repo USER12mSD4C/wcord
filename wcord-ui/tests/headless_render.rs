@@ -935,6 +935,34 @@ fn new_messages_bar_appears_when_scrolled_up_past_unread() {
 }
 
 #[test]
+fn mentions_are_colored_and_self_mentions_get_a_pill() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "1", "username": "alice"})).unwrap());
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "hey <@1> look at <@2> and <#11> now",
+        "author": {"id": "2", "username": "bob"},
+        "timestamp": "2026-12-08T15:52:20.123000+00:00"
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+    app.active_guild = Some(10);
+    app.active_channel = Some(11);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let spans: Vec<_> = canvas.texts.iter().flat_map(|c| c.spans.iter()).collect();
+    let self_span = spans.iter().find(|s| s.text == "@alice").expect("self-mention is its own span");
+    assert_eq!(self_span.color, glam::Vec4::new(1.0, 1.0, 1.0, 1.0), "self-mention drawn white on its pill");
+    let other_span = spans.iter().find(|s| s.text.starts_with("@unknown") || s.text.starts_with("@bob")).expect("other mention is its own span");
+    assert_ne!(other_span.color, glam::Vec4::new(1.0, 1.0, 1.0, 1.0), "other mentions are not pill-white");
+    assert!(spans.iter().any(|s| s.text == "#general"), "channel mentions are tokenized too");
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;
