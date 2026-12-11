@@ -406,6 +406,27 @@ impl ClientState {
         self.member_color(guild, member)
     }
 
+    /// Display identity of a guild member as shown next to their
+    /// messages: (nickname or username, highest colored role or 0).
+    /// `None` when the member is not loaded for this guild (yet).
+    pub fn member_identity(&self, guild_id: Snowflake, user_id: Snowflake) -> Option<(String, u32)> {
+        let guild = self.guilds.get(&guild_id)?;
+        let member = guild.members.iter().find(|m| m.user.as_ref().map(|u| u.id) == Some(user_id))?;
+        Some((member.display_name().to_string(), self.member_color(guild, member)))
+    }
+
+    /// Guild a channel belongs to, following thread -> parent links.
+    pub fn guild_id_for_channel(&self, channel_id: Snowflake) -> Option<Snowflake> {
+        let mut channel = self.channels.get(&channel_id)?;
+        for _ in 0..4 {
+            if let Some(guild_id) = channel.guild_id {
+                return Some(guild_id);
+            }
+            channel = self.channels.get(&channel.parent_id?)?;
+        }
+        None
+    }
+
     /// Effective permissions for a user in a channel, following Discord's
     /// role -> overwrite calculation.
     pub fn permissions_for(&self, channel_id: Snowflake, user_id: Snowflake) -> u64 {
@@ -955,6 +976,41 @@ mod tests {
         assert_eq!(state.guild_order, vec![10]);
         assert_eq!(state.guilds.get(&10).unwrap().name, "Test Guild");
         assert!(state.channel(11).is_some());
+    }
+
+    #[test]
+    fn member_identity_prefers_nick_and_highest_colored_role() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10"},
+                {"id": "12", "type": 11, "name": "thread", "parent_id": "11"}
+            ],
+            "members": [
+                {"user": {"id": "5", "username": "alice"}, "nick": "Ally", "roles": ["13", "14", "15"]},
+                {"user": {"id": "6", "username": "bob"}, "roles": []}
+            ],
+            "roles": [
+                {"id": "10", "name": "@everyone", "color": 0, "position": 0},
+                {"id": "13", "name": "red", "color": 0xFF0000, "position": 3},
+                {"id": "14", "name": "cyan", "color": 0x00E5FF, "position": 9},
+                {"id": "15", "name": "plain", "color": 0, "position": 20}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        // Nickname wins over username; the highest *colored* role wins
+        // (the colorless higher role must not shadow it).
+        assert_eq!(state.member_identity(10, 5), Some(("Ally".into(), 0x00E5FF)));
+        assert_eq!(state.member_identity(10, 6), Some(("bob".into(), 0)));
+        assert_eq!(state.member_identity(10, 99), None);
+        assert_eq!(state.role_color_for(10, 5), 0x00E5FF);
+        // Threads resolve to their parent's guild.
+        assert_eq!(state.guild_id_for_channel(12), Some(10));
+        assert_eq!(state.guild_id_for_channel(11), Some(10));
+        assert_eq!(state.guild_id_for_channel(999), None);
     }
 
     #[test]

@@ -99,6 +99,72 @@ fn chat_screen_draws_guild_channel_and_message() {
 }
 
 #[test]
+fn message_author_uses_nickname_and_highest_role_color() {
+    use wcord_core::discord::model::Member;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [
+            {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}
+        ],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": [
+            {"id": "13", "name": "red", "color": 16711680, "position": 3},
+            {"id": "14", "name": "cyan", "color": 59135, "position": 9}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "20",
+        "channel_id": "11",
+        "content": "hello from headless",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:51:20.123000+00:00"
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+    app.active_guild = Some(10);
+    app.active_channel = Some(11);
+
+    let author_span = |canvas: &UiCanvas| {
+        canvas
+            .texts
+            .iter()
+            .flat_map(|c| c.spans.iter())
+            .find(|s| s.text == "alice" || s.text == "Ally")
+            .map(|s| (s.text.clone(), s.color))
+    };
+
+    // Before the member update: plain username, default color.
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let (name, _) = author_span(&canvas).expect("author drawn");
+    assert_eq!(name, "alice");
+
+    // Member gains a nickname and roles; the cached plan must refresh.
+    let member: Member = serde_json::from_value(serde_json::json!({
+        "user": {"id": "1", "username": "alice"},
+        "nick": "Ally",
+        "roles": ["13", "14"]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildMemberUpdate { guild_id: 10, member });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let (name, color) = author_span(&canvas).expect("author drawn after update");
+    assert_eq!(name, "Ally", "nickname replaces the username");
+    // 0x00E5FF = highest colored role by position.
+    assert!(
+        (color.x - 0.0).abs() < 0.01 && (color.y - 229.0 / 255.0).abs() < 0.01 && (color.z - 1.0).abs() < 0.01,
+        "author drawn in role color, got {color:?}"
+    );
+}
+
+#[test]
 fn sidebar_nests_threads_and_hover_exposes_thread_button() {
     let mut app = test_app();
     app.screen = Screen::Main;

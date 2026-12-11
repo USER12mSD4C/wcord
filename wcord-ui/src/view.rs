@@ -565,7 +565,7 @@ impl WcordApp {
             .iter()
             .any(|u| self.state.me.as_ref().map(|me| me.id == u.id).unwrap_or(false));
         let reaction_rows = layout_reactions(&message.reactions, width);
-        let author = message.author.display_name().to_string();
+        let mut author = message.author.display_name().to_string();
         let date = message_date(&message.timestamp);
         let date_changed = previous.map(|p| message_date(&p.timestamp) != date).unwrap_or(true);
         let time = if date_changed {
@@ -589,20 +589,17 @@ impl WcordApp {
         if !compact {
             height = height.max(46.0);
         }
-        let author_color = {
-            let guild_id = self.state.channel(message.channel_id).and_then(|c| c.guild_id);
-            match guild_id {
-                Some(guild_id) => {
-                    let raw = self.state.role_color_for(guild_id, message.author.id);
-                    if raw != 0 {
-                        role_color(raw)
-                    } else {
-                        self.theme.text_bright
-                    }
+        // Guild messages show the member's nickname (when set) in the
+        // color of their highest colored role, like real Discord.
+        let mut author_color = self.theme.text_bright;
+        if let Some(guild_id) = self.state.guild_id_for_channel(message.channel_id) {
+            if let Some((nick, raw)) = self.state.member_identity(guild_id, message.author.id) {
+                author = nick;
+                if raw != 0 {
+                    author_color = role_color(raw);
                 }
-                None => self.theme.text_bright,
             }
-        };
+        }
         MsgPlan {
             id: message.id,
             author_id: message.author.id,
@@ -2983,12 +2980,17 @@ impl WcordApp {
         let mut plans: Vec<MsgPlan> = Vec::with_capacity(64);
         let mut total = 0.0f32;
         let mut previous: Option<&Message> = None;
+        // Author identity (nickname + role color) is refreshed on every
+        // plan, cached or not: member lists and role edits can arrive
+        // after a plan was cached. Resolve once per author per frame.
+        let guild_id = self.state.guild_id_for_channel(channel_id);
+        let mut identities: std::collections::HashMap<Snowflake, Option<(String, u32)>> = std::collections::HashMap::new();
         for message in self.state.messages(channel_id) {
             let previous_id = previous.map(|prev| prev.id).unwrap_or(0);
             let key = (channel_id, message.id, previous_id, width.to_bits());
             let editable = self.message_overrides.contains_key(&(channel_id, message.id));
             let cached = if editable { None } else { self.plan_cache.borrow().get(&key).cloned() };
-            let plan = match cached {
+            let mut plan = match cached {
                 Some(plan) => plan,
                 None => {
                     let plan = self.plan_message(message, previous, width);
@@ -3003,6 +3005,15 @@ impl WcordApp {
                     plan
                 }
             };
+            if let Some(guild_id) = guild_id {
+                let identity = identities
+                    .entry(plan.author_id)
+                    .or_insert_with(|| self.state.member_identity(guild_id, plan.author_id));
+                if let Some((nick, raw)) = identity {
+                    plan.author = nick.clone();
+                    plan.author_color = if *raw != 0 { role_color(*raw) } else { self.theme.text_bright };
+                }
+            }
             total += plan.height;
             plans.push(plan);
             previous = Some(message);
@@ -4415,7 +4426,7 @@ mod tests {
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
             ICON_REPLY, ICON_CHECK, ICON_CLOSE, ICON_PIN, ICON_COPY, ICON_MENTION,
-            ICON_STICKER,
+            ICON_STICKER, ICON_SEARCH,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),
