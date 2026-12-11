@@ -1029,6 +1029,42 @@ fn dm_rows_show_activity_group_size_and_call_state() {
 }
 
 #[test]
+fn links_are_colored_clickable_and_trailing_punctuation_trimmed() {
+    assert!(wcord_ui::app::is_openable_url("https://example.com/x?y=1"));
+    assert!(wcord_ui::app::is_openable_url("http://example.com"));
+    assert!(!wcord_ui::app::is_openable_url("file:///etc/passwd"));
+    assert!(!wcord_ui::app::is_openable_url("javascript:alert(1)"));
+    assert!(!wcord_ui::app::is_openable_url("https://exa mple.com"));
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "see https://example.com/page?a=1. and http://x.io/(a) end",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:52:20.123000+00:00"
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let urls: Vec<&str> = app.hit.link_buttons.iter().map(|(u, _)| u.as_str()).collect();
+    assert_eq!(urls, vec!["https://example.com/page?a=1", "http://x.io/(a)"]);
+    assert!(app.hit.link_buttons.iter().all(|(_, r)| r.w > 0.0 && r.h > 0.0));
+    let span = canvas
+        .texts
+        .iter()
+        .flat_map(|c| c.spans.iter())
+        .find(|s| s.text == "https://example.com/page?a=1")
+        .expect("url drawn as its own span");
+    let link = app.theme.text_link;
+    assert_eq!(span.color, glam::Vec4::new(link[0], link[1], link[2], link[3]), "urls use the link color");
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

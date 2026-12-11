@@ -1135,6 +1135,10 @@ impl WcordApp {
             }
             return;
         }
+        if let Some((url, _)) = self.hit.link_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            self.open_url(&url);
+            return;
+        }
         if self.hit.mark_read_bar.w > 0.0 && self.hit.mark_read_bar.contains(position) {
             if let Some(channel) = self.active_channel {
                 self.unread_anchor.remove(&channel);

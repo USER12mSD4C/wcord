@@ -3727,7 +3727,7 @@ impl WcordApp {
     /// accent text for others, a highlighted pill for mentions of the
     /// account itself.
     fn draw_content_line(&mut self, paint: &mut Paint, x: f32, baseline: f32, line: &str, color: Color, plan: &MsgPlan, width: f32) {
-        if plan.mentions.is_empty() {
+        if plan.mentions.is_empty() && !line.contains("http") {
             self.draw_emoji_text(paint, x, baseline, line, MSG_FONT, color, false, width);
             return;
         }
@@ -3743,6 +3743,53 @@ impl WcordApp {
         let mut i = 0usize;
         let bytes = line.as_bytes();
         while i < line.len() {
+            // URLs linkify like Discord: link color plus a click target.
+            let url_token: Option<&str> = if bytes[i] == b'h'
+                && (i == 0
+                    || line[..i]
+                        .chars()
+                        .last()
+                        .map(|p| p.is_whitespace() || matches!(p, '(' | '[' | '{' | '"' | '\'' | '<'))
+                        .unwrap_or(false))
+            {
+                let rest = &line[i..];
+                if rest.starts_with("http://") || rest.starts_with("https://") {
+                    let end = rest
+                        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+                        .unwrap_or(rest.len());
+                    let mut tok = &rest[..end];
+                    while let Some(last) = tok.chars().last() {
+                        if ".,;:!?".contains(last)
+                            || (last == ')' && !tok.contains('('))
+                            || (last == ']' && !tok.contains('['))
+                        {
+                            tok = &tok[..tok.len() - last.len_utf8()];
+                        } else {
+                            break;
+                        }
+                    }
+                    (tok.len() > 8).then_some(tok)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(url) = url_token {
+                if i > plain_start {
+                    let seg = &line[plain_start..i];
+                    self.draw_emoji_text(paint, cursor, baseline, seg, MSG_FONT, color, false, (width - (cursor - x)).max(0.0));
+                    cursor += text_width(seg, MSG_FONT, false);
+                }
+                let w = text_width(url, MSG_FONT, false);
+                self.draw_emoji_text(paint, cursor, baseline, url, MSG_FONT, self.theme.text_link, false, (width - (cursor - x)).max(0.0));
+                let rect = Rect::new(cursor, baseline - MSG_FONT * 0.98, w, MSG_FONT * 1.22);
+                self.hit.link_buttons.push((url.to_string(), rect));
+                cursor += w;
+                i += url.len();
+                plain_start = i;
+                continue;
+            }
             let mut matched: Option<(&String, bool)> = None;
             if bytes[i] == b'@' || bytes[i] == b'#' {
                 for (token, is_self) in &tokens {

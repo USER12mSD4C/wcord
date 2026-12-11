@@ -488,6 +488,8 @@ pub struct Hitboxes {
     pub jump_bottom: Rect,
     /// "Mark As Read" button on the new-messages bar.
     pub mark_read_bar: Rect,
+    /// Clickable URLs inside message content.
+    pub link_buttons: Vec<(String, Rect)>,
     pub messages_area: Rect,
     pub members_area: Rect,
     pub sidebar_area: Rect,
@@ -2149,6 +2151,26 @@ impl WcordApp {
         }
     }
 
+    /// Open a message link in the system browser. Only http(s) URLs
+    /// are ever handed out, so a crafted message cannot run programs.
+    pub fn open_url(&mut self, url: &str) {
+        if !is_openable_url(url) {
+            return;
+        }
+        for program in ["xdg-open", "gio", "gnome-open", "kde-open"] {
+            let mut command = std::process::Command::new(program);
+            if program == "gio" {
+                command.args(["open", url]);
+            } else {
+                command.arg(url);
+            }
+            if command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok() {
+                return;
+            }
+        }
+        self.toast_text("no browser opener found (xdg-open)");
+    }
+
     /// Hand unsupported audio to a system player.
     pub fn open_external_media(&mut self, url: String, name: String) {
         for program in ["ffplay", "vlc", "gst-play-1.0"] {
@@ -3235,6 +3257,12 @@ impl WcordApp {
 
 /// Add `gif` to `list` or remove it when already present. Returns whether it
 /// is saved afterwards.
+/// Only plain http(s) URLs may be handed to the system browser.
+pub fn is_openable_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 pub fn toggle_gif(list: &mut Vec<GifResult>, gif: GifResult) -> bool {
     if let Some(index) = list.iter().position(|saved| saved.src == gif.src) {
         list.remove(index);
