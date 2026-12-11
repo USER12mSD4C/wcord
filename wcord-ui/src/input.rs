@@ -492,6 +492,59 @@ impl WcordApp {
             return;
         }
 
+        // Profile nickname field has its own key routing while focused.
+        if self.screen == Screen::Main && self.profile.as_ref().map(|p| p.nick_focus).unwrap_or(false) {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    if let Some(view) = &mut self.profile {
+                        view.nick_focus = false;
+                    }
+                }
+                Key::Named(NamedKey::Enter) => self.save_nickname(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(view) = &mut self.profile {
+                        view.nick.backspace();
+                    }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(view) = &mut self.profile {
+                        view.nick.delete();
+                    }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(view) = &mut self.profile {
+                        view.nick.left();
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(view) = &mut self.profile {
+                        view.nick.right();
+                    }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some(view) = &mut self.profile {
+                        view.nick.home();
+                    }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some(view) = &mut self.profile {
+                        view.nick.end();
+                    }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some(view) = &mut self.profile {
+                                view.nick.insert(text);
+                            }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         // Profile note field has its own key routing while focused.
         if self.screen == Screen::Main && self.profile.as_ref().map(|p| p.note_focus).unwrap_or(false) {
             match &key.logical_key {
@@ -716,6 +769,12 @@ impl WcordApp {
             }
             return;
         }
+        if self.profile.as_ref().map(|p| p.nick_focus).unwrap_or(false) {
+            if let Some(view) = &mut self.profile {
+                view.nick.insert(text);
+            }
+            return;
+        }
         if self.status_custom_focus {
             self.status_custom_input.insert(text);
             return;
@@ -904,6 +963,13 @@ impl WcordApp {
         {
             if let Some(view) = &mut self.profile {
                 view.note_focus = false;
+            }
+        }
+        if self.profile.as_ref().map(|p| p.nick_focus).unwrap_or(false)
+            && !self.hit.profile_nick_field.contains(position)
+        {
+            if let Some(view) = &mut self.profile {
+                view.nick_focus = false;
             }
         }
         // Presence status menu (opened from our own avatar).
@@ -1500,9 +1566,18 @@ impl WcordApp {
             self.composer_focused = true;
             return;
         }
+        if self.hit.profile_nick_field.w > 0.0 && self.hit.profile_nick_field.contains(position) {
+            if let Some(view) = &mut self.profile {
+                view.nick_focus = true;
+                view.note_focus = false;
+            }
+            self.composer_focused = false;
+            return;
+        }
         if self.hit.profile_note_field.w > 0.0 && self.hit.profile_note_field.contains(position) {
             if let Some(view) = &mut self.profile {
                 view.note_focus = true;
+                view.nick_focus = false;
             }
             self.composer_focused = false;
             return;
@@ -3294,6 +3369,66 @@ mod tests {
         app.on_click(glam::Vec2::new(rect.x + 10.0, rect.y + 10.0));
         assert_eq!(app.composer.text, "<:cat:124>");
         assert!(app.emoji_picker.is_none());
+    }
+
+    #[test]
+    fn profile_nickname_editing_is_permission_gated_and_saves() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User, UserProfile};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "9", "username": "me"})).unwrap());
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+            "members": [
+                {"user": {"id": "9", "username": "me"}, "roles": ["14"]},
+                {"user": {"id": "2", "username": "bob"}, "roles": ["13"]},
+                {"user": {"id": "3", "username": "carol"}, "roles": ["14"]}
+            ],
+            "roles": [
+                {"id": "10", "name": "@everyone", "position": 0, "permissions": "1048576"},
+                {"id": "13", "name": "mods", "position": 3, "permissions": "0"},
+                {"id": "14", "name": "admins", "position": 10, "permissions": "8"}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+
+        assert!(app.can_edit_nickname(2), "admin may nick a junior member");
+        assert!(!app.can_edit_nickname(3), "equal-position admin is off limits");
+        assert!(app.can_edit_nickname(9), "own nickname editable with admin");
+
+        app.open_profile(2);
+        let profile: UserProfile = serde_json::from_value(serde_json::json!({
+            "user": {"id": "2", "username": "bob"},
+            "user_profile": {},
+            "guild_member": {"user": {"id": "2", "username": "bob"}, "roles": ["13"], "nick": "Bobby"}
+        }))
+        .unwrap();
+        app.profile.as_mut().unwrap().data = Some(profile);
+        app.draw(&mut canvas);
+        let field = app.hit.profile_nick_field;
+        assert!(field.w > 0.0, "nickname field drawn for managers");
+        app.on_click(glam::Vec2::new(field.x + 10.0, field.y + 10.0));
+        assert!(app.profile.as_ref().unwrap().nick_focus);
+        app.profile.as_mut().unwrap().nick.set("Robert");
+        app.save_nickname();
+        let nick = app
+            .state
+            .guilds
+            .get(&10)
+            .unwrap()
+            .members
+            .iter()
+            .find(|mem| mem.user.as_ref().map(|u| u.id) == Some(2))
+            .and_then(|mem| mem.nick.as_deref());
+        assert_eq!(nick, Some("Robert"));
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Profile { user_id: 2 })));
     }
 
     #[test]

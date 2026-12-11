@@ -63,6 +63,8 @@ pub enum RestRequest {
     BanMember { guild_id: Snowflake, user_id: Snowflake },
     /// Time out (or untimeout, with None) a guild member.
     TimeoutMember { guild_id: Snowflake, user_id: Snowflake, until: Option<String> },
+    /// Set a member's guild nickname (None removes it).
+    EditMemberNick { guild_id: Snowflake, user_id: Snowflake, nick: Option<String> },
     /// Full profile of a user (bio, banner, mutual servers, guild member).
     FetchUserProfile { user_id: Snowflake },
     /// Save the private note about a user (profile popout).
@@ -200,7 +202,7 @@ impl RestRequest {
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
-            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } => "PATCH",
+            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
             RestRequest::JoinThread { .. } | RestRequest::AddMemberRole { .. } => "PUT",
             RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } => "DELETE",
@@ -295,7 +297,7 @@ impl RestRequest {
             RestRequest::AddMemberRole { guild_id, user_id, role_id } | RestRequest::RemoveMemberRole { guild_id, user_id, role_id } => {
                 format!("{api_base}/guilds/{guild_id}/members/{user_id}/roles/{role_id}")
             }
-            RestRequest::KickMember { guild_id, user_id } | RestRequest::TimeoutMember { guild_id, user_id, .. } => {
+            RestRequest::KickMember { guild_id, user_id } | RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } => {
                 format!("{api_base}/guilds/{guild_id}/members/{user_id}")
             }
             RestRequest::BanMember { guild_id, user_id } => {
@@ -379,7 +381,9 @@ impl RestRequest {
                 format!("{} /guilds/{guild_id}/members/{user_id}/roles/{role_id}", self.method())
             }
             RestRequest::KickMember { guild_id, user_id } => format!("DELETE /guilds/{guild_id}/members/{user_id}"),
-            RestRequest::TimeoutMember { guild_id, user_id, .. } => format!("PATCH /guilds/{guild_id}/members/{user_id}"),
+            RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } => {
+                format!("PATCH /guilds/{guild_id}/members/{user_id}")
+            }
             RestRequest::BanMember { guild_id, user_id } => format!("PUT /guilds/{guild_id}/bans/{user_id}"),
             RestRequest::JoinThread { thread_id } => {
                 format!("PUT /channels/{thread_id}/thread-members")
@@ -452,6 +456,9 @@ impl RestRequest {
                 RequestBody::Json(json!({
                     "communication_disabled_until": until,
                 }))
+            }
+            RestRequest::EditMemberNick { nick, .. } => {
+                RequestBody::Json(json!({ "nick": nick }))
             }
             RestRequest::CreateRole { name, color, permissions, hoist, mentionable, .. } => {
                 RequestBody::Json(json!({
@@ -696,7 +703,8 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         | RestRequest::RemoveMemberRole { .. }
         | RestRequest::KickMember { .. }
         | RestRequest::BanMember { .. }
-        | RestRequest::TimeoutMember { .. } => RestOutcome::Done,
+        | RestRequest::TimeoutMember { .. }
+        | RestRequest::EditMemberNick { .. } => RestOutcome::Done,
         RestRequest::FetchRelationships => match serde_json::from_value::<Vec<Relationship>>(value) {
             Ok(relationships) => RestOutcome::Relationships(relationships),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad relationships payload: {e}"), retry_after: None },
@@ -794,7 +802,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,

@@ -1392,6 +1392,8 @@ fn profile_popout_shows_editable_note_field() {
         data: Some(profile),
         note: TextInput::new("old note"),
         note_focus: false,
+        nick: TextInput::default(),
+        nick_focus: false,
     });
 
     let mut canvas = test_canvas();
@@ -1424,6 +1426,8 @@ fn own_profile_hides_the_note_field() {
         data: Some(profile),
         note: TextInput::new("should not show"),
         note_focus: false,
+        nick: TextInput::default(),
+        nick_focus: false,
     });
 
     let mut canvas = test_canvas();

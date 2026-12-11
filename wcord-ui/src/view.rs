@@ -5119,6 +5119,34 @@ impl WcordApp {
             paint.text_top(area.x + 16.0, y, &custom, 12.0, self.theme.text_normal, false);
             y += 18.0;
         }
+        if self.can_edit_nickname(user.id) {
+            paint.text_top(area.x + 16.0, y, "NICKNAME", 10.0, self.theme.text_muted, true);
+            y += 16.0;
+            let field = Rect::new(area.x + 16.0, y, area.w - 32.0, 32.0);
+            paint.rounded(
+                field,
+                6.0,
+                if view.nick_focus {
+                    self.theme.background_input
+                } else {
+                    with_alpha(self.theme.background_input, 0.7)
+                },
+            );
+            let shown = display_text(&view.nick.text);
+            if shown.is_empty() {
+                let hint = if view.nick_focus { "Type a nickname, Enter saves" } else { "Add a nickname" };
+                paint.text_top(field.x + 10.0, field.y + 9.0, hint, 12.0, self.theme.text_muted, false);
+            } else {
+                paint.text_clipped(field.x + 10.0, field.y + 9.0, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+                if view.nick_focus {
+                    let before: String = shown.chars().take(view.nick.cursor).collect();
+                    let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+                    paint.rounded(Rect::new(cx, field.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+                }
+            }
+            self.hit.profile_nick_field = field;
+            y += 40.0;
+        }
         if let Some(pronouns) = profile.user_profile.as_ref().and_then(|d| d.pronouns.clone()) {
             paint.text_top(area.x + 16.0, y, &pronouns, 12.0, self.theme.text_muted, false);
             y += 18.0;

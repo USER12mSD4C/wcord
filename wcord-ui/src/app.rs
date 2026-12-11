@@ -275,6 +275,9 @@ pub struct ProfileView {
     /// Editable private note about this user.
     pub note: TextInput,
     pub note_focus: bool,
+    /// Editable guild nickname (only shown when permitted).
+    pub nick: TextInput,
+    pub nick_focus: bool,
 }
 
 /// Which tab the add-server panel shows.
@@ -533,6 +536,7 @@ pub struct Hitboxes {
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_note_field: Rect,
+    pub profile_nick_field: Rect,
     /// Clickable role pills in the profile popout (role assignment).
     pub profile_role_pills: Vec<(Snowflake, Rect)>,
     pub profile_message: Rect,
@@ -1706,6 +1710,13 @@ impl WcordApp {
                 if let Pending::Profile { user_id } = pending {
                     if let Some(open) = &mut self.profile {
                         if open.user_id == user_id {
+                            // Seed the nickname editor from the fetched
+                            // guild member when we did not already have it.
+                            if open.nick.text.is_empty() {
+                                if let Some(nick) = profile.guild_member.as_ref().and_then(|m| m.nick.clone()) {
+                                    open.nick = TextInput::new(nick);
+                                }
+                            }
                             open.data = Some(*profile);
                             open.loading = false;
                         }
@@ -2965,12 +2976,20 @@ impl WcordApp {
             .find(|r| r.id == user_id)
             .and_then(|r| r.note.clone())
             .unwrap_or_default();
+        let nick = self
+            .active_guild
+            .and_then(|guild_id| self.state.guilds.get(&guild_id))
+            .and_then(|guild| guild.members.iter().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(user_id)))
+            .and_then(|mem| mem.nick.clone())
+            .unwrap_or_default();
         self.profile = Some(ProfileView {
             user_id,
             loading: true,
             data: None,
             note: TextInput::new(note),
             note_focus: false,
+            nick: TextInput::new(nick),
+            nick_focus: false,
         });
         self.profile_scroll = 0.0;
         self.request(Pending::Profile { user_id }, RestRequest::FetchUserProfile { user_id });
@@ -3176,6 +3195,68 @@ impl WcordApp {
                 }
             }
         }
+        self.dirty = true;
+    }
+
+    /// Highest role position of a member (server owner = i32::MAX).
+    fn member_highest_position(&self, guild_id: Snowflake, user_id: Snowflake) -> i32 {
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return 0 };
+        if guild.owner_id == Some(user_id) {
+            return i32::MAX;
+        }
+        guild
+            .members
+            .iter()
+            .find(|mem| mem.user.as_ref().map(|u| u.id) == Some(user_id))
+            .map(|mem| {
+                mem.roles
+                    .iter()
+                    .filter_map(|role_id| guild.roles.iter().find(|r| r.id == *role_id))
+                    .map(|r| r.position)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Whether we may edit this user's nickname in the active guild.
+    pub fn can_edit_nickname(&self, user_id: Snowflake) -> bool {
+        use wcord_core::discord::model::{PERM_ADMINISTRATOR, PERM_CHANGE_NICKNAME, PERM_MANAGE_NICKNAMES};
+        let Some(guild_id) = self.active_guild else { return false };
+        let Some(me) = &self.state.me else { return false };
+        let (perms, _) = self.guild_perms(guild_id);
+        if user_id == me.id {
+            return perms & (PERM_ADMINISTRATOR | PERM_CHANGE_NICKNAME) != 0;
+        }
+        if perms & (PERM_ADMINISTRATOR | PERM_MANAGE_NICKNAMES) == 0 {
+            return false;
+        }
+        self.member_highest_position(guild_id, user_id) < self.member_highest_position(guild_id, me.id)
+    }
+
+    /// Save the popout's nickname field for the viewed user.
+    pub fn save_nickname(&mut self) {
+        let Some(guild_id) = self.active_guild else { return };
+        let Some(view) = &self.profile else { return };
+        let user_id = view.user_id;
+        let text = view.nick.text.trim().to_string();
+        let nick = if text.is_empty() { None } else { Some(text) };
+        self.request(
+            Pending::Profile { user_id },
+            RestRequest::EditMemberNick { guild_id, user_id, nick: nick.clone() },
+        );
+        if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+            if let Some(member) = guild.members.iter_mut().find(|mem| mem.user.as_ref().map(|u| u.id) == Some(user_id)) {
+                member.nick = nick.clone();
+            }
+        }
+        if let Some(view) = &mut self.profile {
+            if let Some(member) = view.data.as_mut().and_then(|d| d.guild_member.as_mut()) {
+                member.nick = nick;
+            }
+            view.nick_focus = false;
+        }
+        self.toast_text("nickname saved");
         self.dirty = true;
     }
 
