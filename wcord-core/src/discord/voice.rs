@@ -88,6 +88,8 @@ pub enum VoiceEvent {
     Connected { ssrc: u32 },
     /// First decrypted audio frame arrived.
     Receiving { ssrc: u32 },
+    /// A user started or stopped speaking (voice activity).
+    Speaking { user_id: u64, speaking: bool },
     /// A decoded video frame from a voice/call participant.
     VideoFrame { user_id: u64, ssrc: u32, frame: crate::video::VideoFrame },
     /// Encrypted video packets were sent for the active screen share.
@@ -562,6 +564,12 @@ fn voice_session(
                             .and_then(|id| id.parse::<u64>().ok());
                         if let Some(speaking_user) = speaking_user {
                             ssrc_users.insert(speaking_ssrc, speaking_user);
+                            let speaking = d
+                                .get("speaking")
+                                .and_then(|value| value.as_u64())
+                                .map(|flag| flag > 0)
+                                .unwrap_or(true);
+                            emit(VoiceEvent::Speaking { user_id: speaking_user, speaking });
                         }
                     }
                     6 => {} // heartbeat ack

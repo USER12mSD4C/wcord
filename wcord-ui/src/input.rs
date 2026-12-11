@@ -1825,6 +1825,18 @@ mod tests {
     }
 
     #[test]
+    fn speaking_events_light_up_the_avatar_ring() {
+        use wcord_core::discord::voice::VoiceEvent;
+
+        let mut app = chat_app();
+        assert!(!app.is_speaking(1));
+        app.handle_voice(VoiceEvent::Speaking { user_id: 1, speaking: true });
+        assert!(app.is_speaking(1));
+        app.handle_voice(VoiceEvent::Speaking { user_id: 1, speaking: false });
+        assert!(!app.is_speaking(1));
+    }
+
+    #[test]
     fn typing_at_suggests_members_and_inserts_a_mention() {
         let mut app = chat_app();
         app.composer.set("@al");

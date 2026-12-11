@@ -546,6 +546,8 @@ pub struct WcordApp {
     pub quick: crate::widgets::TextInput,
     pub quick_results: Vec<(Snowflake, String)>,
     pub quick_selected: usize,
+    /// Users currently speaking, with the time of their last speaking event.
+    pub speaking: std::collections::HashMap<Snowflake, Instant>,
     /// @-mention suggestions above the composer.
     pub mention_open: bool,
     pub mention_results: Vec<(Snowflake, String)>,
@@ -710,6 +712,7 @@ impl WcordApp {
             quick: crate::widgets::TextInput::default(),
             quick_results: Vec::new(),
             quick_selected: 0,
+            speaking: std::collections::HashMap::new(),
             mention_open: false,
             mention_results: Vec::new(),
             mention_selected: 0,
@@ -2603,6 +2606,14 @@ impl WcordApp {
 
     /// Users connected to a voice channel as
     /// (user id, display name, initials, self mute, self deaf).
+    /// Whether a user is speaking right now (the ring in the UI).
+    pub fn is_speaking(&self, user_id: Snowflake) -> bool {
+        self.speaking
+            .get(&user_id)
+            .map(|at| at.elapsed() < Duration::from_secs(2))
+            .unwrap_or(false)
+    }
+
     pub fn voice_participants(&self, channel_id: Snowflake) -> Vec<(Snowflake, String, String, bool, bool)> {
         let mut out: Vec<(Snowflake, String, String, bool, bool)> = Vec::new();
         let mut add = |user_id: Snowflake, mute: bool, deaf: bool| {
@@ -2757,6 +2768,15 @@ impl WcordApp {
                 log::debug!("app: voice connected (ssrc {ssrc})");
             }
             VoiceEvent::Receiving { .. } => self.voice_connected = true,
+            VoiceEvent::Speaking { user_id, speaking } => {
+                // Speaking events are edge-triggered; drop stale entries too.
+                self.speaking.retain(|_, at| at.elapsed() < Duration::from_secs(2));
+                if speaking {
+                    self.speaking.insert(user_id, Instant::now());
+                } else {
+                    self.speaking.remove(&user_id);
+                }
+            }
             VoiceEvent::VideoSent { .. } => {}
             VoiceEvent::VideoWaiting { .. } => {
                 if self.screen_sharing {

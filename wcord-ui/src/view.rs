@@ -1854,6 +1854,9 @@ impl WcordApp {
                                         break;
                                     }
                                     let dot = Vec2::new(sidebar.x + 50.0, y + VOICE_MEMBER_H / 2.0);
+                                    if self.is_speaking(user_id) {
+                                        paint.circle(dot, 10.0, self.theme.success);
+                                    }
                                     let avatar_rect = Rect::new(dot.x - 8.0, dot.y - 8.0, 16.0, 16.0);
                                     let avatar = self
                                         .state
@@ -3343,6 +3346,9 @@ impl WcordApp {
                 .user(row.user_id)
                 .and_then(|u| crate::media::avatar_url(u, 64));
             let avatar_rect = Rect::new(rect.x + 4.0, rect.y + 5.0, 20.0, 20.0);
+            if self.is_speaking(row.user_id) {
+                paint.circle(Vec2::new(rect.x + 14.0, rect.y + 15.0), 13.0, self.theme.success);
+            }
             if !self.try_draw_avatar_image(paint, avatar_rect, avatar_url, 10.0) {
                 paint.circle(Vec2::new(rect.x + 14.0, rect.y + 15.0), 10.0, avatar_color(row.user_id));
             }
