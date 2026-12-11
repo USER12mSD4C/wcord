@@ -241,6 +241,8 @@ pub struct Guild {
     #[serde(default)]
     pub threads: Vec<Channel>,
     #[serde(default)]
+    pub stickers: Vec<Sticker>,
+    #[serde(default)]
     pub unavailable: bool,
 }
 
@@ -691,6 +693,24 @@ pub struct GifResult {
     pub width: u32,
     #[serde(default)]
     pub height: u32,
+}
+
+/// A guild sticker that can be sent.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Sticker {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Option<String>,
+    /// 1 PNG, 2 APNG, 3 Lottie, 4 GIF.
+    #[serde(default)]
+    pub format_type: u8,
+    #[serde(default)]
+    pub available: bool,
 }
 
 /// One sticker attached to a message.

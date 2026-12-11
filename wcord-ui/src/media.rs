@@ -450,6 +450,16 @@ pub fn emoji_url(emoji: &ReactionEmoji) -> Option<String> {
     twemoji_url(emoji.name.as_deref()?)
 }
 
+/// CDN URL for a sticker image; Lottie stickers have no static image.
+pub fn sticker_url(id: u64, format_type: u8, size: u16) -> Option<String> {
+    let extension = match format_type {
+        1 | 2 => "png",
+        4 => "gif",
+        _ => return None,
+    };
+    Some(format!("https://media.discordapp.net/stickers/{id}.{extension}?size={size}"))
+}
+
 pub fn twemoji_url(emoji: &str) -> Option<String> {
     let mut codes = Vec::new();
     for ch in emoji.chars() {

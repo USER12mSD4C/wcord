@@ -164,6 +164,13 @@ impl WcordApp {
             }
             return;
         }
+        if self.sticker_picker.is_some() {
+            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
+                self.sticker_picker = None;
+                self.dirty = true;
+            }
+            return;
+        }
         if self.emoji_picker.is_some() {
             if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
                 self.emoji_picker = None;
@@ -874,6 +881,21 @@ impl WcordApp {
             }
             return;
         }
+        if self.hit.composer_sticker.contains(position) {
+            self.toggle_sticker_picker();
+            return;
+        }
+        if self.sticker_picker.is_some() {
+            if let Some((sticker, _)) = self.hit.sticker_cells.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                if let Some(channel) = self.active_channel {
+                    self.send_sticker(channel, sticker);
+                }
+            } else {
+                self.sticker_picker = None;
+            }
+            self.dirty = true;
+            return;
+        }
         if let Some(picker) = self.emoji_picker.clone() {
             if let Some((emoji, _)) = self.hit.emoji_cells.iter().find(|(_, rect)| rect.contains(position)) {
                 let emoji = emoji.clone();
@@ -923,6 +945,7 @@ impl WcordApp {
             return;
         }
         if self.hit.composer_emoji.contains(position) {
+            self.sticker_picker = None;
             self.emoji_picker = Some(crate::app::EmojiPicker { target: None, anchor: self.hit.composer });
             self.dirty = true;
             return;
@@ -1713,6 +1736,7 @@ mod tests {
             "name": "Guild",
             "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
             "members": [{"user": {"id": "1", "username": "alice"}}],
+            "stickers": [{"id": "40", "name": "wave", "format_type": 1, "available": true}],
             "roles": []
         }))
         .unwrap();
@@ -1822,6 +1846,23 @@ mod tests {
                 "settings tab is missing a device row"
             );
         }
+    }
+
+    #[test]
+    fn the_sticker_picker_sends_a_sticker() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        assert_eq!(app.available_stickers().len(), 1);
+        let button = app.hit.composer_sticker;
+        assert!(button.w > 0.0, "sticker button is drawn");
+        app.on_click(glam::Vec2::new(button.x + 4.0, button.y + 4.0));
+        assert!(app.sticker_picker.is_some());
+        app.draw(&mut canvas);
+        let (sticker, cell) = app.hit.sticker_cells.first().cloned().expect("sticker cell");
+        assert_eq!(sticker, 40);
+        app.on_click(glam::Vec2::new(cell.x + 4.0, cell.y + 4.0));
+        assert!(app.sticker_picker.is_none(), "sending closes the picker");
     }
 
     #[test]

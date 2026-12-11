@@ -818,6 +818,7 @@ impl WcordApp {
         paint.layer = 1.0;
         self.draw_toast(&mut paint, screen);
         self.draw_emoji_picker(&mut paint, screen);
+        self.draw_sticker_picker(&mut paint, screen);
         self.draw_gif_picker(&mut paint, screen);
         self.draw_add_server(&mut paint, screen);
         self.draw_viewer(&mut paint, screen);
@@ -849,6 +850,48 @@ impl WcordApp {
             self.draw_screen_picker(&mut paint, screen);
         }
         self.draw_context_menu(&mut paint, screen);
+    }
+
+    /// Sticker grid for the active server.
+    fn draw_sticker_picker(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(picker) = self.sticker_picker.clone() else { return };
+        let stickers = self.available_stickers();
+        let cols = 5usize;
+        let cell = 56.0;
+        let rows = stickers.len().max(1).div_ceil(cols) as f32;
+        let pad = 10.0;
+        let w = cols as f32 * cell + pad * 2.0;
+        let h = rows * cell + pad * 2.0 + 18.0;
+        let x = picker.anchor.x.clamp(8.0, (screen.right() - w - 8.0).max(8.0));
+        let mut y = picker.anchor.y - h - 6.0;
+        if y < 8.0 {
+            y = (picker.anchor.bottom() + 6.0).min(screen.bottom() - h - 8.0);
+        }
+        let panel = Rect::new(x, y, w, h);
+        paint.rounded(panel, 8.0, self.theme.background_tertiary);
+        paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        paint.text_top(panel.x + pad, panel.y + 6.0, "Stickers", 12.0, self.theme.text_muted, false);
+        self.hit.sticker_cells.clear();
+        for (index, sticker) in stickers.iter().enumerate() {
+            let rect = Rect::new(
+                panel.x + pad + (index % cols) as f32 * cell,
+                panel.y + 22.0 + (index / cols) as f32 * cell,
+                cell,
+                cell,
+            );
+            if hovered(self.mouse, rect) {
+                paint.rounded(rect, 5.0, self.theme.background_hover);
+            }
+            let url = crate::media::sticker_url(sticker.id, sticker.format_type, 160);
+            let inner = Rect::new(rect.x + 4.0, rect.y + 4.0, cell - 8.0, cell - 8.0);
+            if !self.try_draw_avatar_image(paint, inner, url, 4.0) {
+                paint.text_in(inner, &sticker.name, 9.0, self.theme.text_muted, false, inner.w);
+            }
+            self.hit.sticker_cells.push((sticker.id, rect));
+        }
+        if stickers.is_empty() {
+            paint.text_top(panel.x + pad, panel.y + 30.0, "No stickers in this server.", 11.0, self.theme.text_muted, false);
+        }
     }
 
     /// Emoji grid for reactions or composer inserts.
@@ -3277,6 +3320,12 @@ impl WcordApp {
         }
         icon(paint, emoji_button, ICON_EMOJI, 16.0, self.theme.text_muted);
         self.hit.composer_emoji = emoji_button;
+        let sticker_button = Rect::new(composer.right() - 138.0, composer.bottom() - 26.0, 28.0, 20.0);
+        if hovered(self.mouse, sticker_button) {
+            paint.rounded(sticker_button, 5.0, self.theme.background_hover);
+        }
+        icon(paint, sticker_button, ICON_STICKER, 16.0, self.theme.text_muted);
+        self.hit.composer_sticker = sticker_button;
         let gif_button = Rect::new(composer.right() - 70.0, composer.bottom() - 26.0, 28.0, 20.0);
         if hovered(self.mouse, gif_button) {
             paint.rounded(gif_button, 5.0, self.theme.background_hover);
@@ -4185,6 +4234,7 @@ const ICON_SCREEN_SHARE: char = '\u{e0e2}';
 const ICON_COPY: char = '\u{e14d}';
 const ICON_MENTION: char = '\u{e935}';
 const ICON_PIN: char = '\u{f10d}';
+const ICON_STICKER: char = '\u{e707}';
 
 /// The glyph for a context menu entry.
 fn context_icon(icon: ContextIcon) -> Option<char> {
@@ -4257,6 +4307,7 @@ mod tests {
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
             ICON_REPLY, ICON_CHECK, ICON_CLOSE, ICON_PIN, ICON_COPY, ICON_MENTION,
+            ICON_STICKER,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

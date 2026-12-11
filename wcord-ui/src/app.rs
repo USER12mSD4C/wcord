@@ -248,6 +248,12 @@ pub struct EmojiPicker {
     pub anchor: Rect,
 }
 
+/// Open sticker picker.
+#[derive(Debug, Clone)]
+pub struct StickerPicker {
+    pub anchor: Rect,
+}
+
 /// Emoji offered by the picker (unicode, rendered as Twemoji images).
 pub const QUICK_EMOJI: &[&str] = &[
     "😀", "😂", "🤣", "😊", "😍", "🤔", "😎", "😭", "😡", "👍", "👎", "❤️", "🔥", "✨", "🎉", "💯",
@@ -285,6 +291,7 @@ pub enum Pending {
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
     Server,
+    Sticker,
 }
 
 /// How an attachment can be opened.
@@ -376,6 +383,8 @@ pub struct Hitboxes {
     pub react_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub emoji_cells: Vec<(String, Rect)>,
     pub composer_emoji: Rect,
+    pub composer_sticker: Rect,
+    pub sticker_cells: Vec<(Snowflake, Rect)>,
     pub composer_gif: Rect,
     pub gif_cells: Vec<(String, Rect)>,
     pub gif_stars: Vec<(GifResult, Rect)>,
@@ -511,6 +520,7 @@ pub struct WcordApp {
     pub drag_hover: bool,
     pub viewer: Option<ViewerImage>,
     pub emoji_picker: Option<EmojiPicker>,
+    pub sticker_picker: Option<StickerPicker>,
     pub gif_picker: Option<GifPicker>,
     /// Add-server dialog (invite join or server discovery).
     pub add_server: Option<AddServer>,
@@ -687,6 +697,7 @@ impl WcordApp {
             drag_hover: false,
             viewer: None,
             emoji_picker: None,
+            sticker_picker: None,
             gif_picker: None,
             add_server: None,
             voice_channel: None,
@@ -2215,6 +2226,36 @@ impl WcordApp {
         self.composer.set(format!("{keep}{mention}{rest}"));
         self.composer.cursor = cursor;
         self.mention_open = false;
+        self.dirty = true;
+    }
+
+    /// Show or hide the sticker picker above the composer.
+    pub fn toggle_sticker_picker(&mut self) {
+        if self.sticker_picker.is_some() {
+            self.sticker_picker = None;
+        } else {
+            self.emoji_picker = None;
+            self.sticker_picker = Some(StickerPicker { anchor: self.hit.composer_sticker });
+        }
+        self.dirty = true;
+    }
+
+    /// Stickers the current server offers.
+    pub fn available_stickers(&self) -> Vec<wcord_core::discord::model::Sticker> {
+        let mut stickers = self
+            .active_guild
+            .and_then(|id| self.state.guilds.get(&id))
+            .map(|guild| guild.stickers.clone())
+            .unwrap_or_default();
+        stickers.retain(|sticker| sticker.available || sticker.available == false && sticker.format_type != 0);
+        stickers.sort_by(|a, b| a.name.cmp(&b.name));
+        stickers
+    }
+
+    /// Send a sticker and close the picker.
+    pub fn send_sticker(&mut self, channel_id: Snowflake, sticker_id: Snowflake) {
+        self.sticker_picker = None;
+        self.request(Pending::Sticker, RestRequest::SendSticker { channel_id, sticker_id });
         self.dirty = true;
     }
 

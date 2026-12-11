@@ -64,6 +64,7 @@ pub enum RestRequest {
     CreateInvite { channel_id: Snowflake },
     FetchGuildInvites { guild_id: Snowflake },
     DeleteInvite { code: String },
+    SendSticker { channel_id: Snowflake, sticker_id: Snowflake },
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +194,7 @@ impl RestRequest {
             RestRequest::CreateDm { .. } | RestRequest::JoinInvite { .. } => "POST",
             RestRequest::JoinGuild { .. } => "PUT",
                     RestRequest::GuildEdit { .. } => "PATCH",
+            RestRequest::SendSticker { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
             RestRequest::FetchGuildInvites { .. } => "GET",
@@ -289,6 +291,7 @@ impl RestRequest {
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
             RestRequest::DeleteInvite { code } => format!("{api_base}/invites/{code}"),
+            RestRequest::SendSticker { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
 }
     }
 
@@ -340,6 +343,7 @@ impl RestRequest {
             RestRequest::CreateInvite { channel_id } => format!("POST /channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("GET /guilds/{guild_id}/invites"),
             RestRequest::DeleteInvite { code } => format!("DELETE /invites/{code}"),
+            RestRequest::SendSticker { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
 }
     }
 
@@ -373,6 +377,9 @@ impl RestRequest {
             }
             RestRequest::CreateInvite { .. } => {
                 RequestBody::Json(json!({ "max_age": 86400, "max_uses": 0 }))
+            }
+            RestRequest::SendSticker { sticker_id, .. } => {
+                RequestBody::Json(json!({ "sticker_ids": [sticker_id.to_string()] }))
             }
             _ => RequestBody::None,
         }
@@ -514,6 +521,9 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad messages payload: {e}"), retry_after: None },
             }
         }
+        RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
+            .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
         RestRequest::SendMessage { channel_id, nonce, .. } | RestRequest::SendMessageWithFiles { channel_id, nonce, .. } => {
             serde_json::from_value::<Message>(value)
                 .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: nonce.clone(), message })
@@ -791,6 +801,25 @@ mod tests {
         let unpin = RestRequest::UnpinMessage { channel_id: 7, message_id: 9 };
         assert_eq!(unpin.method(), "DELETE");
         assert_eq!(unpin.path("https://x/api"), "https://x/api/channels/7/pins/9");
+    }
+
+    #[test]
+    fn sticker_request_posts_sticker_ids() {
+        let request = RestRequest::SendSticker { channel_id: 7, sticker_id: 40 };
+        assert_eq!(request.method(), "POST");
+        assert_eq!(request.path("https://x/api"), "https://x/api/channels/7/messages");
+        match request.body() {
+            RequestBody::Json(body) => assert_eq!(body["sticker_ids"], serde_json::json!(["40"])),
+            _ => panic!("expected a JSON body"),
+        }
+        let message = serde_json::json!({"id": "50", "channel_id": "7", "content": "", "author": {"id": "1", "username": "a"}, "timestamp": "2026-01-01T00:00:00+00:00"});
+        match outcome_from_json(&request, message) {
+            RestOutcome::MessageSent { channel_id, message, .. } => {
+                assert_eq!(channel_id, 7);
+                assert_eq!(message.id, 50);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]
