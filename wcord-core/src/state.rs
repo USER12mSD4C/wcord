@@ -46,6 +46,7 @@ pub struct MemberRow {
     pub status: String,
     pub color: u32,
     pub bot: bool,
+    pub timed_out: bool,
 }
 
 pub enum SidebarRow {
@@ -418,6 +419,7 @@ impl ClientState {
                 let status = self
                     .presences
                     .get(&(guild_id, user.id))
+                    .or_else(|| self.presences.get(&(0, user.id)))
                     .map(|p| p.status.as_str())
                     .unwrap_or("offline")
                     .to_string();
@@ -428,6 +430,7 @@ impl ClientState {
                     status,
                     color,
                     bot: user.bot,
+                    timed_out: member.communication_disabled_until.is_some(),
                 })
             })
             .collect();
@@ -1178,6 +1181,25 @@ mod tests {
         state.apply(&GatewayEvent::PresenceUpdate { guild_id: None, presence });
         assert_eq!(state.custom_status_of(5).as_deref(), Some("shipping wcord"));
         assert_eq!(state.custom_status_of(99), None);
+    }
+
+    #[test]
+    fn member_rows_flag_timed_out_members() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [],
+            "members": [
+                {"user": {"id": "2", "username": "bob"}, "communication_disabled_until": "2999-01-01T00:00:00.000000+00:00"},
+                {"user": {"id": "3", "username": "carol"}}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let rows = state.member_rows(10);
+        assert!(rows.iter().find(|r| r.user_id == 2).unwrap().timed_out);
+        assert!(!rows.iter().find(|r| r.user_id == 3).unwrap().timed_out);
     }
 
     #[test]
