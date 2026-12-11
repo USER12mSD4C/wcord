@@ -293,6 +293,7 @@ pub enum Pending {
     Typing,
     CreateDm { recipient_id: Snowflake },
     CreateThread { channel_id: Snowflake, message_id: Snowflake },
+    CreateForumPost { channel_id: Snowflake },
     Gifs,
     JoinThread { thread_id: Snowflake },
     Relationships,
@@ -491,6 +492,10 @@ pub struct Hitboxes {
     pub mark_read_bar: Rect,
     /// Clickable URLs inside message content.
     pub link_buttons: Vec<(String, Rect)>,
+    /// Forum view controls.
+    pub forum_create_button: Rect,
+    pub forum_title_field: Rect,
+    pub forum_post_rows: Vec<(Snowflake, Rect)>,
     pub messages_area: Rect,
     pub members_area: Rect,
     pub sidebar_area: Rect,
@@ -551,6 +556,10 @@ pub struct WcordApp {
     pub last_channel: HashMap<Snowflake, Snowflake>,
     pub composer: TextInput,
     pub composer_focused: bool,
+    /// Forum "create post" compose mode: title field above the composer.
+    pub forum_create: bool,
+    pub forum_title_focus: bool,
+    pub forum_title: TextInput,
     pub attachments: Vec<std::path::PathBuf>,
     pub drag_hover: bool,
     pub viewer: Option<ViewerImage>,
@@ -741,6 +750,9 @@ impl WcordApp {
             last_channel: HashMap::new(),
             composer: TextInput::default(),
             composer_focused: false,
+            forum_create: false,
+            forum_title_focus: false,
+            forum_title: TextInput::default(),
             attachments: Vec::new(),
             drag_hover: false,
             viewer: None,
@@ -1709,6 +1721,11 @@ impl WcordApp {
         }
         self.active_channel = Some(channel_id);
         self.composer_focused = true;
+        // Leaving a forum abandons its half-written post.
+        if self.state.channel(channel_id).map(|c| c.kind) != Some(wcord_core::discord::model::CHANNEL_FORUM) {
+            self.forum_create = false;
+            self.forum_title_focus = false;
+        }
         self.reply_to = None;
         self.editing = None;
         if let Some(draft) = self.drafts.remove(&channel_id) {
@@ -1899,6 +1916,29 @@ impl WcordApp {
 
     pub fn send_composer(&mut self) {
         let Some(channel_id) = self.active_channel else { return };
+        // In a forum's create-post mode, Enter publishes the post
+        // (title field + composer body) instead of a plain message.
+        if self.forum_create {
+            let content = self.composer.text.trim().to_string();
+            let mut name = self.forum_title.text.trim().to_string();
+            if name.is_empty() {
+                name = content.lines().next().unwrap_or("").trim().chars().take(100).collect();
+            }
+            if name.is_empty() || content.is_empty() {
+                self.toast_text("add a title and a message for the post");
+                return;
+            }
+            self.request(
+                Pending::CreateForumPost { channel_id },
+                RestRequest::CreateForumPost { channel_id, name, content },
+            );
+            self.composer.clear();
+            self.forum_title.clear();
+            self.forum_create = false;
+            self.forum_title_focus = false;
+            self.dirty = true;
+            return;
+        }
         if !self.can_send_here() {
             return;
         }

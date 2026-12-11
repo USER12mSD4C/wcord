@@ -32,6 +32,8 @@ pub enum RestRequest {
     AddReaction { channel_id: Snowflake, message_id: Snowflake, emoji: String },
     RemoveReaction { channel_id: Snowflake, message_id: Snowflake, emoji: String },
     CreateThreadFromMessage { channel_id: Snowflake, message_id: Snowflake, name: String },
+    /// Create a forum post (a thread whose starter message is `content`).
+    CreateForumPost { channel_id: Snowflake, name: String, content: String },
     JoinThread { thread_id: Snowflake },
     /// Search (or trend, with an empty query) using Discord's GIF proxy.
     SearchGifs { query: String },
@@ -177,7 +179,7 @@ impl RestRequest {
             RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } => "POST",
             RestRequest::EditMessage { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
-            RestRequest::CreateThreadFromMessage { .. } => "POST",
+            RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } => "POST",
             RestRequest::JoinThread { .. } => "PUT",
             RestRequest::SearchGifs { .. }
             | RestRequest::FetchRelationships
@@ -241,6 +243,9 @@ impl RestRequest {
             }
             RestRequest::CreateThreadFromMessage { channel_id, message_id, .. } => {
                 format!("{api_base}/channels/{channel_id}/messages/{message_id}/threads")
+            }
+            RestRequest::CreateForumPost { channel_id, .. } => {
+                format!("{api_base}/channels/{channel_id}/threads")
             }
             RestRequest::JoinThread { thread_id } => {
                 format!("{api_base}/channels/{thread_id}/thread-members/@me")
@@ -319,7 +324,7 @@ impl RestRequest {
             RestRequest::AddReaction { channel_id, .. } | RestRequest::RemoveReaction { channel_id, .. } => {
                 format!("{} /channels/{channel_id}/reactions", self.method())
             }
-            RestRequest::CreateThreadFromMessage { channel_id, .. } => {
+            RestRequest::CreateThreadFromMessage { channel_id, .. } | RestRequest::CreateForumPost { channel_id, .. } => {
                 format!("POST /channels/{channel_id}/threads")
             }
             RestRequest::JoinThread { thread_id } => {
@@ -370,6 +375,13 @@ impl RestRequest {
             RestRequest::AddFriendByName { username } => RequestBody::Json(json!({ "username": username })),
             RestRequest::CreateThreadFromMessage { name, .. } => {
                 RequestBody::Json(json!({ "name": name, "auto_archive_duration": 1440 }))
+            }
+            RestRequest::CreateForumPost { name, content, .. } => {
+                RequestBody::Json(json!({
+                    "name": name,
+                    "message": { "content": content },
+                    "auto_archive_duration": 1440,
+                }))
             }
             RestRequest::GuildEdit { name, .. } => RequestBody::Json(json!({ "name": name })),
             RestRequest::CreateGuildChannel { name, kind, .. } => {
@@ -562,7 +574,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::CreateDm { .. } => serde_json::from_value::<Channel>(value)
             .map(RestOutcome::DmCreated)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad channel payload: {e}"), retry_after: None }),
-        RestRequest::CreateThreadFromMessage { .. } => serde_json::from_value::<Channel>(value)
+        RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } => serde_json::from_value::<Channel>(value)
             .map(RestOutcome::ThreadCreated)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad thread payload: {e}"), retry_after: None }),
         // Endpoints that answer with 204 No Content (or an ignored body).
@@ -943,6 +955,21 @@ mod tests {
             RequestBody::Json(body) => {
                 assert_eq!(body["name"], "hello thread");
                 assert_eq!(body["auto_archive_duration"], 1440);
+            }
+            _ => panic!("expected a JSON body"),
+        }
+
+        let post = RestRequest::CreateForumPost {
+            channel_id: 7,
+            name: "How do I X?".into(),
+            content: "details inside".into(),
+        };
+        assert_eq!(post.method(), "POST");
+        assert_eq!(post.path("https://x/api"), "https://x/api/channels/7/threads");
+        match post.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "How do I X?");
+                assert_eq!(body["message"]["content"], "details inside");
             }
             _ => panic!("expected a JSON body"),
         }

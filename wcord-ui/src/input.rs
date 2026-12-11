@@ -410,6 +410,40 @@ impl WcordApp {
             return;
         }
 
+        // Forum post title field has its own key routing while focused.
+        if self.screen == Screen::Main && self.forum_create && self.forum_title_focus {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.forum_create = false;
+                    self.forum_title_focus = false;
+                    self.forum_title.clear();
+                }
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+                    self.forum_title_focus = false;
+                    self.composer_focused = true;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.forum_title.backspace();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.forum_title.delete();
+                }
+                Key::Named(NamedKey::ArrowLeft) => self.forum_title.left(),
+                Key::Named(NamedKey::ArrowRight) => self.forum_title.right(),
+                Key::Named(NamedKey::Home) => self.forum_title.home(),
+                Key::Named(NamedKey::End) => self.forum_title.end(),
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            self.forum_title.insert(text);
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         match self.screen {
             Screen::Login => match &key.logical_key {                Key::Named(NamedKey::Enter) => self.submit_login(),
                 Key::Named(NamedKey::Escape) => {
@@ -533,6 +567,10 @@ impl WcordApp {
         if self.search_open {
             self.search.insert(text);
             self.refresh_search();
+            return;
+        }
+        if self.forum_create && self.forum_title_focus {
+            self.forum_title.insert(text);
             return;
         }
         match self.screen {
@@ -1239,8 +1277,29 @@ impl WcordApp {
             }
             return;
         }
+        if self.hit.forum_create_button.w > 0.0 && self.hit.forum_create_button.contains(position) {
+            self.forum_create = !self.forum_create;
+            if self.forum_create {
+                self.forum_title_focus = true;
+                self.composer_focused = false;
+            }
+            self.dirty = true;
+            return;
+        }
+        if self.hit.forum_title_field.w > 0.0 && self.hit.forum_title_field.contains(position) {
+            self.forum_title_focus = true;
+            self.composer_focused = false;
+            return;
+        }
+        if let Some((post_id, _)) = self.hit.forum_post_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            self.forum_create = false;
+            self.forum_title_focus = false;
+            self.select_channel(post_id);
+            return;
+        }
         if self.hit.composer.contains(position) {
             self.composer_focused = true;
+            self.forum_title_focus = false;
             return;
         }
         if self.hit.messages_area.contains(position) {
@@ -2159,6 +2218,55 @@ mod tests {
         assert!(!app.screen_sharing);
         app.on_click(glam::Vec2::new(cam.x + cam.w / 2.0, cam.y + cam.h / 2.0));
         assert!(!app.camera_on, "camera button stops publishing");
+    }
+
+    #[test]
+    fn forum_create_flow_posts_and_opens_posts() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+                {"id": "20", "type": 15, "name": "help-forum", "guild_id": "10", "position": 1},
+                {"id": "21", "type": 11, "name": "How do I compile?", "guild_id": "10", "parent_id": "20", "owner_id": "1", "message_count": 3, "last_message_id": "300", "thread_metadata": {"archived": false, "locked": false, "auto_archive_duration": 60}}
+            ],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        app.select_channel(20);
+
+        // Clicking a post opens its thread.
+        app.draw(&mut canvas);
+        let row = app.hit.forum_post_rows.iter().find(|(id, _)| *id == 21).map(|(_, r)| *r).expect("post row");
+        app.on_click(glam::Vec2::new(row.x + 10.0, row.y + 10.0));
+        assert_eq!(app.active_channel, Some(21), "post row opens the thread");
+
+        // Back in the forum: Create Post arms compose mode; sending
+        // publishes with the title taken from the title field.
+        app.select_channel(20);
+        app.draw(&mut canvas);
+        let btn = app.hit.forum_create_button;
+        assert!(btn.w > 0.0, "create post button drawn");
+        app.on_click(glam::Vec2::new(btn.x + btn.w / 2.0, btn.y + btn.h / 2.0));
+        assert!(app.forum_create && app.forum_title_focus);
+        app.forum_title.set("How do I compile?");
+        app.composer.set("asking for a friend");
+        app.send_composer();
+        assert!(!app.forum_create, "compose mode closes after sending");
+        assert!(app.forum_title.is_empty() && app.composer.is_empty());
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::CreateForumPost { channel_id: 20 })),
+            "a forum post request is pending"
+        );
     }
 
     #[test]

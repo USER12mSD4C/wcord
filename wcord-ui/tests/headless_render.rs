@@ -1191,6 +1191,48 @@ fn local_preview_frame_becomes_my_stage_tile_and_clears() {
 }
 
 #[test]
+fn forum_view_lists_posts_and_hides_the_composer() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [
+            {"id": "20", "type": 15, "name": "help-forum", "guild_id": "10", "position": 0},
+            {"id": "21", "type": 11, "name": "How do I compile?", "guild_id": "10", "parent_id": "20", "owner_id": "2", "message_count": 7, "last_message_id": "300", "thread_metadata": {"archived": false, "locked": false, "auto_archive_duration": 60}},
+            {"id": "22", "type": 11, "name": "Postmortem", "guild_id": "10", "parent_id": "20", "owner_id": "1", "message_count": 2, "last_message_id": "200", "thread_metadata": {"archived": false, "locked": true, "auto_archive_duration": 60}}
+        ],
+        "members": [
+            {"user": {"id": "1", "username": "alice"}},
+            {"user": {"id": "2", "username": "bob"}}
+        ],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.active_guild = Some(10);
+    app.active_channel = Some(20);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("How do I compile?"), "{text}");
+    assert!(text.contains("Postmortem"), "{text}");
+    assert!(text.contains("bob - 7 messages"), "{text}");
+    assert!(text.contains("Locked"), "{text}");
+    assert!(text.contains("Create Post"), "{text}");
+    assert_eq!(app.hit.forum_post_rows.len(), 2);
+    assert_eq!(app.hit.composer.w, 0.0, "no message composer in the forum list");
+
+    // Create mode: title field and composer appear.
+    app.forum_create = true;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(app.hit.forum_title_field.w > 0.0);
+    assert!(app.hit.composer.w > 0.0);
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

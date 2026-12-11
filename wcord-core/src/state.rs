@@ -194,6 +194,22 @@ impl ClientState {
         }
     }
 
+    /// Posts of a forum channel (its threads), newest activity first.
+    /// Archived posts are excluded, like Discord's default view.
+    pub fn forum_posts(&self, forum_id: Snowflake) -> Vec<&Channel> {
+        let mut posts: Vec<&Channel> = self
+            .channels
+            .values()
+            .filter(|c| {
+                c.is_thread()
+                    && c.parent_id == Some(forum_id)
+                    && !c.thread_metadata.as_ref().map(|m| m.archived).unwrap_or(false)
+            })
+            .collect();
+        posts.sort_by_key(|c| std::cmp::Reverse(c.last_message_id.unwrap_or(c.id)));
+        posts
+    }
+
     pub fn dm_channels(&self) -> Vec<Snowflake> {
         let mut ids: Vec<Snowflake> = self
             .private_channels
@@ -1041,6 +1057,26 @@ mod tests {
             })
             .collect();
         assert_eq!(listed, vec![21, 22, 23], "stage and forum channels list like text channels");
+    }
+
+    #[test]
+    fn forum_posts_sorted_and_unarchived() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [
+                {"id": "20", "type": 15, "name": "help", "guild_id": "10"},
+                {"id": "21", "type": 11, "name": "older post", "guild_id": "10", "parent_id": "20", "last_message_id": "100", "thread_metadata": {"archived": false, "locked": false, "auto_archive_duration": 60}},
+                {"id": "22", "type": 11, "name": "newer post", "guild_id": "10", "parent_id": "20", "last_message_id": "300", "thread_metadata": {"archived": false, "locked": true, "auto_archive_duration": 60}},
+                {"id": "23", "type": 11, "name": "archived post", "guild_id": "10", "parent_id": "20", "last_message_id": "400", "thread_metadata": {"archived": true, "locked": false, "auto_archive_duration": 60}},
+                {"id": "24", "type": 11, "name": "other forum post", "guild_id": "10", "parent_id": "99", "last_message_id": "500"}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let posts: Vec<u64> = state.forum_posts(20).iter().map(|c| c.id).collect();
+        assert_eq!(posts, vec![22, 21]);
     }
 
     #[test]

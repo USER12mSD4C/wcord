@@ -2487,6 +2487,12 @@ impl WcordApp {
             return;
         }
 
+        // Forums list their posts (threads) instead of messages.
+        if active_kind == Some(wcord_core::discord::model::CHANNEL_FORUM) {
+            self.draw_forum_view(paint, chat);
+            return;
+        }
+
         let pins = Rect::new(pins_x, chat.y + 12.0, 30.0, 24.0);
         if hovered(self.mouse, pins) {
             paint.rounded(pins, 5.0, self.theme.background_hover);
@@ -3137,6 +3143,149 @@ impl WcordApp {
             self.hit.call_hangup = hangup;
         }
         50.0
+    }
+
+    /// Forum channel view: the post list, plus an inline create-post
+    /// composer (title field + message box) when composing.
+    fn draw_forum_view(&mut self, paint: &mut Paint, chat: Rect) {
+        let Some(forum_id) = self.active_channel else { return };
+        let panel = Rect::new(
+            chat.x + FRAME_GAP,
+            chat.y + HEADER_H + FRAME_GAP,
+            chat.w - FRAME_GAP * 2.0,
+            chat.h - HEADER_H - FRAME_GAP * 2.0,
+        );
+        paint.rounded(panel, PANEL_RADIUS, self.theme.background_primary);
+
+        // Snapshot post data first: drawing takes &mut self.
+        #[allow(clippy::type_complexity)]
+        let posts: Vec<(Snowflake, String, Option<Snowflake>, u32, bool, Option<Snowflake>, String)> = self
+            .state
+            .forum_posts(forum_id)
+            .iter()
+            .map(|post| {
+                let snippet = self
+                    .state
+                    .messages(post.id)
+                    .next()
+                    .map(|m| {
+                        let line = m.content.lines().next().unwrap_or("");
+                        truncate_width(&display_text(line), 220.0, SMALL_FONT, false)
+                    })
+                    .unwrap_or_default();
+                (
+                    post.id,
+                    post.name.clone().unwrap_or_default(),
+                    post.owner_id,
+                    post.message_count.unwrap_or(0),
+                    post.thread_metadata.as_ref().map(|t| t.locked).unwrap_or(false),
+                    post.last_message_id,
+                    snippet,
+                )
+            })
+            .collect();
+
+        paint.text_top(
+            panel.x + 16.0,
+            panel.y + 14.0,
+            &format!("{} posts", posts.len()),
+            13.0,
+            self.theme.text_muted,
+            false,
+        );
+        if !self.forum_create {
+            let btn = Rect::new(panel.right() - 128.0, panel.y + 8.0, 112.0, 32.0);
+            paint.rounded(btn, 8.0, self.theme.accent);
+            if hovered(self.mouse, btn) {
+                paint.rounded(btn, 8.0, self.theme.background_hover);
+            }
+            paint.centered_text(btn.x + btn.w / 2.0, btn.y + 18.0, "Create Post", 13.0, [1.0; 4], true);
+            self.hit.forum_create_button = btn;
+        }
+
+        let compose_h = 124.0;
+        let list_bottom = if self.forum_create { panel.bottom() - compose_h } else { panel.bottom() - 8.0 };
+        let mut y = panel.y + 48.0;
+        if posts.is_empty() && !self.forum_create {
+            paint.text_top(panel.x + 16.0, y + 8.0, "No posts yet - create the first one.", 13.0, self.theme.text_muted, false);
+        }
+        for (post_id, name, owner_id, count, locked, last_id, snippet) in &posts {
+            let row = Rect::new(panel.x + 8.0, y, panel.w - 16.0, 58.0);
+            if row.bottom() > list_bottom {
+                break;
+            }
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 6.0, self.theme.background_hover);
+            }
+            let avatar_rect = Rect::new(row.x + 10.0, row.y + 11.0, 36.0, 36.0);
+            let avatar_url = owner_id
+                .and_then(|id| self.state.user(id))
+                .and_then(|user| crate::media::avatar_url(user, 64));
+            let center = Vec2::new(avatar_rect.x + 18.0, avatar_rect.y + 18.0);
+            if !self.try_draw_avatar_image(paint, avatar_rect, avatar_url, 18.0) {
+                paint.circle(center, 18.0, avatar_color(owner_id.unwrap_or(0)));
+                paint.centered_text(center.x, center.y + 4.0, "?", 13.0, [1.0; 4], false);
+            }
+            let unread = match (self.state.last_read(*post_id), last_id) {
+                (Some(read), Some(last)) => *last > read,
+                _ => false,
+            };
+            let text_x = row.x + 58.0;
+            paint.text_clipped(
+                text_x,
+                row.y + 14.0,
+                name,
+                15.0,
+                if unread { self.theme.text_bright } else { self.theme.text_normal },
+                unread,
+                row.right() - text_x - 12.0,
+            );
+            let author = owner_id.map(|id| self.state.user_name(id)).unwrap_or_else(|| "unknown".into());
+            let mut sub = format!("{author} - {count} messages");
+            if *locked {
+                sub.push_str(" - Locked");
+            }
+            if !snippet.is_empty() {
+                sub.push_str(&format!(" - {snippet}"));
+            }
+            paint.text_clipped(text_x, row.y + 36.0, &sub, SMALL_FONT, self.theme.text_muted, false, row.right() - text_x - 12.0);
+            self.hit.forum_post_rows.push((*post_id, row));
+            y += 62.0;
+        }
+
+        if self.forum_create {
+            let title_field = Rect::new(panel.x + 16.0, panel.bottom() - compose_h, panel.w - 32.0, 38.0);
+            paint.rounded(
+                title_field,
+                8.0,
+                if self.forum_title_focus {
+                    self.theme.background_input
+                } else {
+                    with_alpha(self.theme.background_input, 0.7)
+                },
+            );
+            let shown = display_text(&self.forum_title.text);
+            if shown.is_empty() {
+                paint.text_top(title_field.x + 12.0, title_field.y + 12.0, "Post title", 14.0, self.theme.text_muted, false);
+            } else {
+                paint.text_clipped(title_field.x + 12.0, title_field.y + 12.0, &shown, 14.0, self.theme.text_bright, false, title_field.w - 24.0);
+                if self.forum_title_focus {
+                    let before: String = shown.chars().take(self.forum_title.cursor).collect();
+                    let cx = title_field.x + 12.0 + text_width(&before, 14.0, false);
+                    paint.rounded(Rect::new(cx, title_field.y + 9.0, 2.0, 20.0), 1.0, self.theme.accent);
+                }
+            }
+            self.hit.forum_title_field = title_field;
+
+            let inner_width = panel.w - 32.0 - 48.0;
+            let display_composer = display_text(&self.composer.text);
+            let lines = wrap_text(&display_composer, inner_width, MSG_FONT, false).len().clamp(1, 3) as f32;
+            let composer_h = (12.0 + lines * MSG_LINE_H + 10.0).max(46.0).min(compose_h - 46.0);
+            let composer = Rect::new(panel.x + 16.0, title_field.bottom() + 8.0, panel.w - 32.0, composer_h);
+            self.hit.composer = composer;
+            self.draw_composer(paint, composer, inner_width, 0.0);
+            self.draw_mentions(paint, composer);
+        }
     }
 
     /// Full-height voice channel view: the stage fills the chat column
