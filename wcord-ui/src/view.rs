@@ -20,7 +20,10 @@ const RAIL_W: f32 = 64.0;
 const SIDEBAR_FRACTION: f32 = 0.208;
 const MEMBER_FRACTION: f32 = 0.192;
 const HEADER_H: f32 = 48.0;
-const STATUS_H: f32 = 22.0;
+/// Gap between the window frame and each panel, and between panels.
+/// Real Discord floats inset rounded panels on a #1c1f26 frame.
+const FRAME_GAP: f32 = 8.0;
+const PANEL_RADIUS: f32 = 10.0;
 const MSG_LINE_H: f32 = 19.0;
 const MSG_FONT: f32 = 15.0;
 const SMALL_FONT: f32 = 12.0;
@@ -1609,13 +1612,16 @@ impl WcordApp {
     // ----------------------------------------------------------------- main
 
     fn draw_main(&mut self, paint: &mut Paint, screen: Rect) {
-        let content_h = screen.h - STATUS_H;
-        let rail = Rect::new(0.0, 0.0, RAIL_W, content_h);
+        // Panels float on the frame surface with gaps between them, like
+        // real Discord: rail, sidebar, chat and members are separate
+        // rounded panels inset FRAME_GAP from the window edges.
+        let content_h = screen.h - FRAME_GAP * 2.0;
+        let rail = Rect::new(FRAME_GAP, FRAME_GAP, RAIL_W, content_h);
         // Keep the chat usable on narrow windows by shrinking the panels.
         let sidebar_w = (screen.w * SIDEBAR_FRACTION)
             .clamp(180.0, 340.0)
             .min((screen.w - RAIL_W - 160.0).max(180.0));
-        let sidebar = Rect::new(RAIL_W, 0.0, sidebar_w, content_h);
+        let sidebar = Rect::new(rail.right() + FRAME_GAP, FRAME_GAP, sidebar_w, content_h);
         let members_visible = self.config.show_member_list
             && self.active_guild.is_some()
             && screen.w > 860.0;
@@ -1623,19 +1629,21 @@ impl WcordApp {
             .clamp(170.0, 310.0)
             .min((screen.w - RAIL_W - sidebar_w - 240.0).max(0.0));
         let members = if members_visible && member_w >= 180.0 {
-            Some(Rect::new(screen.w - member_w, 0.0, member_w, content_h))
+            Some(Rect::new(screen.w - FRAME_GAP - member_w, FRAME_GAP, member_w, content_h))
         } else {
             None
         };
-        let right = members.map(|m| m.x).unwrap_or(screen.w);
-        let chat = Rect::new(sidebar.right(), 0.0, right - sidebar.right(), content_h);
+        let right = members.map(|m| m.x - FRAME_GAP).unwrap_or(screen.w - FRAME_GAP);
+        let chat = Rect::new(sidebar.right() + FRAME_GAP, FRAME_GAP, right - sidebar.right() - FRAME_GAP, content_h);
 
-        paint.rect(screen, self.theme.background_primary);
-        paint.rect(rail, self.theme.background_rail);
-        paint.rect(sidebar, self.theme.background_secondary);
+        paint.rect(screen, self.theme.background_tertiary);
+        paint.rounded(rail, PANEL_RADIUS, self.theme.background_rail);
+        paint.rounded(sidebar, PANEL_RADIUS, self.theme.background_secondary);
         if let Some(members) = members {
-            paint.rect(members, self.theme.background_secondary);
+            paint.rounded(members, PANEL_RADIUS, self.theme.background_secondary);
         }
+        // The chat column paints its own header/messages panels in
+        // draw_chat so the gap between them shows the frame colour.
 
         self.hit.rail_area = rail;
         self.hit.sidebar_area = sidebar;
@@ -1647,7 +1655,6 @@ impl WcordApp {
             self.hit.members_area = members;
             self.draw_members(paint, members);
         }
-        self.draw_status_bar(paint, Rect::new(0.0, content_h, screen.w, STATUS_H));
     }
 
     fn draw_guild_rail(&mut self, paint: &mut Paint, rail: Rect) {
@@ -1781,20 +1788,14 @@ impl WcordApp {
                 .unwrap_or_else(|| "Server".into()),
             None => "Direct Messages".into(),
         };
-        paint.rect(sidebar, self.theme.background_secondary);
-        paint.rect(
-            Rect::new(sidebar.x, sidebar.y, sidebar.w, HEADER_H),
-            self.theme.background_secondary,
-        );
-        paint.rect(
-            Rect::new(sidebar.x, sidebar.bottom() - 1.0, sidebar.w, 1.0),
-            with_alpha(self.theme.border, 0.8),
-        );
-        paint.text_top(sidebar.x + 16.0, 15.0, &title, 15.0, self.theme.text_bright, false);
+        // The sidebar panel itself is painted by draw_main (rounded, on
+        // the frame colour); only its contents are drawn here.
+        paint.text_top(sidebar.x + 16.0, sidebar.y + 15.0, &title, 15.0, self.theme.text_bright, false);
 
-        // Bottom user panel (avatar, name, status, settings).
+        // Bottom user panel (avatar, name, status, settings), separated
+        // from the channel list by a frame-colour gap like real Discord.
         let panel_h = 54.0;
-        let content_bottom = sidebar.bottom() - panel_h;
+        let content_bottom = sidebar.bottom() - panel_h - FRAME_GAP * 2.0;
         let mut y = HEADER_H + 8.0 - self.channel_scroll;
         let row_width = sidebar.w - 16.0;
         let mut max_y = HEADER_H;
@@ -2084,9 +2085,13 @@ impl WcordApp {
         self.channel_scroll = self.channel_scroll.clamp(0.0, self.max_channel_scroll);
 
         // Bottom user panel, like Discord's: avatar, name, status, settings.
-        let panel = Rect::new(sidebar.x, content_bottom, sidebar.w, panel_h);
-        paint.rect(panel, self.theme.background_rail);
-        paint.rect(Rect::new(panel.x, panel.y, panel.w, 1.0), with_alpha(self.theme.border, 0.8));
+        let panel = Rect::new(
+            sidebar.x + FRAME_GAP,
+            content_bottom + FRAME_GAP,
+            sidebar.w - FRAME_GAP * 2.0,
+            panel_h,
+        );
+        paint.rounded(panel, 8.0, self.theme.background_rail);
         let me = self.state.me.clone();
         let (name, id, avatar_url, initials) = match &me {
             Some(user) => (
@@ -2104,7 +2109,20 @@ impl WcordApp {
         }
         paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - 196.0, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - 196.0);
         paint.circle(Vec2::new(panel.x + 56.0, panel.y + 36.0), 3.0, self.status_color(&self.config.status));
-        paint.text_in(Rect::new(panel.x + 64.0, panel.y + 27.0, panel.w - 208.0, 18.0), &self.config.status, 11.0, self.theme.text_muted, false, panel.w - 208.0);
+        // Second line: transient notes (rate limits, voice joins, network
+        // log lines) win over the configured presence text.
+        let subline = if !self.status_line.is_empty() {
+            self.status_line.clone()
+        } else {
+            match self.state.connection {
+                Connection::Online => self.config.status.clone(),
+                Connection::Connecting => "connecting".into(),
+                Connection::Reconnecting => "reconnecting".into(),
+                Connection::Fatal => "error".into(),
+                Connection::Offline => "offline".into(),
+            }
+        };
+        paint.text_in(Rect::new(panel.x + 64.0, panel.y + 27.0, panel.w - 208.0, 18.0), &subline, 11.0, self.theme.text_muted, false, panel.w - 208.0);
 
         // Leave voice / screen share / mic / deafen / settings.
         let leave = Rect::new(panel.right() - 186.0, panel.y + 14.0, 32.0, 26.0);
@@ -2162,14 +2180,12 @@ impl WcordApp {
             self.draw_friends(paint, chat);
             return;
         }
-        paint.rect(chat, self.theme.background_primary);
-        paint.rect(
+        // Header is its own rounded panel; the frame-colour gap below it
+        // separates it from the messages panel.
+        paint.rounded(
             Rect::new(chat.x, chat.y, chat.w, HEADER_H),
+            PANEL_RADIUS,
             self.theme.background_primary,
-        );
-        paint.rect(
-            Rect::new(chat.x, chat.y + HEADER_H - 1.0, chat.w, 1.0),
-            with_alpha(self.theme.border, 0.9),
         );
 
         let title = self.channel_title();
@@ -2249,17 +2265,21 @@ impl WcordApp {
             + if self.editing.is_some() { 18.0 } else { 0.0 }
             + self.attachments.len() as f32 * 18.0) as f32;
         let composer_h = (12.0 + banners + composer_lines * MSG_LINE_H + 10.0).max(46.0);
-        let composer = Rect::new(chat.x + 16.0, chat.bottom() - 8.0 - composer_h, chat.w - 32.0, composer_h);
+        let composer = Rect::new(chat.x + 16.0, chat.bottom() - FRAME_GAP - composer_h, chat.w - 32.0, composer_h);
         let typing = self.state.typing_names(self.active_channel.unwrap());
         let typing_h = if typing.is_empty() { 0.0 } else { 18.0 };
+        // With no call bar, the messages panel still clears the header
+        // panel by one frame gap.
+        let messages_top = chat.y + HEADER_H + call_h + if call_h == 0.0 { FRAME_GAP } else { 0.0 };
         let messages = Rect::new(
             chat.x,
-            chat.y + HEADER_H + call_h,
+            messages_top,
             chat.w,
-            composer.y - typing_h - (chat.y + HEADER_H + call_h),
+            composer.y - FRAME_GAP - typing_h - messages_top,
         );
         self.hit.messages_area = messages;
         self.hit.composer = composer;
+        paint.rounded(messages, PANEL_RADIUS, self.theme.background_primary);
         self.draw_messages(paint, messages);
         self.draw_voice_video(paint, messages);
         self.draw_composer(paint, composer, inner_width, banners);
@@ -3372,21 +3392,18 @@ impl WcordApp {
         paint.clip = Some(area);
         let rows = self.state.member_rows(guild_id);
         let online = rows.iter().filter(|r| r.status != "offline").count();
-        paint.rect(
-            Rect::new(area.x, area.y, area.w, HEADER_H),
-            self.theme.background_secondary,
-        );
-        paint.text_top(area.x + 16.0, 15.0, "Members", 15.0, self.theme.text_bright, false);
+        // Panel background is painted (rounded) by draw_main.
+        paint.text_top(area.x + 16.0, area.y + 15.0, "Members", 15.0, self.theme.text_bright, false);
         paint.text_top(
             area.x + 16.0,
-            34.0,
+            area.y + 34.0,
             &format!("{online} online - {}", rows.len()),
             11.0,
             self.theme.text_muted,
             false,
         );
         paint.rect(
-            Rect::new(area.x, area.y + HEADER_H - 1.0, area.w, 1.0),
+            Rect::new(area.x + 8.0, area.y + HEADER_H - 1.0, area.w - 16.0, 1.0),
             with_alpha(self.theme.border, 0.8),
         );
         let mouse = self.mouse;
@@ -3437,13 +3454,17 @@ impl WcordApp {
         };
         let old_clip = paint.clip;
         paint.clip = Some(chat);
-        paint.rect(chat, self.theme.background_primary);
-        paint.rect(Rect::new(chat.x, chat.y, chat.w, HEADER_H), self.theme.background_primary);
-        paint.rect(
-            Rect::new(chat.x, chat.y + HEADER_H - 1.0, chat.w, 1.0),
-            with_alpha(self.theme.border, 0.8),
+        paint.rounded(
+            Rect::new(chat.x, chat.y, chat.w, HEADER_H),
+            PANEL_RADIUS,
+            self.theme.background_primary,
         );
-        paint.text_top(chat.x + 16.0, 15.0, "Friends", 15.0, self.theme.text_bright, false);
+        paint.rounded(
+            Rect::new(chat.x, chat.y + HEADER_H + FRAME_GAP, chat.w, chat.h - HEADER_H - FRAME_GAP),
+            PANEL_RADIUS,
+            self.theme.background_primary,
+        );
+        paint.text_top(chat.x + 16.0, chat.y + 15.0, "Friends", 15.0, self.theme.text_bright, false);
 
         let relationships = self.relationships.clone();
         let sections: [(&str, u8); 4] = [
@@ -3684,50 +3705,6 @@ impl WcordApp {
         paint.clip = old_clip;
     }
 
-    fn draw_status_bar(&mut self, paint: &mut Paint, area: Rect) {
-        let old_clip = paint.clip;
-        paint.clip = Some(area);
-        paint.rect(area, self.theme.background_tertiary);
-        paint.rect(
-            Rect::new(area.x, area.y, area.w, 1.0),
-            with_alpha(self.theme.border, 0.9),
-        );
-        let (color, label) = match self.state.connection {
-            Connection::Online => (self.theme.success, "online"),
-            Connection::Connecting => (self.theme.warning, "connecting"),
-            Connection::Reconnecting => (self.theme.warning, "reconnecting"),
-            Connection::Fatal => (self.theme.danger, "error"),
-            Connection::Offline => (self.theme.status_offline, "offline"),
-        };
-        paint.circle(Vec2::new(area.x + 10.0, area.y + 11.0), 4.0, color);
-        paint.text_top(area.x + 20.0, area.y + 4.0, label, 11.0, self.theme.text_muted, false);
-        let note = if self.status_line.is_empty() {
-            self.state.connection_note.clone()
-        } else {
-            self.status_line.clone()
-        };
-        if !note.is_empty() {
-            paint.text_clipped(area.x + 80.0, area.y + 4.0 + 11.0 * 0.8, &note, 11.0, self.theme.text_muted, false, area.w * 0.4);
-        }
-        let right = format!(
-            "{}  |  plugins {}  |  {}  |  settings",
-            self.active_channel_name(),
-            self.plugin_count(),
-            self.me_tag()
-        );
-        if let Some(name) = &self.playing_audio {
-            let label = format!("playing {name}");
-            let label_w = text_width(&label, 11.0, false);
-            let x = area.right() - 16.0 - text_width(&right, 11.0, false) - 20.0 - label_w;
-            paint.text_top(x, area.y + 4.0, &label, 11.0, self.theme.accent, false);
-            let stop = Rect::new(x - 16.0, area.y + 4.0, 12.0, 12.0);
-            icon(paint, stop, ICON_STOP, 12.0, self.theme.danger);
-            self.hit.audio_stop = stop;
-        }
-        paint.text_clipped(area.right() - 16.0 - text_width(&right, 11.0, false), area.y + 4.0 + 11.0 * 0.8, &right, 11.0, self.theme.text_muted, false, area.w * 0.5);
-        self.hit.settings_buttons.push(Rect::new(area.right() - 70.0, area.y, 60.0, area.h));
-        paint.clip = old_clip;
-    }
 
     // -------------------------------------------------------------- search
 
@@ -4214,7 +4191,7 @@ impl WcordApp {
         let width = (screen.w * 0.5).min(520.0);
         let lines = wrap_text(&toast.text, width - 24.0, 12.0, false);
         let height = 12.0 + lines.len().min(3) as f32 * 16.0;
-        let rect = Rect::new(screen.w - width - 16.0, screen.h - STATUS_H - height - 12.0, width, height);
+        let rect = Rect::new(screen.w - width - 16.0 - FRAME_GAP, screen.h - height - 12.0 - FRAME_GAP, width, height);
         paint.rounded(rect, 8.0, self.theme.background_tertiary);
         paint.bordered(rect, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.warning, 0.6));
         for (i, line) in lines.iter().take(3).enumerate() {

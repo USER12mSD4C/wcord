@@ -47,14 +47,16 @@ impl Theme {
     pub fn midnight() -> Self {
         Self {
             name: "midnight".into(),
-            background_primary: c(0x313338ff),
-            background_secondary: c(0x2b2d31ff),
-            background_rail: c(0x1e1f22ff),
-            background_tertiary: c(0x232428ff),
-            background_input: c(0x383a40ff),
-            background_hover: c(0x35373cff),
-            background_selected: c(0x404249ff),
-            background_message_hover: c(0x2e3035ff),
+            // Palette measured from Discord's current dark theme:
+            // #16181d base, #1c1f26 secondary surface, #23272f raised.
+            background_primary: c(0x16181dff),
+            background_secondary: c(0x16181dff),
+            background_rail: c(0x16181dff),
+            background_tertiary: c(0x1c1f26ff),
+            background_input: c(0x1c1f26ff),
+            background_hover: c(0x262a32ff),
+            background_selected: c(0x2e333cff),
+            background_message_hover: c(0x1b1e24ff),
             accent: c(0x5865f2ff),
             danger: c(0xf23f43ff),
             success: c(0x23a55aff),
@@ -63,12 +65,12 @@ impl Theme {
             text_muted: c(0x949ba4ff),
             text_bright: c(0xf2f3f5ff),
             text_link: c(0x00a8fcff),
-            border: c(0x1f2023ff),
+            border: c(0x1c1f26ff),
             status_online: c(0x23a55aff),
             status_idle: c(0xf0b232ff),
             status_dnd: c(0xf23f43ff),
             status_offline: c(0x80848eff),
-            mention_bg: c(0x3c3f45ff),
+            mention_bg: c(0x2f3540ff),
         }
     }
 
