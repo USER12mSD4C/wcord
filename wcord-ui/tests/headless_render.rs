@@ -1303,6 +1303,36 @@ fn bot_chip_and_edited_marker_are_drawn() {
 }
 
 #[test]
+fn reply_preview_is_a_jump_target() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "answering you",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:52:20.123000+00:00",
+        "referenced_message": {
+            "id": "20", "channel_id": "11", "content": "hello from headless",
+            "author": {"id": "1", "username": "alice"},
+            "timestamp": "2026-12-08T15:51:20.123000+00:00"
+        },
+        "message_reference": {"message_id": "20", "channel_id": "11"}
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(
+        app.hit.reply_jumps.iter().any(|(c, m, _)| *c == 11 && *m == 20),
+        "reply preview registered as a jump target: {:?}",
+        app.hit.reply_jumps
+    );
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

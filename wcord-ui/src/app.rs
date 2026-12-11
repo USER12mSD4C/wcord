@@ -501,6 +501,8 @@ pub struct Hitboxes {
     pub mark_read_bar: Rect,
     /// Clickable URLs inside message content.
     pub link_buttons: Vec<(String, Rect)>,
+    /// Clickable reply previews: jump to the referenced message.
+    pub reply_jumps: Vec<(Snowflake, Snowflake, Rect)>,
     /// Forum view controls.
     pub forum_create_button: Rect,
     pub forum_title_field: Rect,

@@ -374,6 +374,8 @@ pub struct MsgPlan {
     mentioned: bool,
     content: Vec<String>,
     reply: Option<String>,
+    /// (channel, message) the reply preview jumps to when clicked.
+    reply_target: Option<(Snowflake, Snowflake)>,
     attachments: Vec<AttachmentPlan>,
     images: Vec<ImagePlan>,
     reaction_rows: Vec<Vec<Reaction>>,
@@ -530,6 +532,11 @@ impl WcordApp {
             lines.push("... (message truncated)".into());
         }
 
+        let reply_target = message
+            .message_reference
+            .as_ref()
+            .and_then(|r| r.message_id.map(|id| (r.channel_id.unwrap_or(message.channel_id), id)))
+            .or_else(|| message.referenced_message.as_ref().map(|m| (message.channel_id, m.id)));
         let reply = message.referenced_message.as_ref().map(|referenced| {
             // Media-only messages have no text; say what they contain instead
             // of leaving an empty "> author:" line.
@@ -786,6 +793,7 @@ impl WcordApp {
             mentioned,
             content: lines,
             reply,
+            reply_target,
             attachments,
             images,
             reaction_rows,
@@ -3942,9 +3950,17 @@ impl WcordApp {
             if let Some(reply) = &plan.reply {
                 if line_y >= area.y && line_y + 17.0 <= area.bottom() {
                     let reply = reply.clone();
+                    let reply_x = avatar_x + AVATAR + 12.0;
+                    let jump_rect = Rect::new(reply_x, line_y, width, 17.0);
+                    if let Some(target) = plan.reply_target {
+                        self.hit.reply_jumps.push((target.0, target.1, jump_rect));
+                        if hovered(mouse, jump_rect) {
+                            paint.rounded(jump_rect, 4.0, with_alpha(self.theme.background_hover, 0.6));
+                        }
+                    }
                     self.draw_emoji_text(
                         paint,
-                        avatar_x + AVATAR + 12.0,
+                        reply_x,
                         line_y + 11.0,
                         &reply,
                         11.0,

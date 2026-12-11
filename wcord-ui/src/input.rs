@@ -1202,6 +1202,16 @@ impl WcordApp {
             self.open_url(&url);
             return;
         }
+        if let Some((target_channel, target_message, _)) =
+            self.hit.reply_jumps.iter().find(|(_, _, rect)| rect.contains(position)).cloned()
+        {
+            if self.active_channel != Some(target_channel) {
+                self.select_channel(target_channel);
+            }
+            self.pending_jump = Some((target_channel, target_message));
+            self.dirty = true;
+            return;
+        }
         if self.hit.mark_read_bar.w > 0.0 && self.hit.mark_read_bar.contains(position) {
             if let Some(channel) = self.active_channel {
                 self.unread_anchor.remove(&channel);
@@ -2445,6 +2455,38 @@ mod tests {
         // Pressing at the far left mutes that user.
         app.on_click(glam::Vec2::new(track.x, track.y + track.h / 2.0));
         assert_eq!(app.user_volume(user), 0.0);
+    }
+
+    #[test]
+    fn clicking_a_reply_preview_jumps_to_the_original() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Message;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "21", "channel_id": "11", "content": "answering you",
+            "author": {"id": "1", "username": "alice"},
+            "timestamp": "2026-12-08T15:52:20.123000+00:00",
+            "referenced_message": {
+                "id": "20", "channel_id": "11", "content": "menu me",
+                "author": {"id": "1", "username": "alice"},
+                "timestamp": "2026-12-08T15:51:20.123000+00:00"
+            },
+            "message_reference": {"message_id": "20", "channel_id": "11"}
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        app.draw(&mut canvas);
+        let (_, _, rect) = app
+            .hit
+            .reply_jumps
+            .iter()
+            .find(|(c, m, _)| *c == 11 && *m == 20)
+            .cloned()
+            .expect("reply jump target");
+        app.on_click(glam::Vec2::new(rect.x + 10.0, rect.y + 8.0));
+        assert_eq!(app.pending_jump, Some((11, 20)));
     }
 
     #[test]
