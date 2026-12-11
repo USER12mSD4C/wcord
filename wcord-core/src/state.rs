@@ -148,7 +148,7 @@ impl ClientState {
         let mut orphans: Vec<&Channel> = guild
             .channels
             .iter()
-            .filter(|c| (c.is_text_like() || c.kind == CHANNEL_VOICE) && c.kind != CHANNEL_DM && c.kind != CHANNEL_GROUP_DM)
+            .filter(|c| (c.is_text_like() || c.is_voice_like()) && c.kind != CHANNEL_DM && c.kind != CHANNEL_GROUP_DM)
             .filter(|c| c.parent_id.is_none_or(|p| !self.channels.contains_key(&p)))
             .collect();
         orphans.sort_by_key(|c| (c.position.unwrap_or(0), c.id));
@@ -166,7 +166,7 @@ impl ClientState {
             let mut children: Vec<&Channel> = guild
                 .channels
                 .iter()
-                .filter(|c| c.parent_id == Some(category.id) && (c.is_text_like() || c.kind == CHANNEL_VOICE) && !c.is_thread())
+                .filter(|c| c.parent_id == Some(category.id) && (c.is_text_like() || c.is_voice_like()) && !c.is_thread())
                 .collect();
             children.sort_by_key(|c| (c.position.unwrap_or(0), c.id));
             for channel in children {
@@ -1012,6 +1012,35 @@ mod tests {
         assert_eq!(state.last_read(11), Some(20), "older acks never move it backwards");
         state.mark_read(11, Some(25));
         assert_eq!(state.last_read(11), Some(25));
+    }
+
+    #[test]
+    fn stage_channels_are_voice_like_and_listed() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [
+                {"id": "20", "type": 4, "name": "cat", "guild_id": "10", "position": 0},
+                {"id": "21", "type": 0, "name": "text", "guild_id": "10", "parent_id": "20", "position": 0},
+                {"id": "22", "type": 13, "name": "stage", "guild_id": "10", "parent_id": "20", "position": 1},
+                {"id": "23", "type": 15, "name": "forum", "guild_id": "10", "parent_id": "20", "position": 2}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        assert!(state.channel(22).unwrap().is_voice_like());
+        assert!(!state.channel(21).unwrap().is_voice_like());
+        assert!(!state.channel(23).unwrap().is_voice_like());
+        let listed: Vec<u64> = state
+            .guild_sidebar(10)
+            .iter()
+            .filter_map(|row| match row {
+                SidebarRow::Channel { id } => Some(*id),
+                SidebarRow::Category { .. } => None,
+            })
+            .collect();
+        assert_eq!(listed, vec![21, 22, 23], "stage and forum channels list like text channels");
     }
 
     #[test]

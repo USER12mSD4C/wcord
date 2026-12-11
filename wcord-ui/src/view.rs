@@ -1988,7 +1988,12 @@ impl WcordApp {
                             let mentions = self.state.mentions(id);
                             let name = self.state.channel_name(id);
                             let is_dm = self.state.channel(id).map(|c| c.is_dm()).unwrap_or(false);
-                            let is_voice = self.state.channel(id).map(|c| c.kind == wcord_core::discord::model::CHANNEL_VOICE).unwrap_or(false);
+                            let is_voice = self.state.channel(id).map(|c| c.is_voice_like()).unwrap_or(false);
+                            let is_forum = self
+                                .state
+                                .channel(id)
+                                .map(|c| c.kind == wcord_core::discord::model::CHANNEL_FORUM)
+                                .unwrap_or(false);
                             let in_voice = is_voice && self.voice_channel == Some(id);
                             let color = if unread > 0 || selected {
                                 self.theme.text_bright
@@ -1996,9 +2001,9 @@ impl WcordApp {
                                 self.theme.text_muted
                             };
                             if is_thread {
-                                // Small branch mark so nested threads are
+                                // Chat-bubble mark so nested threads are
                                 // distinguishable from real channels.
-                                paint.text_top(sidebar.x + 12.0, y + 8.0, ">", 12.0, with_alpha(color, 0.7), false);
+                                icon(paint, Rect::new(sidebar.x + 9.0, y + 8.0, 14.0, 14.0), ICON_CHAT, 13.0, with_alpha(color, 0.8));
                             }
                             if is_voice {
                                 let mark = Rect::new(sidebar.x + 14.0 + indent, y + 7.0, 16.0, 16.0);
@@ -2009,6 +2014,9 @@ impl WcordApp {
                                     color
                                 };
                                 icon(paint, mark, ICON_VOLUME, 15.0, voice_color);
+                            } else if is_forum {
+                                let mark = Rect::new(sidebar.x + 14.0 + indent, y + 7.0, 16.0, 16.0);
+                                icon(paint, mark, ICON_FORUM, 15.0, color);
                             } else {
                                 let marker = if is_dm { "@" } else { "#" };
                                 paint.text_top(sidebar.x + 18.0 + indent, y + 8.0, marker, 14.0, color, false);
@@ -2408,21 +2416,35 @@ impl WcordApp {
         let title = self.channel_title();
         let left_x = chat.x + 16.0;
         let avail_right = search.x - 16.0;
-        let is_voice_view = self
-            .active_channel
-            .and_then(|id| self.state.channel(id))
-            .map(|c| c.kind == wcord_core::discord::model::CHANNEL_VOICE)
-            .unwrap_or(false);
-        let (hash_w, name) = if is_voice_view {
-            icon(paint, Rect::new(left_x, chat.y + 14.0, 18.0, 18.0), ICON_VOLUME, 16.0, self.theme.text_muted);
-            (24.0, title.clone())
-        } else {
-            match title.strip_prefix("# ") {
-                Some(rest) => {
+        let active_kind = self.active_channel.and_then(|id| self.state.channel(id)).map(|c| c.kind);
+        let is_voice_view = matches!(
+            active_kind,
+            Some(wcord_core::discord::model::CHANNEL_VOICE) | Some(wcord_core::discord::model::CHANNEL_STAGE)
+        );
+        let header_glyph = match active_kind {
+            Some(wcord_core::discord::model::CHANNEL_VOICE) | Some(wcord_core::discord::model::CHANNEL_STAGE) => {
+                Some(ICON_VOLUME)
+            }
+            Some(wcord_core::discord::model::CHANNEL_FORUM) => Some(ICON_FORUM),
+            _ => None,
+        };
+        let (hash_w, name) = match title.strip_prefix("# ") {
+            Some(rest) => {
+                if let Some(glyph) = header_glyph {
+                    icon(paint, Rect::new(left_x, chat.y + 14.0, 18.0, 18.0), glyph, 16.0, self.theme.text_muted);
+                    (24.0, rest.to_string())
+                } else {
                     paint.text_clipped(left_x, chat.y + 21.0, "#", 16.0, self.theme.text_muted, false, 20.0);
                     (text_width("#", 16.0, false) + 6.0, rest.to_string())
                 }
-                None => (0.0, title.clone()),
+            }
+            None => {
+                if let Some(glyph) = header_glyph {
+                    icon(paint, Rect::new(left_x, chat.y + 14.0, 18.0, 18.0), glyph, 16.0, self.theme.text_muted);
+                    (24.0, title.clone())
+                } else {
+                    (0.0, title.clone())
+                }
             }
         };
         let name_x = left_x + hash_w;
@@ -2809,7 +2831,7 @@ impl WcordApp {
                     if channel.kind == 4 {
                         continue;
                     }
-                    let voice = channel.kind == wcord_core::discord::model::CHANNEL_VOICE;
+                    let voice = channel.is_voice_like();
                     let name = channel.name.clone().unwrap_or_default();
                     let row = Rect::new(content.x, y, content.w, 30.0);
                     y += 32.0;
@@ -3004,7 +3026,7 @@ impl WcordApp {
                     && self
                         .state
                         .channel(channel_id)
-                        .map(|c| c.is_dm() || c.kind == wcord_core::discord::model::CHANNEL_VOICE)
+                        .map(|c| c.is_dm() || c.is_voice_like())
                         .unwrap_or(false) =>
             {
                 self.voice_participants(channel_id).iter().map(|(id, ..)| *id).collect::<std::collections::HashSet<_>>()

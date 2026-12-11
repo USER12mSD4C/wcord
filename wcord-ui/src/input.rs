@@ -1025,7 +1025,7 @@ impl WcordApp {
 
         if let Some((channel, _)) = self.hit.channel_rows.iter().find(|(_, rect)| rect.contains(position)) {
             let channel = *channel;
-            if self.state.channel(channel).map(|c| c.kind) == Some(wcord_core::discord::model::CHANNEL_VOICE) {
+            if self.state.channel(channel).map(|c| c.is_voice_like()).unwrap_or(false) {
                 // Clicking a voice channel joins it and opens the voice
                 // view, like Discord. Clicking the channel we are
                 // already in just returns to that view.

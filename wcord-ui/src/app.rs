@@ -1664,7 +1664,7 @@ impl WcordApp {
                 .iter()
                 .find_map(|row| match row {
                     wcord_core::SidebarRow::Channel { id }
-                        if self.state.channel(*id).map(|c| c.kind) != Some(wcord_core::discord::model::CHANNEL_VOICE) =>
+                        if !self.state.channel(*id).map(|c| c.is_voice_like()).unwrap_or(false) =>
                     {
                         Some(*id)
                     }
@@ -1776,7 +1776,7 @@ impl WcordApp {
                     .iter()
                     .find_map(|row| match row {
                         wcord_core::SidebarRow::Channel { id }
-                            if self.state.channel(*id).map(|c| c.kind) != Some(wcord_core::discord::model::CHANNEL_VOICE) =>
+                            if !self.state.channel(*id).map(|c| c.is_voice_like()).unwrap_or(false) =>
                         {
                             Some(*id)
                         }
@@ -3225,7 +3225,7 @@ impl WcordApp {
             Some(id) => {
                 let name = self.state.channel_name(id);
                 match self.state.channel(id) {
-                    Some(channel) if channel.is_dm() || channel.kind == wcord_core::discord::model::CHANNEL_VOICE => {
+                    Some(channel) if channel.is_dm() || channel.is_voice_like() => {
                         display_text(&name)
                     }
                     _ => format!("# {}", display_text(&name)),

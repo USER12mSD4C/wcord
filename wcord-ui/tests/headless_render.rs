@@ -1065,6 +1065,41 @@ fn links_are_colored_clickable_and_trailing_punctuation_trimmed() {
 }
 
 #[test]
+fn forum_header_uses_forum_icon_and_stage_opens_voice_view() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [
+            {"id": "16", "type": 15, "name": "ideas", "guild_id": "10", "position": 0},
+            {"id": "17", "type": 13, "name": "Town Hall", "guild_id": "10", "position": 1}
+        ],
+        "members": [],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.active_guild = Some(10);
+
+    // Forum channels get the forum glyph in the header instead of "#".
+    app.active_channel = Some(16);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains('\u{e8af}'), "forum icon drawn: {text}");
+    assert!(text.contains("ideas"), "{text}");
+
+    // Stage channels open the voice view (join panel when not connected).
+    app.active_channel = Some(17);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Join Voice"), "{text}");
+    assert!(app.hit.voice_join.w > 0.0);
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

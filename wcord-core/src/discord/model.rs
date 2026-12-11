@@ -319,10 +319,16 @@ pub const CHANNEL_ANNOUNCEMENT: u8 = 5;
 pub const CHANNEL_STORE: u8 = 6;
 pub const CHANNEL_THREAD: u8 = 11;
 pub const CHANNEL_FORUM: u8 = 15;
+pub const CHANNEL_STAGE: u8 = 13;
 
 impl Channel {
     pub fn is_dm(&self) -> bool {
         matches!(self.kind, CHANNEL_DM | CHANNEL_GROUP_DM)
+    }
+
+    /// Voice channels and stage channels: joinable, no message history.
+    pub fn is_voice_like(&self) -> bool {
+        matches!(self.kind, CHANNEL_VOICE | CHANNEL_STAGE)
     }
 
     pub fn is_thread(&self) -> bool {
