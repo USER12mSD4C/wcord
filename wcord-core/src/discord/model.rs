@@ -525,6 +525,9 @@ pub struct Relationship {
     pub user: User,
     #[serde(default)]
     pub nickname: Option<String>,
+    /// Private note about this user, visible only to us.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// `GET /users/{id}/profile` payload.

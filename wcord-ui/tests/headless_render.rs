@@ -301,6 +301,7 @@ fn friends_view_and_profile_panel_draw() {
             }))
             .unwrap(),
         ),
+        ..Default::default()
     });
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
@@ -1362,6 +1363,42 @@ fn slowmode_blocks_the_next_send_and_shows_a_countdown() {
     app.draw(&mut canvas);
     let text = all_text(&canvas);
     assert!(text.contains("Slowmode is enabled"), "{text}");
+}
+
+#[test]
+fn profile_popout_shows_editable_note_field() {
+    use wcord_core::discord::model::{ProfileDetails, UserProfile};
+    use wcord_ui::app::ProfileView;
+    use wcord_ui::widgets::TextInput;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let profile = UserProfile {
+        user: serde_json::from_value::<User>(serde_json::json!({"id": "2", "username": "bob"})).unwrap(),
+        user_profile: Some(ProfileDetails {
+            bio: Some("hello there".into()),
+            banner: None,
+            accent_color: None,
+            pronouns: None,
+        }),
+        mutual_guilds: Vec::new(),
+        guild_member: None,
+    };
+    app.profile = Some(ProfileView {
+        user_id: 2,
+        loading: false,
+        data: Some(profile),
+        note: TextInput::new("old note"),
+        note_focus: false,
+    });
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("NOTE"), "{text}");
+    assert!(text.contains("old note"), "{text}");
+    assert!(app.hit.profile_note_field.w > 0.0, "note field is clickable");
 }
 
 #[test]

@@ -49,6 +49,8 @@ pub enum RestRequest {
     BlockUser { user_id: Snowflake },
     /// Full profile of a user (bio, banner, mutual servers, guild member).
     FetchUserProfile { user_id: Snowflake },
+    /// Save the private note about a user (profile popout).
+    SetUserNote { user_id: Snowflake, note: String },
     /// Resolve an invite code to its guild/channel preview.
     ResolveInvite { code: String },
     /// Accept an invite and join the guild.
@@ -177,7 +179,7 @@ impl RestRequest {
             | RestRequest::FetchPins { .. }
             | RestRequest::FetchActiveThreads { .. } => "GET",
             RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } => "POST",
-            RestRequest::EditMessage { .. } => "PATCH",
+            RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } => "POST",
             RestRequest::JoinThread { .. } => "PUT",
@@ -259,6 +261,9 @@ impl RestRequest {
             RestRequest::FetchUserProfile { user_id } => {
                 format!("{api_base}/users/{user_id}/profile?with_mutual_guilds=true")
             }
+            RestRequest::SetUserNote { user_id, .. } => {
+                format!("{api_base}/users/@me/notes/{user_id}")
+            }
             RestRequest::ResolveInvite { code } => format!(
                 "{api_base}/invites/{}?with_counts=true&with_expiration=true",
                 percent_encode(code)
@@ -337,6 +342,7 @@ impl RestRequest {
             | RestRequest::BlockUser { .. }
             | RestRequest::RemoveRelationship { .. } => format!("{} /users/@me/relationships", self.method()),
             RestRequest::FetchUserProfile { .. } => "GET /users/@me/profile".into(),
+            RestRequest::SetUserNote { user_id, .. } => format!("PATCH /users/@me/notes/{user_id}"),
             RestRequest::ResolveInvite { .. } => "GET /invites".into(),
             RestRequest::JoinInvite { .. } => "POST /invites".into(),
             RestRequest::JoinGuild { .. } => "PUT /guilds/members/@me".into(),
@@ -365,6 +371,7 @@ impl RestRequest {
                 }
             }
             RestRequest::EditMessage { content, .. } => RequestBody::Json(json!({ "content": content })),
+            RestRequest::SetUserNote { note, .. } => RequestBody::Json(json!({ "note": note })),
             RestRequest::CreateDm { recipient_id } => {
                 RequestBody::Json(json!({ "recipient_id": recipient_id.to_string() }))
             }
@@ -583,7 +590,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             message_id: *message_id,
         },
         RestRequest::SendTyping { .. } => RestOutcome::Typing,
-        RestRequest::AckMessage { .. } => RestOutcome::Acked,
+        RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
         RestRequest::AddReaction { .. }
         | RestRequest::RemoveReaction { .. }
         | RestRequest::JoinThread { .. }
@@ -691,7 +698,7 @@ fn execute(
                         RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
-                        RestRequest::AckMessage { .. } => RestOutcome::Acked,
+                        RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
                         RestRequest::AddReaction { .. } | RestRequest::RemoveReaction { .. } => RestOutcome::Acked,
                         RestRequest::JoinThread { .. } => RestOutcome::Acked,
                         RestRequest::JoinInvite { .. } | RestRequest::JoinGuild { .. } => RestOutcome::Done,
@@ -971,6 +978,14 @@ mod tests {
                 assert_eq!(body["name"], "How do I X?");
                 assert_eq!(body["message"]["content"], "details inside");
             }
+            _ => panic!("expected a JSON body"),
+        }
+
+        let note = RestRequest::SetUserNote { user_id: 5, note: "cool person".into() };
+        assert_eq!(note.method(), "PATCH");
+        assert_eq!(note.path("https://x/api"), "https://x/api/users/@me/notes/5");
+        match note.body() {
+            RequestBody::Json(body) => assert_eq!(body["note"], "cool person"),
             _ => panic!("expected a JSON body"),
         }
 

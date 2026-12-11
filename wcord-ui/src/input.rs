@@ -421,6 +421,59 @@ impl WcordApp {
             return;
         }
 
+        // Profile note field has its own key routing while focused.
+        if self.screen == Screen::Main && self.profile.as_ref().map(|p| p.note_focus).unwrap_or(false) {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    if let Some(view) = &mut self.profile {
+                        view.note_focus = false;
+                    }
+                }
+                Key::Named(NamedKey::Enter) => self.save_profile_note(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(view) = &mut self.profile {
+                        view.note.backspace();
+                    }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(view) = &mut self.profile {
+                        view.note.delete();
+                    }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(view) = &mut self.profile {
+                        view.note.left();
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(view) = &mut self.profile {
+                        view.note.right();
+                    }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some(view) = &mut self.profile {
+                        view.note.home();
+                    }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some(view) = &mut self.profile {
+                        view.note.end();
+                    }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some(view) = &mut self.profile {
+                                view.note.insert(text);
+                            }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         // Forum post title field has its own key routing while focused.
         if self.screen == Screen::Main && self.forum_create && self.forum_title_focus {
             match &key.logical_key {
@@ -582,6 +635,12 @@ impl WcordApp {
         }
         if self.forum_create && self.forum_title_focus {
             self.forum_title.insert(text);
+            return;
+        }
+        if self.profile.as_ref().map(|p| p.note_focus).unwrap_or(false) {
+            if let Some(view) = &mut self.profile {
+                view.note.insert(text);
+            }
             return;
         }
         match self.screen {
@@ -757,6 +816,14 @@ impl WcordApp {
 
     fn on_click(&mut self, position: Vec2) {
         log::debug!("click at {position:?}");
+        // Clicking outside the profile note field unfocuses it.
+        if self.profile.as_ref().map(|p| p.note_focus).unwrap_or(false)
+            && !self.hit.profile_note_field.contains(position)
+        {
+            if let Some(view) = &mut self.profile {
+                view.note_focus = false;
+            }
+        }
         // Volume slider inside an open context menu: pressing it sets
         // the volume and starts a drag (menu stays open).
         if let Some((user, rect)) = self.hit.context_slider {
@@ -1247,6 +1314,13 @@ impl WcordApp {
                 .unwrap_or_else(|| "message".into());
             self.reply_to = Some(crate::app::ReplyTarget { channel_id: channel, message_id: message, author });
             self.composer_focused = true;
+            return;
+        }
+        if self.hit.profile_note_field.w > 0.0 && self.hit.profile_note_field.contains(position) {
+            if let Some(view) = &mut self.profile {
+                view.note_focus = true;
+            }
+            self.composer_focused = false;
             return;
         }
         if self.hit.profile_close.contains(position) {
@@ -2487,6 +2561,34 @@ mod tests {
             .expect("reply jump target");
         app.on_click(glam::Vec2::new(rect.x + 10.0, rect.y + 8.0));
         assert_eq!(app.pending_jump, Some((11, 20)));
+    }
+
+    #[test]
+    fn saving_a_profile_note_updates_the_relationship() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::{Relationship, User};
+
+        let mut app = chat_app();
+        let user: User = serde_json::from_value(serde_json::json!({"id": "2", "username": "bob"})).unwrap();
+        app.relationships.push(Relationship {
+            id: 2,
+            kind: 1,
+            user,
+            nickname: None,
+            note: Some("old note".into()),
+        });
+        app.open_profile(2);
+        {
+            let view = app.profile.as_mut().unwrap();
+            assert_eq!(view.note.text, "old note", "note seeded from the relationship");
+            view.note.set("new note");
+        }
+        app.save_profile_note();
+        assert_eq!(
+            app.relationships.iter().find(|r| r.id == 2).and_then(|r| r.note.as_deref()),
+            Some("new note")
+        );
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Profile { user_id: 2 })));
     }
 
     #[test]

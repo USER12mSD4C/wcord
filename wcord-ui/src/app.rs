@@ -225,11 +225,14 @@ pub struct ViewerImage {
 }
 
 /// User profile shown in the right-hand panel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProfileView {
     pub user_id: Snowflake,
     pub loading: bool,
     pub data: Option<UserProfile>,
+    /// Editable private note about this user.
+    pub note: TextInput,
+    pub note_focus: bool,
 }
 
 /// Which tab the add-server panel shows.
@@ -476,6 +479,7 @@ pub struct Hitboxes {
     pub voice_join: Rect,
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
+    pub profile_note_field: Rect,
     pub profile_message: Rect,
     pub add_server_button: Rect,
     pub add_server_panel: Rect,
@@ -2678,9 +2682,39 @@ impl WcordApp {
     }
 
     pub fn open_profile(&mut self, user_id: Snowflake) {
-        self.profile = Some(ProfileView { user_id, loading: true, data: None });
+        let note = self
+            .relationships
+            .iter()
+            .find(|r| r.id == user_id)
+            .and_then(|r| r.note.clone())
+            .unwrap_or_default();
+        self.profile = Some(ProfileView {
+            user_id,
+            loading: true,
+            data: None,
+            note: TextInput::new(note),
+            note_focus: false,
+        });
         self.profile_scroll = 0.0;
         self.request(Pending::Profile { user_id }, RestRequest::FetchUserProfile { user_id });
+        self.dirty = true;
+    }
+
+    /// Persist the profile popout's note field for the viewed user.
+    pub fn save_profile_note(&mut self) {
+        let Some(view) = &self.profile else { return };
+        let user_id = view.user_id;
+        let note = view.note.text.clone();
+        self.request(
+            Pending::Profile { user_id },
+            RestRequest::SetUserNote { user_id, note: note.clone() },
+        );
+        if let Some(rel) = self.relationships.iter_mut().find(|r| r.id == user_id) {
+            rel.note = if note.trim().is_empty() { None } else { Some(note) };
+        }
+        if let Some(view) = &mut self.profile {
+            view.note_focus = false;
+        }
         self.dirty = true;
     }
 

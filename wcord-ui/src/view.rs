@@ -4852,6 +4852,37 @@ impl WcordApp {
             y += 18.0;
         }
 
+        // Private note about this user (only visible to us), editable
+        // in place like Discord's popout note field.
+        paint.text_top(area.x + 16.0, y, "NOTE", 10.0, self.theme.text_muted, true);
+        y += 16.0;
+        {
+            let field = Rect::new(area.x + 16.0, y, area.w - 32.0, 32.0);
+            paint.rounded(
+                field,
+                6.0,
+                if view.note_focus {
+                    self.theme.background_input
+                } else {
+                    with_alpha(self.theme.background_input, 0.7)
+                },
+            );
+            let shown = display_text(&view.note.text);
+            if shown.is_empty() {
+                let hint = if view.note_focus { "Type a note, Enter saves" } else { "Click to add a note" };
+                paint.text_top(field.x + 10.0, field.y + 9.0, hint, 12.0, self.theme.text_muted, false);
+            } else {
+                paint.text_clipped(field.x + 10.0, field.y + 9.0, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+                if view.note_focus {
+                    let before: String = shown.chars().take(view.note.cursor).collect();
+                    let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+                    paint.rounded(Rect::new(cx, field.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+                }
+            }
+            self.hit.profile_note_field = field;
+            y += 40.0;
+        }
+
         let message = Rect::new(area.x + 16.0, (area.bottom() - 46.0).max(y + 6.0), area.w - 32.0, 32.0);
         let color = if hovered(self.mouse, message) {
             lighten(self.theme.accent, 0.1)
