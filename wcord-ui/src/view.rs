@@ -2271,21 +2271,25 @@ impl WcordApp {
             self.theme.background_primary,
         );
 
-        let title = self.channel_title();
-        paint.text_clipped(chat.x + 16.0, chat.y + 21.0, &title, 16.0, self.theme.text_bright, false, chat.w - 140.0);
-        if let Some(topic) = self.channel_topic() {
-            paint.text_clipped(chat.x + 16.0, chat.y + 39.0, &topic, 11.0, self.theme.text_muted, false, chat.w - 140.0);
-        }
+        // Right-aligned controls, Discord order: icon buttons chained
+        // leftwards from the people toggle, search pill at the far right.
+        let search_w = (chat.w * 0.20).clamp(110.0, 210.0);
+        let search = Rect::new(chat.right() - 12.0 - search_w, chat.y + 10.0, search_w, 28.0);
+        paint.rounded(search, 6.0, self.theme.background_input);
+        paint.text_top(search.x + 10.0, search.y + 8.0, "Search", 12.0, self.theme.text_muted, false);
+        icon(paint, Rect::new(search.right() - 26.0, search.y + 5.0, 18.0, 18.0), ICON_SEARCH, 15.0, self.theme.text_muted);
+        self.hit.header_search = search;
 
-        let toggle = Rect::new(chat.right() - 86.0, 12.0, 72.0, 24.0);
-        let hover = hovered(self.mouse, toggle);
-        paint.rounded(
-            toggle,
-            5.0,
-            if hover { self.theme.background_hover } else { with_alpha(self.theme.background_hover, 0.5) },
-        );
-        icon(paint, toggle, ICON_PEOPLE, 15.0, self.theme.text_muted);
+        let toggle = Rect::new(search.x - 38.0, chat.y + 12.0, 30.0, 24.0);
+        if hovered(self.mouse, toggle) {
+            paint.rounded(toggle, 5.0, self.theme.background_hover);
+        }
+        let members_on = self.config.show_member_list && self.active_guild.is_some();
+        icon(paint, toggle, ICON_PEOPLE, 16.0, if members_on { self.theme.text_bright } else { self.theme.text_muted });
         self.hit.member_toggle = toggle;
+
+        let pins_x = toggle.x - 38.0;
+        let threads_x = pins_x - 38.0;
 
         // Voice calls are only possible in DMs for now.
         if self
@@ -2294,12 +2298,36 @@ impl WcordApp {
             .map(|channel| channel.is_dm())
             .unwrap_or(false)
         {
-            let call = Rect::new(chat.right() - 126.0, 12.0, 32.0, 24.0);
+            let call = Rect::new(threads_x - 40.0, chat.y + 12.0, 32.0, 24.0);
             if hovered(self.mouse, call) {
                 paint.rounded(call, 5.0, self.theme.background_hover);
             }
             icon(paint, call, ICON_CALL, 16.0, self.theme.success);
             self.hit.call_button = call;
+        }
+
+        // Single-line title like Discord: muted "#" marker, bold name,
+        // then the topic inline after a bullet when there is room.
+        let title = self.channel_title();
+        let left_x = chat.x + 16.0;
+        let avail_right = search.x - 16.0;
+        let (hash_w, name) = match title.strip_prefix("# ") {
+            Some(rest) => {
+                paint.text_clipped(left_x, chat.y + 21.0, "#", 16.0, self.theme.text_muted, false, 20.0);
+                (text_width("#", 16.0, false) + 6.0, rest.to_string())
+            }
+            None => (0.0, title.clone()),
+        };
+        let name_x = left_x + hash_w;
+        let name_w = text_width(&name, 16.0, true).min((avail_right - name_x).max(40.0));
+        paint.text_clipped(name_x, chat.y + 21.0, &name, 16.0, self.theme.text_bright, true, name_w);
+        if let Some(topic) = self.channel_topic() {
+            let sep_x = name_x + name_w + 10.0;
+            if sep_x < avail_right - 30.0 {
+                paint.text_clipped(sep_x, chat.y + 20.0, "\u{2022}", 12.0, self.theme.text_muted, false, 14.0);
+                let topic_x = sep_x + text_width("\u{2022}", 12.0, false) + 6.0;
+                paint.text_clipped(topic_x, chat.y + 20.0, &topic, 12.0, self.theme.text_muted, false, avail_right - topic_x);
+            }
         }
 
         if self.active_channel.is_none() {
@@ -2323,13 +2351,13 @@ impl WcordApp {
             return;
         }
 
-        let pins = Rect::new(chat.right() - 158.0, 12.0, 28.0, 24.0);
+        let pins = Rect::new(pins_x, chat.y + 12.0, 30.0, 24.0);
         if hovered(self.mouse, pins) {
             paint.rounded(pins, 5.0, self.theme.background_hover);
         }
         icon(paint, pins, ICON_PIN, 15.0, if self.pins_open { self.theme.text_bright } else { self.theme.text_muted });
         self.hit.pins_button = pins;
-        let threads = Rect::new(chat.right() - 190.0, 12.0, 28.0, 24.0);
+        let threads = Rect::new(threads_x, chat.y + 12.0, 30.0, 24.0);
         if hovered(self.mouse, threads) {
             paint.rounded(threads, 5.0, self.theme.background_hover);
         }
@@ -4314,6 +4342,7 @@ const ICON_COPY: char = '\u{e14d}';
 const ICON_MENTION: char = '\u{e935}';
 const ICON_PIN: char = '\u{f10d}';
 const ICON_STICKER: char = '\u{e707}';
+const ICON_SEARCH: char = '\u{e8b6}';
 
 /// The glyph for a context menu entry.
 fn context_icon(icon: ContextIcon) -> Option<char> {

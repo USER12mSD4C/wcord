@@ -475,6 +475,8 @@ pub struct Hitboxes {
     pub login_fields: Vec<(LoginField, Rect)>,
     pub login_submit: Rect,
     pub member_toggle: Rect,
+    /// Search pill at the right of the chat header.
+    pub header_search: Rect,
     pub settings_buttons: Vec<Rect>,
     pub jump_bottom: Rect,
     pub messages_area: Rect,

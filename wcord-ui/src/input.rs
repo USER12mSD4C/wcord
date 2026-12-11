@@ -1089,6 +1089,10 @@ impl WcordApp {
             self.hang_up_call();
             return;
         }
+        if self.hit.header_search.w > 0.0 && self.hit.header_search.contains(position) {
+            self.open_search();
+            return;
+        }
         if self.hit.member_toggle.contains(position) {
             self.config.show_member_list = !self.config.show_member_list;
             self.save_config();
@@ -1962,6 +1966,18 @@ mod tests {
         assert!(pill.w > 100.0, "DM search pill is drawn, got w={}", pill.w);
         app.on_click(glam::Vec2::new(pill.x + 10.0, pill.y + 10.0));
         assert!(app.quick_open, "the pill opens the quick switcher");
+    }
+
+    #[test]
+    fn header_has_search_pill_and_icon_only_member_toggle() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let pill = app.hit.header_search;
+        assert!(pill.w >= 110.0, "search pill is drawn, got w={}", pill.w);
+        assert_eq!(app.hit.member_toggle.w, 30.0, "member toggle is an icon button now");
+        app.on_click(glam::Vec2::new(pill.x + 8.0, pill.y + 8.0));
+        assert!(app.search_open, "the pill opens search");
     }
 
     #[test]

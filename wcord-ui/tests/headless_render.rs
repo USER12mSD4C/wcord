@@ -90,7 +90,9 @@ fn chat_screen_draws_guild_channel_and_message() {
     app.draw(&mut canvas);
     let text = all_text(&canvas);
     assert!(text.contains("Test Guild"), "{text}");
-    assert!(text.contains("# general"), "{text}");
+    // Header draws the "#" marker and the channel name as separate runs.
+    assert!(text.contains("general"), "{text}");
+    assert!(text.contains("Search"), "{text}");
     assert!(text.contains("hello from headless"), "{text}");
     assert!(!app.hit.channel_rows.is_empty());
     assert!(!app.hit.message_rows.is_empty());
