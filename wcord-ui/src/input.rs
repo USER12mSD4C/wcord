@@ -41,6 +41,16 @@ impl WcordApp {
                                 self.dragging_guild = true;
                             }
                         }
+                        if let Some(user) = self.volume_drag_user {
+                            if let Some((slider_user, rect)) = self.hit.context_slider {
+                                if slider_user == user {
+                                    if let Some(now) = self.mouse {
+                                        let frac = ((now.x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                                        self.set_user_volume(user, frac * 2.0);
+                                    }
+                                }
+                            }
+                        }
                     }
                     self.dirty = true;
                 }
@@ -57,6 +67,7 @@ impl WcordApp {
                                 self.on_click(position);
                             }
                         } else if !pressed && self.mouse_down {
+                            self.volume_drag_user = None;
                             if let Some(position) = self.mouse {
                                 self.finish_guild_drag(position);
                             }
@@ -746,6 +757,16 @@ impl WcordApp {
 
     fn on_click(&mut self, position: Vec2) {
         log::debug!("click at {position:?}");
+        // Volume slider inside an open context menu: pressing it sets
+        // the volume and starts a drag (menu stays open).
+        if let Some((user, rect)) = self.hit.context_slider {
+            if rect.contains(position) {
+                let frac = ((position.x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                self.set_user_volume(user, frac * 2.0);
+                self.volume_drag_user = Some(user);
+                return;
+            }
+        }
         if self.context_menu.is_some() {
             let action = self
                 .hit
@@ -1442,6 +1463,9 @@ impl WcordApp {
             entries.push(ContextEntry::new("View profile", ContextIcon::Profile, ContextAction::ViewProfile(user)));
             entries.push(ContextEntry::new("Message", ContextIcon::Message, ContextAction::OpenDm(user)));
             entries.push(ContextEntry::new("Mention", ContextIcon::Mention, ContextAction::Mention(user)));
+            if Some(user) != self.state.me.as_ref().map(|me| me.id) {
+                entries.push(ContextEntry::new("User volume", ContextIcon::Volume, ContextAction::UserVolume(user)));
+            }
             entries.push(ContextEntry::new(
                 "Copy user ID",
                 ContextIcon::Copy,
@@ -1473,6 +1497,17 @@ impl WcordApp {
                     ContextIcon::Close,
                     ContextAction::CloseDm(channel),
                 ));
+                if self.voice_channel == Some(channel) {
+                    if let Some(recipient) = channel_obj.as_ref().and_then(|c| c.recipients.first()) {
+                        if Some(recipient.id) != self.state.me.as_ref().map(|me| me.id) {
+                            entries.push(ContextEntry::new(
+                                "User volume",
+                                ContextIcon::Volume,
+                                ContextAction::UserVolume(recipient.id),
+                            ));
+                        }
+                    }
+                }
             } else {
                 entries.push(ContextEntry::new("Open", ContextIcon::Join, ContextAction::JoinChannel(channel)));
                 if channel_obj.as_ref().map(|c| c.is_text_like()).unwrap_or(false) {
@@ -1545,6 +1580,7 @@ impl WcordApp {
             ContextAction::JoinChannel(channel) => self.select_channel(channel),
             ContextAction::Pin { channel, message } => self.pin_message(channel, message),
             ContextAction::Unpin { channel, message } => self.unpin_message(channel, message),
+            ContextAction::UserVolume(_) => {}
             ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
@@ -2384,6 +2420,31 @@ mod tests {
         click_label(&mut app, &menu, "Close DM");
         assert!(app.state.channel(30).is_none(), "DM removed from state");
         assert!(!app.state.dm_channels().contains(&30), "DM gone from the sidebar list");
+    }
+
+    #[test]
+    fn member_menu_volume_slider_sets_user_volume() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let (user, row) = app.hit.member_rows.first().cloned().expect("member row");
+        app.on_right_click(glam::Vec2::new(row.x + 10.0, row.y + 10.0));
+        let menu = app.context_menu.clone().expect("member context menu");
+        assert!(
+            menu.entries.iter().any(|e| e.label == "User volume"),
+            "volume slider entry present"
+        );
+        app.draw(&mut canvas);
+        let (slider_user, track) = app.hit.context_slider.expect("slider drawn");
+        assert_eq!(slider_user, user);
+        // Press at 75% of the track: volume 1.5, drag starts, menu stays.
+        app.on_click(glam::Vec2::new(track.x + track.w * 0.75, track.y + track.h / 2.0));
+        assert_eq!(app.user_volume(user), 1.5);
+        assert_eq!(app.volume_drag_user, Some(user));
+        assert!(app.context_menu.is_some(), "menu stays open while sliding");
+        // Pressing at the far left mutes that user.
+        app.on_click(glam::Vec2::new(track.x, track.y + track.h / 2.0));
+        assert_eq!(app.user_volume(user), 0.0);
     }
 
     #[test]

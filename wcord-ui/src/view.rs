@@ -3005,8 +3005,13 @@ impl WcordApp {
     fn draw_context_menu(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(menu) = self.context_menu.clone() else { return };
         const ENTRY_H: f32 = 30.0;
+        const SLIDER_H: f32 = 52.0;
+        let entry_h = |entry: &crate::app::ContextEntry| match entry.action {
+            crate::app::ContextAction::UserVolume(_) => SLIDER_H,
+            _ => ENTRY_H,
+        };
         let width = 216.0;
-        let height = menu.entries.len() as f32 * ENTRY_H + 8.0;
+        let height: f32 = menu.entries.iter().map(|e| entry_h(e)).sum::<f32>() + 8.0;
         let x = menu.x.min(screen.right() - width - 8.0).max(8.0);
         let y = menu.y.min(screen.bottom() - height - 8.0).max(8.0);
         let panel = Rect::new(x, y, width, height);
@@ -3014,25 +3019,52 @@ impl WcordApp {
         paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
         self.hit.context_rows.clear();
         let mut row_y = y + 4.0;
+        self.hit.context_slider = None;
         for (index, entry) in menu.entries.iter().enumerate() {
-            let row = Rect::new(x + 4.0, row_y, width - 8.0, ENTRY_H);
+            let h = entry_h(entry);
+            let row = Rect::new(x + 4.0, row_y, width - 8.0, h);
             if hovered(self.mouse, row) {
                 paint.rounded(row, 5.0, self.theme.background_hover);
             }
             let color = if entry.danger { self.theme.danger } else { self.theme.text_normal };
-            if let Some(glyph) = context_icon(entry.icon) {
-                icon(paint, Rect::new(row.x + 6.0, row.y, 22.0, row.h), glyph, 14.0, color);
+            if let Some(crate::app::ContextAction::UserVolume(user)) = Some(&entry.action) {
+                let vol = self.user_volume(*user);
+                if let Some(glyph) = context_icon(entry.icon) {
+                    icon(paint, Rect::new(row.x + 6.0, row.y, 22.0, 22.0), glyph, 14.0, color);
+                }
+                paint.text_in(
+                    Rect::new(row.x + 34.0, row.y, row.w - 80.0, 22.0),
+                    &entry.label,
+                    12.0,
+                    color,
+                    false,
+                    row.w - 80.0,
+                );
+                paint.text_top(row.right() - 44.0, row.y + 5.0, &format!("{}%", (vol * 100.0).round() as u32), 10.0, self.theme.text_muted, false);
+                let track = Rect::new(row.x + 14.0, row.y + 36.0, row.w - 28.0, 6.0);
+                paint.rounded(track, 3.0, with_alpha(self.theme.text_muted, 0.4));
+                let frac = (vol / 2.0).clamp(0.0, 1.0);
+                if frac > 0.0 {
+                    paint.rounded(Rect::new(track.x, track.y, track.w * frac, track.h), 3.0, self.theme.accent);
+                }
+                let knob = Vec2::new(track.x + track.w * frac, track.y + 3.0);
+                paint.circle(knob, 6.0, [1.0; 4]);
+                self.hit.context_slider = Some((*user, Rect::new(track.x, row.y + 26.0, track.w, 24.0)));
+            } else {
+                if let Some(glyph) = context_icon(entry.icon) {
+                    icon(paint, Rect::new(row.x + 6.0, row.y, 22.0, row.h), glyph, 14.0, color);
+                }
+                paint.text_in(
+                    Rect::new(row.x + 34.0, row.y, row.w - 40.0, row.h),
+                    &entry.label,
+                    12.0,
+                    color,
+                    false,
+                    row.w - 40.0,
+                );
             }
-            paint.text_in(
-                Rect::new(row.x + 34.0, row.y, row.w - 40.0, row.h),
-                &entry.label,
-                12.0,
-                color,
-                false,
-                row.w - 40.0,
-            );
             self.hit.context_rows.push((index, row));
-            row_y += ENTRY_H;
+            row_y += h;
         }
     }
 
@@ -5301,6 +5333,7 @@ fn context_icon(icon: ContextIcon) -> Option<char> {
         ContextIcon::Settings => ICON_SETTINGS,
         ContextIcon::MarkRead => ICON_CHECK,
         ContextIcon::Close => ICON_CLOSE,
+        ContextIcon::Volume => ICON_VOLUME,
     })
 }
 

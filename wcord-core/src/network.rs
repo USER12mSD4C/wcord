@@ -3,6 +3,7 @@
 //! of polling, which keeps idle CPU usage near zero.
 
 use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
+use crate::discord::model::Snowflake;
 use crate::discord::login::{self, LoginCommand, LoginEvent};
 use crate::discord::qr_login::{self, QrCommand, QrEvent};
 use crate::discord::rest::{self, RestCommand, RestEvent, RestOutcome, RestRequest};
@@ -236,6 +237,11 @@ impl Network {
     /// Stop sharing the screen.
     pub fn stop_screen_share(&self) {
         let _ = self.voice_tx.send(VoiceCommand::StopScreenShare);
+    }
+
+    /// Set one user's playback volume multiplier (1.0 = unchanged).
+    pub fn set_user_volume(&self, user_id: Snowflake, volume: f32) {
+        let _ = self.voice_tx.send(VoiceCommand::SetUserVolume { user_id, volume });
     }
 
     /// Publish a V4L2 camera as the video track (replaces any share).

@@ -77,6 +77,8 @@ pub enum VoiceCommand {
     StopScreenShare,
     /// Mute or unmute the microphone.
     SetMute { muted: bool },
+    /// Per-user playback volume multiplier (1.0 = unchanged, 0..=2).
+    SetUserVolume { user_id: Snowflake, volume: f32 },
     /// Leave the current connection.
     Disconnect,
     /// Stop the worker.
@@ -244,6 +246,8 @@ fn voice_session(
     let mut external_sender: Option<Vec<u8>> = None;
     // Speaking events tell us which user owns an RTP SSRC.
     let mut ssrc_users: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    // Per-user playback volume multipliers set from the UI.
+    let mut user_volumes: std::collections::HashMap<u64, f32> = std::collections::HashMap::new();
     // Video tracks: codec from the session description, one receiver per SSRC.
     let mut video_codec: Option<VideoCodec> = None;
     let mut video_receivers: std::collections::HashMap<u32, VideoReceiver> = std::collections::HashMap::new();
@@ -306,6 +310,9 @@ fn voice_session(
                 }
                 Ok(VoiceCommand::SetMute { muted: muted_now }) => {
                     muted.store(muted_now, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(VoiceCommand::SetUserVolume { user_id, volume }) => {
+                    user_volumes.insert(user_id, volume.clamp(0.0, 2.0));
                 }
                 Ok(VoiceCommand::StartScreenShare { x, y, width, height, fps }) => {
                     if screen_share.is_none() {
@@ -816,10 +823,11 @@ fn voice_session(
                 }
                 continue;
             }
+            let sender = ssrc_users.get(&rtp_ssrc).copied();
             {
                 let mut dave_guard = dave.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(session) = dave_guard.as_mut() {
-                    let Some(sender) = ssrc_users.get(&rtp_ssrc).copied() else { continue };
+                    let Some(sender) = sender else { continue };
                     if !session.can_passthrough(sender) {
                         match session.decrypt(sender, MediaType::AUDIO, &opus) {
                             Ok(decrypted) => opus = decrypted,
@@ -836,7 +844,11 @@ fn voice_session(
                 emit(VoiceEvent::Receiving { ssrc });
             }
             if let Some(sink) = sink.as_mut() {
-                sink.play(&opus);
+                let gain = sender
+                    .and_then(|user| user_volumes.get(&user))
+                    .copied()
+                    .unwrap_or(1.0);
+                sink.play(&opus, gain);
             }
         }
     }
@@ -964,6 +976,16 @@ extern "C" {
 use crate::pulse::{pa_simple_free, pa_simple_new, pa_simple_read, pa_simple_write, PaChannelMap, PaSampleSpec, PaSimple};
 
 
+/// Scale PCM samples by a gain factor, clamped to the i16 range.
+fn apply_gain(samples: &mut [i16], gain: f32) {
+    if gain == 1.0 {
+        return;
+    }
+    for sample in samples.iter_mut() {
+        *sample = (*sample as f32 * gain).clamp(-32768.0, 32767.0) as i16;
+    }
+}
+
 /// Playback of decoded voice audio (48 kHz stereo, 20 ms opus frames).
 struct AudioSink {
     decoder: *mut OpusDecoder,
@@ -1008,7 +1030,7 @@ impl AudioSink {
         }
     }
 
-    fn play(&mut self, opus: &[u8]) {
+    fn play(&mut self, opus: &[u8], gain: f32) {
         // 120 ms at 48 kHz stereo is the largest opus frame.
         let mut pcm = [0i16; 5_760 * 2];
         unsafe {
@@ -1023,6 +1045,10 @@ impl AudioSink {
             if samples <= 0 {
                 debug!("voice: opus decode failed ({samples})");
                 return;
+            }
+            if gain != 1.0 {
+                let n = (samples as usize * 2).min(pcm.len());
+                apply_gain(&mut pcm[..n], gain);
             }
             let bytes = samples as usize * 2 * 2;
             let mut error = 0i32;
@@ -1516,6 +1542,21 @@ mod tests {
         let frame = saw_frame.expect("preview frame decoded from looped-back H264");
         assert_eq!((frame.width, frame.height), (320, 180));
         assert_eq!(frame.rgba.len(), 320 * 180 * 4);
+    }
+
+    #[test]
+    fn apply_gain_scales_and_clamps() {
+        let mut samples = [1000i16, -2000, 20000, -20000];
+        apply_gain(&mut samples, 1.0);
+        assert_eq!(samples, [1000, -2000, 20000, -20000]);
+        apply_gain(&mut samples, 0.5);
+        assert_eq!(samples, [500, -1000, 10000, -10000]);
+        apply_gain(&mut samples, 2.0);
+        assert_eq!(samples, [1000, -2000, 20000, -20000]);
+        apply_gain(&mut samples, 4.0);
+        assert_eq!(samples, [4000, -8000, 32767, -32768]);
+        apply_gain(&mut samples, 0.0);
+        assert_eq!(samples, [0, 0, 0, 0]);
     }
 
     #[test]

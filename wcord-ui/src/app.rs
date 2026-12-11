@@ -122,6 +122,7 @@ pub enum ContextIcon {
     Settings,
     MarkRead,
     Close,
+    Volume,
 }
 
 /// One entry of a right-click menu.
@@ -162,6 +163,8 @@ pub enum ContextAction {
     ViewPins { channel: Snowflake },
     MarkChannelRead(Snowflake),
     CloseDm(Snowflake),
+    /// Per-user volume slider row (dragged, not clicked).
+    UserVolume(Snowflake),
 }
 
 /// An open right-click menu.
@@ -430,6 +433,8 @@ pub struct Hitboxes {
     pub screen_picker_portal: Rect,
     /// Right-click menu entries, by index.
     pub context_rows: Vec<(usize, Rect)>,
+    /// Volume slider inside the open context menu, if any.
+    pub context_slider: Option<(Snowflake, Rect)>,
     pub pins_button: Rect,
     pub pins_panel: Rect,
     pub pins_close: Rect,
@@ -613,6 +618,10 @@ pub struct WcordApp {
     pub collapsed_categories: std::collections::HashSet<Snowflake>,
     /// Users currently speaking, with the time of their last speaking event.
     pub speaking: std::collections::HashMap<Snowflake, Instant>,
+    /// Per-user playback volume multipliers (1.0 = unchanged).
+    pub user_volumes: std::collections::HashMap<Snowflake, f32>,
+    /// User whose volume slider is currently being dragged.
+    pub volume_drag_user: Option<Snowflake>,
     /// Per channel: (last-read message when the channel was opened,
     /// newest message at that moment). Drives the "N new messages
     /// since HH:MM" bar while the reader is scrolled up.
@@ -791,6 +800,8 @@ impl WcordApp {
             collapsed_categories,
             drafts: std::collections::HashMap::new(),
             speaking: std::collections::HashMap::new(),
+            user_volumes: std::collections::HashMap::new(),
+            volume_drag_user: None,
             unread_anchor: std::collections::HashMap::new(),
             mention_open: false,
             mention_results: Vec::new(),
@@ -1928,6 +1939,19 @@ impl WcordApp {
         }
     }
 
+    /// Playback volume multiplier for a user (1.0 = unchanged).
+    pub fn user_volume(&self, user_id: Snowflake) -> f32 {
+        self.user_volumes.get(&user_id).copied().unwrap_or(1.0)
+    }
+
+    /// Set (and remember) one user's playback volume, 0..=2.
+    pub fn set_user_volume(&mut self, user_id: Snowflake, volume: f32) {
+        let volume = volume.clamp(0.0, 2.0);
+        self.user_volumes.insert(user_id, volume);
+        self.network.set_user_volume(user_id, volume);
+        self.dirty = true;
+    }
+
     /// Mark a channel read up to its newest known message (the
     /// context menu's "Mark As Read").
     pub fn mark_channel_read(&mut self, channel_id: Snowflake) {
@@ -3050,6 +3074,10 @@ impl WcordApp {
                 self.config.audio_output.clone(),
                 self.config.audio_input.clone(),
             );
+        // Replay remembered per-user volumes into the new session.
+        for (user_id, volume) in &self.user_volumes {
+            self.network.set_user_volume(*user_id, *volume);
+        }
     }
 
     /// Apply one event from the voice worker.
