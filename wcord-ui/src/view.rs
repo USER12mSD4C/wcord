@@ -2941,6 +2941,43 @@ impl WcordApp {
                 paint.centered_text(voice_button.x + voice_button.w / 2.0, voice_button.y + 8.0, "Create voice", 12.0, self.theme.text_normal, false);
                 self.hit.server_settings_rows.push((ServerSettingsAction::CreateVoice, voice_button));
                 y += 46.0;
+                if let Some(edit_id) = settings.editing_channel {
+                    let voice_edit = self.state.channel(edit_id).map(|c| c.is_voice_like()).unwrap_or(false);
+                    let panel_h = if voice_edit { 96.0 } else { 152.0 };
+                    let panel = Rect::new(content.x, y, content.w, panel_h);
+                    paint.rounded(panel, 8.0, self.theme.background_secondary);
+                    let mut ey = y + 10.0;
+                    let field = |paint: &mut Paint, fy: f32, label: &str, value: &str, focused: bool, rect: Rect| {
+                        paint.text_top(rect.x, fy, label, 11.0, self.theme.text_muted, false);
+                        paint.rounded(rect, 6.0, self.theme.background_input);
+                        paint.bordered(rect, 6.0, [0.0; 4], 1.0, if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.8) });
+                        paint.text_in(Rect::new(rect.x + 10.0, rect.y, rect.w - 20.0, rect.h), value, 13.0, self.theme.text_normal, false, rect.w - 20.0);
+                    };
+                    let name_rect = Rect::new(panel.x + 12.0, ey + 16.0, 320.0, 30.0);
+                    field(paint, ey, "Name", &settings.edit_name.text, settings.edit_focus == 1, name_rect);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::FocusEditName, name_rect));
+                    ey += 52.0;
+                    if !voice_edit {
+                        let topic_rect = Rect::new(panel.x + 12.0, ey + 16.0, 420.0, 30.0);
+                        field(paint, ey, "Topic", &settings.edit_topic.text, settings.edit_focus == 2, topic_rect);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::FocusEditTopic, topic_rect));
+                        ey += 52.0;
+                        let rate_rect = Rect::new(panel.x + 12.0, ey + 16.0, 140.0, 30.0);
+                        field(paint, ey, "Slowmode (seconds)", &settings.edit_rate.text, settings.edit_focus == 3, rate_rect);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::FocusEditRate, rate_rect));
+                        ey += 52.0;
+                    }
+                    let save = Rect::new(panel.x + 12.0, ey + 12.0, 90.0, 30.0);
+                    paint.rounded(save, 6.0, if hovered(self.mouse, save) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+                    paint.centered_text(save.x + save.w / 2.0, save.y + 8.0, "Save", 12.0, [1.0; 4], false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::SaveChannelEdit, save));
+                    let cancel = Rect::new(save.right() + 8.0, ey + 12.0, 90.0, 30.0);
+                    paint.rounded(cancel, 6.0, if hovered(self.mouse, cancel) { self.theme.background_hover } else { self.theme.background_selected });
+                    paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 8.0, "Cancel", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::CancelChannelEdit, cancel));
+                    y += panel_h + 10.0;
+                    max_y = max_y.max(y);
+                }
                 for channel_id in self.state.guild_channels(settings.guild_id) {
                     let Some(channel) = self.state.channel(channel_id) else { continue };
                     if channel.kind == 4 {
@@ -2962,7 +2999,13 @@ impl WcordApp {
                     } else {
                         paint.text_top(row.x + 12.0, row.y + 6.0, "#", 13.0, self.theme.text_muted, false);
                     }
-                    paint.text_in(Rect::new(row.x + 34.0, row.y, row.w - 70.0, row.h), &name, 13.0, self.theme.text_normal, false, row.w - 70.0);
+                    paint.text_in(Rect::new(row.x + 34.0, row.y, row.w - 140.0, row.h), &name, 13.0, self.theme.text_normal, false, row.w - 140.0);
+                    let edit = Rect::new(row.right() - 92.0, row.y + 4.0, 56.0, 22.0);
+                    if hovered(self.mouse, edit) {
+                        paint.rounded(edit, 4.0, self.theme.background_hover);
+                    }
+                    paint.centered_text(edit.x + edit.w / 2.0, edit.y + 6.0, "Edit", 11.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::EditChannel(channel_id), edit));
                     let delete = Rect::new(row.right() - 28.0, row.y + 4.0, 22.0, 22.0);
                     if hovered(self.mouse, delete) {
                         paint.rounded(delete, 4.0, with_alpha(self.theme.danger, 0.25));

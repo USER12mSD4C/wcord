@@ -64,6 +64,8 @@ pub enum RestRequest {
 
     GuildEdit { guild_id: Snowflake, name: String },
     CreateGuildChannel { guild_id: Snowflake, name: String, kind: u8 },
+    /// Edit a channel's name, topic and slowmode (only set fields send).
+    EditChannel { channel_id: Snowflake, name: Option<String>, topic: Option<String>, rate_limit_per_user: Option<u32> },
     DeleteChannel { channel_id: Snowflake },
     CreateInvite { channel_id: Snowflake },
     FetchGuildInvites { guild_id: Snowflake },
@@ -179,7 +181,7 @@ impl RestRequest {
             | RestRequest::FetchPins { .. }
             | RestRequest::FetchActiveThreads { .. } => "GET",
             RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } => "POST",
-            RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } => "PATCH",
+            RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } => "POST",
             RestRequest::JoinThread { .. } => "PUT",
@@ -297,7 +299,9 @@ impl RestRequest {
             }
                     RestRequest::GuildEdit { guild_id, .. } => format!("{api_base}/guilds/{guild_id}"),
             RestRequest::CreateGuildChannel { guild_id, .. } => format!("{api_base}/guilds/{guild_id}/channels"),
-            RestRequest::DeleteChannel { channel_id } => format!("{api_base}/channels/{channel_id}"),
+            RestRequest::DeleteChannel { channel_id } | RestRequest::EditChannel { channel_id, .. } => {
+                format!("{api_base}/channels/{channel_id}")
+            }
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
             RestRequest::DeleteInvite { code } => format!("{api_base}/invites/{code}"),
@@ -350,7 +354,9 @@ impl RestRequest {
             RestRequest::FetchGuildMembers { guild_id, .. } => format!("GET /guilds/{guild_id}/members"),
                     RestRequest::GuildEdit { guild_id, .. } => format!("PATCH /guilds/{guild_id}"),
             RestRequest::CreateGuildChannel { guild_id, .. } => format!("POST /guilds/{guild_id}/channels"),
-            RestRequest::DeleteChannel { channel_id } => format!("DELETE /channels/{channel_id}"),
+            RestRequest::DeleteChannel { channel_id } | RestRequest::EditChannel { channel_id, .. } => {
+                format!("{} /channels/{channel_id}", self.method())
+            }
             RestRequest::CreateInvite { channel_id } => format!("POST /channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("GET /guilds/{guild_id}/invites"),
             RestRequest::DeleteInvite { code } => format!("DELETE /invites/{code}"),
@@ -393,6 +399,19 @@ impl RestRequest {
             RestRequest::GuildEdit { name, .. } => RequestBody::Json(json!({ "name": name })),
             RestRequest::CreateGuildChannel { name, kind, .. } => {
                 RequestBody::Json(json!({ "name": name, "type": kind }))
+            }
+            RestRequest::EditChannel { name, topic, rate_limit_per_user, .. } => {
+                let mut body = serde_json::Map::new();
+                if let Some(name) = name {
+                    body.insert("name".into(), Value::String(name.clone()));
+                }
+                if let Some(topic) = topic {
+                    body.insert("topic".into(), Value::String(topic.clone()));
+                }
+                if let Some(rate) = rate_limit_per_user {
+                    body.insert("rate_limit_per_user".into(), Value::Number((*rate).into()));
+                }
+                RequestBody::Json(Value::Object(body))
             }
             RestRequest::CreateInvite { .. } => {
                 RequestBody::Json(json!({ "max_age": 86400, "max_uses": 0 }))
@@ -597,7 +616,8 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         | RestRequest::AddFriend { .. }
         | RestRequest::AddFriendByName { .. }
         | RestRequest::RemoveRelationship { .. }
-        | RestRequest::BlockUser { .. } => RestOutcome::Done,
+        | RestRequest::BlockUser { .. }
+        | RestRequest::EditChannel { .. } => RestOutcome::Done,
         RestRequest::FetchRelationships => match serde_json::from_value::<Vec<Relationship>>(value) {
             Ok(relationships) => RestOutcome::Relationships(relationships),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad relationships payload: {e}"), retry_after: None },
@@ -695,7 +715,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,

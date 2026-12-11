@@ -1685,15 +1685,26 @@ impl WcordApp {
             _ => None,
         };
         if named == Some(NamedKey::Escape) {
-            let focused = self
+            let (focused, editing) = self
                 .server_settings
                 .as_ref()
-                .map(|settings| settings.name_focused || settings.channel_focused)
-                .unwrap_or(false);
-            if focused {
+                .map(|settings| {
+                    (
+                        settings.name_focused || settings.channel_focused || settings.edit_focus != 0,
+                        settings.editing_channel.is_some(),
+                    )
+                })
+                .unwrap_or((false, false));
+            if editing {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.editing_channel = None;
+                    settings.edit_focus = 0;
+                }
+            } else if focused {
                 if let Some(settings) = &mut self.server_settings {
                     settings.name_focused = false;
                     settings.channel_focused = false;
+                    settings.edit_focus = 0;
                 }
             } else {
                 self.close_server_settings();
@@ -1702,12 +1713,14 @@ impl WcordApp {
             return;
         }
         if named == Some(NamedKey::Enter) {
-            let (name_focused, channel_focused) = self
+            let (name_focused, channel_focused, edit_focus) = self
                 .server_settings
                 .as_ref()
-                .map(|settings| (settings.name_focused, settings.channel_focused))
-                .unwrap_or((false, false));
-            if name_focused {
+                .map(|settings| (settings.name_focused, settings.channel_focused, settings.edit_focus))
+                .unwrap_or((false, false, 0));
+            if edit_focus != 0 {
+                self.save_channel_edit();
+            } else if name_focused {
                 self.save_server_name();
             } else if channel_focused {
                 self.create_server_channel(wcord_core::discord::model::CHANNEL_TEXT);
@@ -1716,7 +1729,13 @@ impl WcordApp {
             return;
         }
         if let Some(settings) = &mut self.server_settings {
-            let input = if settings.name_focused {
+            let input = if settings.edit_focus == 1 {
+                Some(&mut settings.edit_name)
+            } else if settings.edit_focus == 2 {
+                Some(&mut settings.edit_topic)
+            } else if settings.edit_focus == 3 {
+                Some(&mut settings.edit_rate)
+            } else if settings.name_focused {
                 Some(&mut settings.name)
             } else if settings.channel_focused {
                 Some(&mut settings.channel_name)
@@ -1770,6 +1789,29 @@ impl WcordApp {
             Action::CreateText => self.create_server_channel(wcord_core::discord::model::CHANNEL_TEXT),
             Action::CreateVoice => self.create_server_channel(wcord_core::discord::model::CHANNEL_VOICE),
             Action::DeleteChannel(channel_id) => self.delete_server_channel(channel_id),
+            Action::EditChannel(channel_id) => self.begin_edit_channel(channel_id),
+            Action::FocusEditName => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.edit_focus = 1;
+                }
+            }
+            Action::FocusEditTopic => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.edit_focus = 2;
+                }
+            }
+            Action::FocusEditRate => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.edit_focus = 3;
+                }
+            }
+            Action::SaveChannelEdit => self.save_channel_edit(),
+            Action::CancelChannelEdit => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.editing_channel = None;
+                    settings.edit_focus = 0;
+                }
+            }
             Action::CreateInvite => self.create_server_invite(),
             Action::FetchInvites => self.fetch_server_invites(),
             Action::RevokeInvite(code) => self.revoke_server_invite(code),
@@ -2589,6 +2631,50 @@ mod tests {
             Some("new note")
         );
         assert!(app.pending.values().any(|p| matches!(p, Pending::Profile { user_id: 2 })));
+    }
+
+    #[test]
+    fn server_settings_channel_edit_saves_name_topic_and_slowmode() {
+        use crate::app::{Pending, ServerSettingsAction, ServerSettingsTab};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.open_server_settings(10);
+        app.draw(&mut canvas);
+        let (_, tab) = app
+            .hit
+            .server_settings_tabs
+            .iter()
+            .find(|(t, _)| *t == ServerSettingsTab::Channels)
+            .cloned()
+            .expect("channels tab");
+        app.on_click(glam::Vec2::new(tab.x + 8.0, tab.y + 8.0));
+        app.draw(&mut canvas);
+        let (_, edit_rect) = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find(|(action, _)| matches!(action, ServerSettingsAction::EditChannel(11)))
+            .cloned()
+            .expect("edit button for general");
+        app.on_click(glam::Vec2::new(edit_rect.x + 8.0, edit_rect.y + 8.0));
+        {
+            let settings = app.server_settings.as_ref().unwrap();
+            assert_eq!(settings.editing_channel, Some(11));
+            assert_eq!(settings.edit_name.text, "general");
+        }
+        app.draw(&mut canvas);
+        {
+            let settings = app.server_settings.as_mut().unwrap();
+            settings.edit_topic.set("the topic");
+            settings.edit_rate.set("15");
+        }
+        app.save_channel_edit();
+        let channel = app.state.channel(11).unwrap();
+        assert_eq!(channel.topic.as_deref(), Some("the topic"));
+        assert_eq!(channel.rate_limit_per_user, 15);
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)));
+        assert_eq!(app.server_settings.as_ref().and_then(|s| s.editing_channel), None);
     }
 
     #[test]

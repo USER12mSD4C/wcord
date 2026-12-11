@@ -194,6 +194,12 @@ pub enum ServerSettingsAction {
     CreateText,
     CreateVoice,
     DeleteChannel(Snowflake),
+    EditChannel(Snowflake),
+    FocusEditName,
+    FocusEditTopic,
+    FocusEditRate,
+    SaveChannelEdit,
+    CancelChannelEdit,
     CreateInvite,
     FetchInvites,
     RevokeInvite(String),
@@ -210,6 +216,13 @@ pub struct ServerSettings {
     /// New channel name (Channels).
     pub channel_name: crate::widgets::TextInput,
     pub channel_focused: bool,
+    /// Channel being edited inline (Channels): name/topic/slowmode.
+    pub editing_channel: Option<Snowflake>,
+    pub edit_name: crate::widgets::TextInput,
+    pub edit_topic: crate::widgets::TextInput,
+    pub edit_rate: crate::widgets::TextInput,
+    /// Which edit field is focused: 0 none, 1 name, 2 topic, 3 slowmode.
+    pub edit_focus: u8,
     pub invites: Vec<Invite>,
     pub invites_loading: bool,
     pub scroll: f32,
@@ -2650,6 +2663,58 @@ impl WcordApp {
 
     pub fn delete_server_channel(&mut self, channel_id: Snowflake) {
         self.request(Pending::Server, RestRequest::DeleteChannel { channel_id });
+    }
+
+    /// Open the inline editor for one channel (name/topic/slowmode).
+    pub fn begin_edit_channel(&mut self, channel_id: Snowflake) {
+        let Some(channel) = self.state.channel(channel_id).cloned() else { return };
+        if let Some(settings) = &mut self.server_settings {
+            settings.editing_channel = Some(channel_id);
+            settings.edit_name = TextInput::new(channel.name.clone().unwrap_or_default());
+            settings.edit_topic = TextInput::new(channel.topic.clone().unwrap_or_default());
+            settings.edit_rate = TextInput::new(if channel.rate_limit_per_user > 0 {
+                channel.rate_limit_per_user.to_string()
+            } else {
+                String::new()
+            });
+            settings.edit_focus = 1;
+            settings.name_focused = false;
+            settings.channel_focused = false;
+            settings.scroll = 0.0;
+        }
+        self.dirty = true;
+    }
+
+    /// Save the inline channel edit (PATCH + optimistic local update;
+    /// the gateway's CHANNEL_UPDATE broadcast confirms it).
+    pub fn save_channel_edit(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let Some(channel_id) = settings.editing_channel else { return };
+        let name = settings.edit_name.text.trim().to_string();
+        let topic = settings.edit_topic.text.trim().to_string();
+        let rate: u32 = settings.edit_rate.text.trim().parse().unwrap_or(0);
+        self.request(
+            Pending::Server,
+            RestRequest::EditChannel {
+                channel_id,
+                name: if name.is_empty() { None } else { Some(name.clone()) },
+                topic: Some(topic.clone()),
+                rate_limit_per_user: Some(rate),
+            },
+        );
+        if let Some(channel) = self.state.channels.get_mut(&channel_id) {
+            if !name.is_empty() {
+                channel.name = Some(name);
+            }
+            channel.topic = if topic.is_empty() { None } else { Some(topic) };
+            channel.rate_limit_per_user = rate;
+        }
+        if let Some(settings) = &mut self.server_settings {
+            settings.editing_channel = None;
+            settings.edit_focus = 0;
+        }
+        self.toast_text("channel updated");
+        self.dirty = true;
     }
 
     pub fn fetch_server_invites(&mut self) {
