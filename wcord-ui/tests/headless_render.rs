@@ -1153,6 +1153,44 @@ fn voice_view_grid_wraps_many_participants_at_full_size() {
 }
 
 #[test]
+fn local_preview_frame_becomes_my_stage_tile_and_clears() {
+    use wcord_core::discord::voice::VoiceEvent;
+    use wcord_core::video::VideoFrame;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.state.me = Some(serde_json::from_value::<User>(serde_json::json!({"id": "1", "username": "alice"})).unwrap());
+    let dm: Channel = serde_json::from_value(serde_json::json!({
+        "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+    }))
+    .unwrap();
+    app.state.insert_channel(dm);
+    app.active_guild = None;
+    app.active_channel = Some(30);
+    app.voice_channel = Some(30);
+    app.voice_connected = true;
+    app.camera_on = true;
+    app.cameras = vec!["/dev/video0".into()];
+
+    app.handle_voice(VoiceEvent::LocalVideoFrame {
+        frame: VideoFrame { width: 320, height: 180, rgba: Arc::from(vec![0u8; 320 * 180 * 4]), generation: 1 },
+    });
+    assert!(app.voice_video.contains_key(&1), "preview lands on my tile");
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let texture_id = app.voice_video.get(&1).map(|v| v.texture_id).unwrap();
+    let shown = canvas.images.iter().filter(|i| i.id == texture_id).count();
+    assert_eq!(shown, 1, "preview tile drawn once on the stage");
+
+    // Stopping the camera removes the tile.
+    app.toggle_camera();
+    assert!(!app.camera_on);
+    assert!(!app.voice_video.contains_key(&1));
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

@@ -2842,6 +2842,7 @@ impl WcordApp {
     pub fn toggle_screen_share(&mut self) {
         if self.screen_sharing {
             self.screen_sharing = false;
+            self.clear_local_preview();
             self.network.stop_screen_share();
             self.status_line = "screen share stopped".into();
         } else if self.screen_picker.is_some() {
@@ -2852,11 +2853,20 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Drop the local preview tile (our own published video).
+    fn clear_local_preview(&mut self) {
+        if let Some(me) = &self.state.me {
+            let id = me.id;
+            self.voice_video.remove(&id);
+        }
+    }
+
     /// Publish or stop the local camera. Starting it replaces any
     /// screen share (one video publish slot in our voice worker).
     pub fn toggle_camera(&mut self) {
         if self.camera_on {
             self.camera_on = false;
+            self.clear_local_preview();
             self.network.stop_screen_share();
             self.status_line = "camera off".into();
         } else {
@@ -2985,9 +2995,18 @@ impl WcordApp {
                 let texture_id = crate::media::url_id(&format!("voice-video:{ssrc}"));
                 self.voice_video.insert(user_id, VoiceVideo { ssrc, frame, texture_id });
             }
+            VoiceEvent::LocalVideoFrame { frame } => {
+                if let Some(me) = &self.state.me {
+                    let id = me.id;
+                    let texture_id = crate::media::url_id("voice-video:local");
+                    self.voice_video.insert(id, VoiceVideo { ssrc: 0, frame, texture_id });
+                }
+            }
             VoiceEvent::Disconnected => {
                 self.voice_connected = false;
                 self.screen_sharing = false;
+                self.camera_on = false;
+                self.clear_local_preview();
                 self.voice_channel = None;
                 self.voice_guild = None;
                 self.voice_session_id = None;
@@ -2998,6 +3017,8 @@ impl WcordApp {
             VoiceEvent::Error(error) => {
                 self.voice_connected = false;
                 self.screen_sharing = false;
+                self.camera_on = false;
+                self.clear_local_preview();
                 self.voice_channel = None;
                 self.voice_guild = None;
                 self.voice_session_id = None;

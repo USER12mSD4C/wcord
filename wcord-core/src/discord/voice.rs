@@ -94,6 +94,9 @@ pub enum VoiceEvent {
     Speaking { user_id: u64, speaking: bool },
     /// A decoded video frame from a voice/call participant.
     VideoFrame { user_id: u64, ssrc: u32, frame: crate::video::VideoFrame },
+    /// A decoded preview frame of our own published video (camera or
+    /// screen share), looped back locally for the self tile.
+    LocalVideoFrame { frame: crate::video::VideoFrame },
     /// Encrypted video packets were sent for the active screen share.
     VideoSent { packets: u64 },
     /// Video frames were dropped because DAVE keys are not ready yet.
@@ -144,6 +147,7 @@ pub fn run_voice(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, w
         match voice_session(
             &commands,
             &emit,
+            events.clone(),
             guild_id,
             channel_id,
             user_id,
@@ -183,6 +187,7 @@ pub fn run_stream(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, 
         match voice_session(
             &commands,
             &emit,
+            events.clone(),
             guild_id,
             Some(channel_id),
             user_id,
@@ -204,6 +209,7 @@ pub fn run_stream(commands: Receiver<VoiceCommand>, events: Sender<VoiceEvent>, 
 fn voice_session(
     commands: &Receiver<VoiceCommand>,
     emit: &dyn Fn(VoiceEvent),
+    event_tx: Sender<VoiceEvent>,
     guild_id: Option<Snowflake>,
     channel_id: Option<Snowflake>,
     user_id: Snowflake,
@@ -389,6 +395,8 @@ fn voice_session(
                             dave.clone(),
                             fps,
                             encoder,
+                            event_tx.clone(),
+                            stream_type == "video",
                         ));
                     }
                 } else {
@@ -1070,6 +1078,70 @@ impl Drop for MicSender {
     }
 }
 
+/// Loopback decoder turning our own H264 back into small preview frames
+/// for the local tile (mirrored for cameras, like a selfie view).
+struct PreviewDecoder {
+    stdin: std::process::ChildStdin,
+    child: std::process::Child,
+}
+
+impl PreviewDecoder {
+    fn spawn(events: Sender<VoiceEvent>, mirror: bool) -> Option<Self> {
+        let vf = if mirror { "scale=320:180,hflip" } else { "scale=320:180" };
+        let mut child = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-analyzeduration", "100000", "-probesize", "100000", "-f", "h264", "-i", "pipe:0", "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        std::thread::Builder::new()
+            .name("wcord-preview".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut rgb = vec![0u8; 320 * 180 * 3];
+                let mut generation: u64 = 0;
+                while stdout.read_exact(&mut rgb).is_ok() {
+                    let mut rgba = Vec::with_capacity(320 * 180 * 4);
+                    for px in rgb.chunks_exact(3) {
+                        rgba.extend_from_slice(px);
+                        rgba.push(255);
+                    }
+                    let frame = crate::video::VideoFrame {
+                        width: 320,
+                        height: 180,
+                        rgba: std::sync::Arc::from(rgba),
+                        generation,
+                    };
+                    generation += 1;
+                    if events.send(VoiceEvent::LocalVideoFrame { frame }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { stdin, child })
+    }
+}
+
+impl Write for PreviewDecoder {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stdin.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stdin.flush()
+    }
+}
+
+impl Drop for PreviewDecoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Encodes screen frames with ffmpeg and sends them as video RTP.
 struct VideoSender {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1088,6 +1160,8 @@ impl VideoSender {
         dave: SharedDave,
         fps: u32,
         mut encoder: H264Encoder,
+        events: Sender<VoiceEvent>,
+        mirror: bool,
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
@@ -1098,12 +1172,22 @@ impl VideoSender {
         let handle = std::thread::Builder::new()
             .name("wcord-screen-share".into())
             .spawn(move || {
+                use std::io::Write;
                 use std::sync::atomic::Ordering;
+                // Loopback preview: decode our own H264 back to small
+                // RGB frames for the local tile (mirrored for cameras).
+                let mut preview = PreviewDecoder::spawn(events, mirror);
                 let mut sequence: u16 = 0;
                 let mut timestamp: u32 = 0;
                 let mut counter: u32 = 0;
                 while !stopped.load(Ordering::Relaxed) {
                     let Some(nal) = encoder.next_nal() else { break };
+                    if let Some(decoder) = preview.as_mut() {
+                        let _ = decoder.write_all(&[0, 0, 0, 1]);
+                        if decoder.write_all(&nal).is_err() {
+                            preview = None;
+                        }
+                    }
                     let packets = send_video_nal(
                         &socket,
                         server,
@@ -1388,6 +1472,51 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn preview_decoder_roundtrips_encoded_frames() {
+        if std::process::Command::new("ffmpeg").arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_err() {
+            eprintln!("ffmpeg unavailable, skipping preview round-trip");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let input = [
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+        let mut encoder = H264Encoder::spawn(&input, 30).expect("encoder spawns");
+        let mut decoder = PreviewDecoder::spawn(tx, true).expect("preview decoder spawns");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut saw_frame = None;
+        while Instant::now() < deadline {
+            match encoder.next_nal() {
+                Some(nal) => {
+                    let _ = decoder.write_all(&[0, 0, 0, 1]);
+                    if decoder.write_all(&nal).is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+            if let Ok(VoiceEvent::LocalVideoFrame { frame }) = rx.try_recv() {
+                saw_frame = Some(frame);
+                break;
+            }
+        }
+        while saw_frame.is_none() && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(VoiceEvent::LocalVideoFrame { frame }) => saw_frame = Some(frame),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let frame = saw_frame.expect("preview frame decoded from looped-back H264");
+        assert_eq!((frame.width, frame.height), (320, 180));
+        assert_eq!(frame.rgba.len(), 320 * 180 * 4);
+    }
 
     #[test]
     fn voice_url_handles_schemes_and_queries() {
@@ -1871,6 +2000,7 @@ mod tests {
         let (command_tx, commands) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let events_for_client = event_tx.clone();
+        let events_for_session = event_tx.clone();
         let streams_for_client = streams.clone();
         let client = std::thread::spawn(move || {
             let emit = move |event: VoiceEvent| {
@@ -1879,6 +2009,7 @@ mod tests {
             voice_session(
                 &commands,
                 &emit,
+                events_for_session,
                 Some(10),
                 Some(11),
                 1,
