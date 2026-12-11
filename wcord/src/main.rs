@@ -1,5 +1,6 @@
 //! wcord - a native Discord client rendered with yhandi.
 
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use wcord_core::{Config, Network};
 use wcord_ui::WcordApp;
@@ -9,7 +10,7 @@ use yhandi_engine::backend::{opengl::OpenGLBackend, vulkan::VulkanBackend, Rende
 use yhandi_engine::ui::UiCanvas;
 
 fn main() {
-    env_logger::init();
+    init_logging();
 
     let config = Config::load();
     let requested = std::env::var("WCORD_BACKEND")
@@ -23,6 +24,51 @@ fn main() {
     match requested.to_ascii_lowercase().as_str() {
         "opengl" | "gl" | "gles" => run::<OpenGLBackend>(event_loop, config),
         _ => run::<VulkanBackend>(event_loop, config),
+    }
+}
+
+/// Log to stderr and to a file, so a running session can be inspected
+/// after the fact (the terminal is not always available).
+fn init_logging() {
+    let path = wcord_core::config::config_dir().join("wcord.log");
+    let dir_ready = path.parent().map(|dir| std::fs::create_dir_all(dir).is_ok()).unwrap_or(false);
+    // Keep the file small: start fresh when the last run got large.
+    if dir_ready && std::fs::metadata(&path).map(|meta| meta.len() > 4 * 1024 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let file = if dir_ready {
+        std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()
+    } else {
+        None
+    };
+    let level = env_logger::Env::default()
+        .default_filter_or("info,wcord=debug,wcord_core=debug,wcord_ui=debug");
+    match file {
+        Some(file) => {
+            let tee = Tee { file };
+            env_logger::Builder::from_env(level)
+                .target(env_logger::Target::Pipe(Box::new(tee)))
+                .init();
+        }
+        None => env_logger::Builder::from_env(level).init(),
+    }
+}
+
+/// Writes each log record to the file and to stderr.
+struct Tee {
+    file: std::fs::File,
+}
+
+impl Write for Tee {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.file.write_all(buf);
+        std::io::stderr().write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = self.file.flush();
+        std::io::stderr().flush()
     }
 }
 

@@ -264,6 +264,10 @@ fn voice_session(
             match receiver.try_recv() {
                 Ok(Ok(cast)) => {
                     let (width, height) = (cast.width, cast.height);
+                    debug!(
+                        "voice: portal picked node {} at {width}x{height}",
+                        cast.node_id
+                    );
                     match pipewire_encoder(cast, portal_fps) {
                         Ok(encoder) => pending_encoder = Some((encoder, width, height, portal_fps)),
                         Err(error) => {
@@ -272,7 +276,10 @@ fn voice_session(
                         }
                     }
                 }
-                Ok(Err(error)) => emit(VoiceEvent::Error(format!("screen share: {error}"))),
+                Ok(Err(error)) => {
+                    debug!("voice: portal: {error}");
+                    emit(VoiceEvent::Error(format!("screen share: {error}")));
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => portal_request = Some(receiver),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
@@ -515,6 +522,9 @@ fn voice_session(
                             }
                         }
                         sink = AudioSink::new(audio_output);
+                        if sink.is_none() {
+                            debug!("voice: no audio sink (playback device unavailable)");
+                        }
                         if streams.is_none() {
                             // Announce that we speak, then start the microphone.
                             let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }));
@@ -986,11 +996,14 @@ impl AudioSink {
                 0,
             );
             if samples <= 0 {
+                debug!("voice: opus decode failed ({samples})");
                 return;
             }
             let bytes = samples as usize * 2 * 2;
             let mut error = 0i32;
-            let _ = pa_simple_write(self.stream, pcm.as_ptr() as *const u8, bytes, &mut error);
+            if pa_simple_write(self.stream, pcm.as_ptr() as *const u8, bytes, &mut error) < 0 {
+                debug!("voice: audio write failed ({error})");
+            }
         }
     }
 }
@@ -1124,15 +1137,30 @@ fn pipewire_encoder(cast: crate::portal::ScreenCastStream, fps: u32) -> Result<H
     let (frames, incoming) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
     std::thread::Builder::new()
         .name("wcord-pw-capture".into())
-        .spawn(move || loop {
-            stream.iterate(20);
-            while let Some(frame) = stream.next_frame() {
-                match frames.try_send(frame) {
-                    Ok(()) => {}
-                    // A slow encoder just drops frames.
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                    // The encoder is gone: stop capturing.
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+        .spawn(move || {
+            let mut last_error: Option<String> = None;
+            let mut logged_first_frame = false;
+            loop {
+                stream.iterate(20);
+                // Surface negotiation errors once instead of spamming.
+                if let Some(error) = stream.error() {
+                    if last_error.as_deref() != Some(error.as_str()) {
+                        log::debug!("pipewire capture: {error}");
+                        last_error = Some(error);
+                    }
+                }
+                while let Some(frame) = stream.next_frame() {
+                    if !logged_first_frame {
+                        log::debug!("pipewire capture: first frame {} bytes", frame.len());
+                        logged_first_frame = true;
+                    }
+                    match frames.try_send(frame) {
+                        Ok(()) => {}
+                        // A slow encoder just drops frames.
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                        // The encoder is gone: stop capturing.
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                    }
                 }
             }
         })
@@ -1141,7 +1169,8 @@ fn pipewire_encoder(cast: crate::portal::ScreenCastStream, fps: u32) -> Result<H
         .name("wcord-pw-encode".into())
         .spawn(move || {
             for frame in incoming {
-                if stdin.write_all(&frame).is_err() {
+                if let Err(error) = stdin.write_all(&frame) {
+                    log::debug!("pipewire encode: {error}");
                     break;
                 }
             }
