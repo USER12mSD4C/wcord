@@ -1233,6 +1233,50 @@ fn forum_view_lists_posts_and_hides_the_composer() {
 }
 
 #[test]
+fn rich_embeds_draw_author_fields_image_area_and_footer() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:52:20.123000+00:00",
+        "embeds": [{
+            "type": "rich",
+            "title": "Release notes",
+            "description": "what changed",
+            "url": "https://example.com/releases/v2",
+            "color": 3447003,
+            "author": {"name": "GitHub"},
+            "provider": {"name": "Example"},
+            "footer": {"text": "today"},
+            "fields": [
+                {"name": "Version", "value": "2.0", "inline": true},
+                {"name": "Size", "value": "4 MB", "inline": true}
+            ],
+            "image": {"url": "https://example.com/img.png", "width": 800, "height": 400}
+        }]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("GitHub"), "{text}");
+    assert!(text.contains("Release notes"), "{text}");
+    assert!(text.contains("Version") && text.contains("2.0"), "{text}");
+    assert!(text.contains("Size") && text.contains("4 MB"), "{text}");
+    assert!(text.contains("Example") && text.contains("today") && text.contains("example.com"), "{text}");
+    assert!(
+        app.hit.link_buttons.iter().any(|(u, _)| u == "https://example.com/releases/v2"),
+        "embed title is clickable"
+    );
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

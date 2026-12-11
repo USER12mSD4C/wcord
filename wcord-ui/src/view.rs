@@ -329,9 +329,23 @@ struct AttachmentPlan {
 }
 
 #[derive(Clone)]
+struct EmbedFieldPlan {
+    name: String,
+    lines: Vec<String>,
+    inline: bool,
+}
+
+#[derive(Clone)]
 struct EmbedPlan {
     title: String,
+    author: Option<String>,
     lines: Vec<String>,
+    fields: Vec<EmbedFieldPlan>,
+    image: Option<ImagePlan>,
+    image_h: f32,
+    thumbnail: Option<ImagePlan>,
+    footer: Option<String>,
+    color: Option<Color>,
     url: Option<String>,
 }
 
@@ -565,15 +579,87 @@ impl WcordApp {
             .iter()
             .take(2)
             .map(|embed| {
+                let card_w = width.min(420.0);
+                let text_w = (card_w - 28.0).max(60.0);
                 let title = embed
                     .title
                     .as_deref()
                     .map(display_text_keep_emoji)
                     .unwrap_or_default();
                 let description = embed.description.clone().unwrap_or_default();
-                let mut lines = wrap_text(&display_text(&description), (width - 20.0).max(40.0), SMALL_FONT, false);
+                let mut lines = wrap_text(&display_text(&description), (card_w - 20.0).max(40.0), SMALL_FONT, false);
                 lines.truncate(3);
-                EmbedPlan { title, lines, url: embed.url.clone() }
+                let author = embed
+                    .author
+                    .as_ref()
+                    .map(|a| display_text(&a.name))
+                    .filter(|name| !name.trim().is_empty());
+                let fields: Vec<EmbedFieldPlan> = embed
+                    .fields
+                    .iter()
+                    .take(8)
+                    .filter_map(|field| {
+                        let name = display_text(&field.name);
+                        let value_w = if field.inline { (text_w / 2.0 - 8.0).max(40.0) } else { text_w };
+                        let mut flines = wrap_text(&display_text(&field.value), value_w, 12.0, false);
+                        flines.truncate(4);
+                        if name.trim().is_empty() && flines.is_empty() {
+                            None
+                        } else {
+                            Some(EmbedFieldPlan { name, lines: flines, inline: field.inline })
+                        }
+                    })
+                    .collect();
+                let media_plan = |media: &Option<wcord_core::discord::model::EmbedMedia>| -> Option<ImagePlan> {
+                    let media = media.as_ref()?;
+                    if media.url.is_empty() || !crate::media::image_attachment(&media.url, None) {
+                        return None;
+                    }
+                    Some(ImagePlan {
+                        id: crate::media::url_id(&media.url),
+                        url: media.url.clone(),
+                        filename: String::new(),
+                    })
+                };
+                let image = media_plan(&embed.image);
+                let image_h = match (&embed.image, &image) {
+                    (Some(media), Some(_)) => {
+                        let img_w = (card_w - 20.0).max(40.0);
+                        match (media.width, media.height) {
+                            (Some(w), Some(h)) if w > 0 && h > 0 => (img_w * h as f32 / w as f32).clamp(40.0, 220.0),
+                            _ => (img_w * 0.5625).clamp(40.0, 220.0),
+                        }
+                    }
+                    _ => 0.0,
+                };
+                let thumbnail = media_plan(&embed.thumbnail);
+                let mut footer_parts: Vec<String> = Vec::new();
+                if let Some(name) = embed.provider.as_ref().and_then(|p| p.name.as_deref()).filter(|n| !n.is_empty()) {
+                    footer_parts.push(name.to_string());
+                }
+                if let Some(text) = embed.footer.as_ref().map(|f| f.text.as_str()).filter(|t| !t.is_empty()) {
+                    footer_parts.push(text.to_string());
+                }
+                if let Some(url) = &embed.url {
+                    footer_parts.push(url_host(url));
+                }
+                let footer = if footer_parts.is_empty() {
+                    None
+                } else {
+                    Some(footer_parts.join(" • "))
+                };
+                EmbedPlan {
+                    title,
+                    author,
+                    lines,
+                    fields,
+                    image,
+                    image_h,
+                    thumbnail,
+                    footer,
+                    color: embed.color.filter(|c| *c != 0).map(role_color),
+                    url: embed.url.clone(),
+                }
             })
             .collect();
         // Stickers render like small images; Lottie ones cannot.
@@ -3875,20 +3961,83 @@ impl WcordApp {
                 let card = Rect::new(text_x, line_y, width.min(420.0), embed_card_height(embed));
                 if line_y >= area.y && card.bottom() <= area.bottom() {
                     paint.rounded(card, 5.0, with_alpha(self.theme.background_secondary, 0.92));
-                    paint.rect(Rect::new(card.x, card.y, 3.0, card.h), self.theme.accent);
-                    let mut y = card.y + 3.0;
-                    let text_w = card.w - 16.0;
+                    let bar_color = embed.color.unwrap_or(self.theme.accent);
+                    paint.rounded(Rect::new(card.x + 1.0, card.y + 4.0, 3.0, (card.h - 8.0).max(0.0)), 1.5, bar_color);
+                    let text_x0 = card.x + 14.0;
+                    let mut text_w = card.w - 28.0;
+                    if embed.thumbnail.is_some() {
+                        text_w -= 92.0;
+                    }
+                    let mut y = card.y + 8.0;
+                    if let Some(thumb) = &embed.thumbnail {
+                        let trect = Rect::new(card.right() - 92.0, y, 80.0, 80.0);
+                        if !self.try_draw_avatar_image(paint, trect, Some(thumb.url.clone()), 6.0) {
+                            paint.rounded(trect, 6.0, self.theme.background_tertiary);
+                        }
+                    }
+                    if let Some(author) = &embed.author {
+                        paint.text_clipped(text_x0, y + 3.0, author, 12.0, self.theme.text_bright, true, text_w);
+                        y += 16.0;
+                    }
                     if !embed.title.is_empty() {
-                        paint.text_clipped(card.x + 10.0, y + 12.0, &embed.title, 13.0, self.theme.text_link, false, text_w);
+                        let title_color = if embed.url.is_some() { self.theme.text_link } else { self.theme.text_bright };
+                        paint.text_clipped(text_x0, y + 11.0, &embed.title, 13.0, title_color, false, text_w);
+                        if let Some(url) = &embed.url {
+                            let tw = text_width(&embed.title, 13.0, false).min(text_w);
+                            self.hit.link_buttons.push((url.clone(), Rect::new(text_x0, y, tw, 16.0)));
+                        }
                         y += 18.0;
                     }
                     for line in &embed.lines {
-                        paint.text_clipped(card.x + 10.0, y + 11.0, line, 11.0, self.theme.text_muted, false, text_w);
+                        paint.text_clipped(text_x0, y + 11.0, line, 11.0, self.theme.text_muted, false, text_w);
                         y += 15.0;
                     }
-                    if let Some(url) = &embed.url {
-                        let host = url_host(url);
-                        paint.text_clipped(card.x + 10.0, y + 11.0, &host, 10.0, self.theme.text_link, false, text_w);
+                    // Fields, two inline ones side by side like Discord.
+                    let full_w = card.w - 28.0;
+                    let mut i = 0;
+                    while i < embed.fields.len() {
+                        let field = &embed.fields[i];
+                        let draw_field = |paint: &mut Paint, fx: f32, fw: f32, field: &EmbedFieldPlan| {
+                            paint.text_clipped(fx, y + 11.0, &field.name, 12.0, self.theme.text_bright, true, fw);
+                            for (idx, vline) in field.lines.iter().enumerate() {
+                                paint.text_clipped(fx, y + 15.0 + idx as f32 * 14.0 + 11.0, vline, 12.0, self.theme.text_muted, false, fw);
+                            }
+                        };
+                        if field.inline && i + 1 < embed.fields.len() && embed.fields[i + 1].inline {
+                            let col_w = (full_w - 12.0) / 2.0;
+                            draw_field(paint, text_x0, col_w, field);
+                            draw_field(paint, text_x0 + col_w + 12.0, col_w, &embed.fields[i + 1]);
+                            y += embed_field_height(field).max(embed_field_height(&embed.fields[i + 1]));
+                            i += 2;
+                        } else {
+                            draw_field(paint, text_x0, full_w, field);
+                            y += embed_field_height(field);
+                            i += 1;
+                        }
+                    }
+                    if let Some(image) = &embed.image {
+                        let rect = Rect::new(card.x + 10.0, y + 4.0, card.w - 20.0, embed.image_h);
+                        match self.media.get(image.id) {
+                            Some(img) => {
+                                let scale = (rect.w / img.width.max(1) as f32).min(rect.h / img.height.max(1) as f32);
+                                let draw = Rect::new(
+                                    rect.x + (rect.w - img.width as f32 * scale) / 2.0,
+                                    rect.y + (rect.h - img.height as f32 * scale) / 2.0,
+                                    img.width as f32 * scale,
+                                    img.height as f32 * scale,
+                                );
+                                paint.image(image.id, draw, img.width, img.height, img.rgba.clone(), [1.0; 4], 6.0);
+                                self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw));
+                            }
+                            None => {
+                                self.media.request(image.id, image.url.clone(), 384);
+                                paint.rounded(rect, 6.0, self.theme.background_tertiary);
+                            }
+                        }
+                        y += embed.image_h + 8.0;
+                    }
+                    if let Some(footer) = &embed.footer {
+                        paint.text_clipped(text_x0, y + 11.0, footer, 10.0, self.theme.text_muted, false, full_w);
                     }
                 }
                 line_y += card.h + 4.0;
@@ -5161,11 +5310,33 @@ fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {
     paint.text(area.x + (area.w - width) / 2.0, baseline, &text, size, color, false);
 }
 
+fn embed_field_height(field: &EmbedFieldPlan) -> f32 {
+    15.0 + field.lines.len() as f32 * 14.0
+}
+
 fn embed_card_height(embed: &EmbedPlan) -> f32 {
-    6.0
+    let mut h = 12.0
+        + if embed.author.is_some() { 16.0 } else { 0.0 }
         + if embed.title.is_empty() { 0.0 } else { 18.0 }
-        + embed.lines.len() as f32 * 15.0
-        + if embed.url.is_some() { 14.0 } else { 0.0 }
+        + embed.lines.len() as f32 * 15.0;
+    let mut i = 0;
+    while i < embed.fields.len() {
+        let field = &embed.fields[i];
+        if field.inline && i + 1 < embed.fields.len() && embed.fields[i + 1].inline {
+            h += embed_field_height(field).max(embed_field_height(&embed.fields[i + 1]));
+            i += 2;
+        } else {
+            h += embed_field_height(field);
+            i += 1;
+        }
+    }
+    if embed.image.is_some() {
+        h += embed.image_h + 8.0;
+    }
+    if embed.footer.is_some() {
+        h += 14.0;
+    }
+    h
 }
 
 /// Host part of a URL, for the embed footer.

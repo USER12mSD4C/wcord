@@ -406,6 +406,52 @@ pub struct Embed {
     pub thumbnail: Option<EmbedMedia>,
     #[serde(default)]
     pub video: Option<EmbedMedia>,
+    #[serde(default)]
+    pub color: Option<u32>,
+    #[serde(default)]
+    pub author: Option<EmbedAuthor>,
+    #[serde(default)]
+    pub footer: Option<EmbedFooter>,
+    #[serde(default)]
+    pub fields: Vec<EmbedField>,
+    #[serde(default)]
+    pub provider: Option<EmbedProvider>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EmbedAuthor {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EmbedFooter {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EmbedField {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub inline: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EmbedProvider {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 /// One media field of an embed (image, thumbnail or video).
@@ -857,6 +903,27 @@ mod tests {
         assert_eq!(guild.owner_id(), Some(12));
         assert_eq!(call.channel_id(), Some(30));
         assert_eq!(call.owner_id(), Some(12));
+    }
+
+    #[test]
+    fn rich_embed_fields_parse() {
+        let embed: Embed = serde_json::from_str(
+            r#"{"type":"rich","title":"T","color":3447003,
+                "author":{"name":"GitHub","url":"https://github.com"},
+                "provider":{"name":"Example"},
+                "footer":{"text":"today","icon_url":"https://x/f.png"},
+                "fields":[{"name":"Version","value":"2.0","inline":true},{"name":"Size","value":"4 MB"}],
+                "image":{"url":"https://x/i.png","width":800,"height":400}}"#,
+        )
+        .unwrap();
+        assert_eq!(embed.color, Some(3447003));
+        assert_eq!(embed.author.unwrap().name, "GitHub");
+        assert_eq!(embed.provider.unwrap().name.as_deref(), Some("Example"));
+        assert_eq!(embed.fields.len(), 2);
+        assert!(embed.fields[0].inline);
+        assert!(!embed.fields[1].inline);
+        assert_eq!(embed.footer.unwrap().text, "today");
+        assert_eq!(embed.image.unwrap().width, Some(800));
     }
 
     #[test]
