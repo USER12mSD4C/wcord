@@ -262,6 +262,8 @@ pub struct Guild {
     #[serde(default)]
     pub stickers: Vec<Sticker>,
     #[serde(default)]
+    pub emojis: Vec<GuildEmoji>,
+    #[serde(default)]
     pub unavailable: bool,
 }
 
@@ -772,6 +774,20 @@ pub struct GifResult {
     pub height: u32,
 }
 
+/// A custom guild emoji.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GuildEmoji {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub animated: bool,
+    /// False when locked behind a boost level or role (None = available).
+    #[serde(default)]
+    pub available: Option<bool>,
+}
+
 /// A guild sticker that can be sent.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Sticker {
@@ -956,6 +972,22 @@ mod tests {
         assert_eq!(channel.rate_limit_per_user, 30);
         let plain: Channel = serde_json::from_str(r#"{"id":"1","type":0}"#).unwrap();
         assert_eq!(plain.rate_limit_per_user, 0);
+    }
+
+    #[test]
+    fn guild_emojis_parse() {
+        let guild: Guild = serde_json::from_str(
+            r#"{"id":"10","name":"G","emojis":[
+                {"id":"123","name":"party_wizard","animated":true},
+                {"id":"124","name":"cat"},
+                {"id":"125","name":"locked","available":false}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(guild.emojis.len(), 3);
+        assert!(guild.emojis[0].animated);
+        assert_eq!(guild.emojis[1].available, None);
+        assert_eq!(guild.emojis[2].available, Some(false));
     }
 
     #[test]

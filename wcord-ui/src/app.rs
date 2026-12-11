@@ -308,11 +308,13 @@ pub struct GifPicker {
 
 /// Small emoji grid, either reacting to a message or inserting into the
 /// composer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EmojiPicker {
     /// Message to react to; `None` inserts into the composer.
     pub target: Option<(Snowflake, Snowflake)>,
     pub anchor: Rect,
+    pub query: TextInput,
+    pub scroll: f32,
 }
 
 /// Open sticker picker.
@@ -452,6 +454,8 @@ pub struct Hitboxes {
     pub image_buttons: Vec<(u32, String, String, Rect)>,
     pub react_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub emoji_cells: Vec<(String, Rect)>,
+    pub emoji_panel: Rect,
+    pub emoji_search: Rect,
     pub composer_emoji: Rect,
     pub composer_sticker: Rect,
     pub sticker_cells: Vec<(Snowflake, Rect)>,
@@ -2615,6 +2619,18 @@ impl WcordApp {
         stickers.retain(|sticker| sticker.available || sticker.available == false && sticker.format_type != 0);
         stickers.sort_by(|a, b| a.name.cmp(&b.name));
         stickers
+    }
+
+    /// Custom emojis of the active guild that we may use, by name.
+    pub fn available_emojis(&self) -> Vec<wcord_core::discord::model::GuildEmoji> {
+        let mut emojis = self
+            .active_guild
+            .and_then(|id| self.state.guilds.get(&id))
+            .map(|guild| guild.emojis.clone())
+            .unwrap_or_default();
+        emojis.retain(|emoji| emoji.available != Some(false));
+        emojis.sort_by(|a, b| a.name.cmp(&b.name));
+        emojis
     }
 
     /// Send a sticker and close the picker.

@@ -1082,10 +1082,26 @@ impl WcordApp {
         let Some(picker) = self.emoji_picker.clone() else { return };
         let cols = 8usize;
         let cell = 34.0;
-        let rows = crate::app::QUICK_EMOJI.len().div_ceil(cols) as f32;
         let pad = 10.0;
         let w = cols as f32 * cell + pad * 2.0;
-        let h = rows * cell + pad * 2.0;
+        let query = picker.query.text.to_lowercase();
+        let customs: Vec<wcord_core::discord::model::GuildEmoji> = self
+            .available_emojis()
+            .into_iter()
+            .filter(|e| query.is_empty() || e.name.to_lowercase().contains(&query))
+            .collect();
+        let show_quick = query.is_empty();
+        let custom_rows = customs.len().div_ceil(cols) as f32;
+        let quick_rows = if show_quick {
+            crate::app::QUICK_EMOJI.len().div_ceil(cols) as f32
+        } else {
+            0.0
+        };
+        // Search row + section headers + grids.
+        let content_h = 18.0 * (if customs.is_empty() { 0.0 } else { 1.0 } + if show_quick { 1.0 } else { 0.0 })
+            + (custom_rows + quick_rows) * cell
+            + pad * 2.0;
+        let h = (44.0 + content_h).clamp(120.0, (screen.h - 140.0).max(160.0).min(380.0));
         let x = picker.anchor.x.clamp(8.0, (screen.right() - w - 8.0).max(8.0));
         let mut y = picker.anchor.y - h - 6.0;
         if y < 8.0 {
@@ -1094,31 +1110,78 @@ impl WcordApp {
         let panel = Rect::new(x, y, w, h);
         paint.rounded(panel, 8.0, self.theme.background_tertiary);
         paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
-        for (index, emoji) in crate::app::QUICK_EMOJI.iter().enumerate() {
-            let rect = Rect::new(
-                panel.x + pad + (index % cols) as f32 * cell,
-                panel.y + pad + (index / cols) as f32 * cell,
-                cell,
-                cell,
-            );
+        self.hit.emoji_panel = panel;
+
+        // Search field (always focused while the picker is open).
+        let search = Rect::new(panel.x + pad, panel.y + pad, panel.w - pad * 2.0, 28.0);
+        paint.rounded(search, 6.0, self.theme.background_input);
+        paint.bordered(search, 6.0, [0.0; 4], 1.0, self.theme.accent);
+        let shown = display_text(&picker.query.text);
+        if shown.is_empty() {
+            paint.text_top(search.x + 10.0, search.y + 8.0, "Search emoji", 12.0, self.theme.text_muted, false);
+        } else {
+            paint.text_clipped(search.x + 10.0, search.y + 8.0, &shown, 12.0, self.theme.text_normal, false, search.w - 20.0);
+        }
+        self.hit.emoji_search = search;
+
+        let grid_area = Rect::new(panel.x + pad, search.bottom() + 6.0, panel.w - pad * 2.0, panel.bottom() - search.bottom() - 6.0 - pad);
+        let max_scroll = (content_h - grid_area.h).max(0.0);
+        let scroll = picker.scroll.clamp(0.0, max_scroll);
+        if let Some(picker_mut) = &mut self.emoji_picker {
+            picker_mut.scroll = scroll;
+        }
+        let old_clip = paint.clip;
+        paint.clip = Some(grid_area);
+        let mut cy = grid_area.y - scroll;
+        let mut draw_cell = |paint: &mut Paint, cx: f32, cyv: f32, insert: String, url: Option<String>| {
+            let rect = Rect::new(cx, cyv, cell, cell);
             if hovered(self.mouse, rect) {
                 paint.rounded(rect, 5.0, self.theme.background_hover);
             }
             let mut drawn = false;
-            if let Some(url) = crate::media::twemoji_url(emoji) {
-                let id = crate::media::url_id(&url);
-                self.media.request(id, url, 36);
+            if let Some(url) = &url {
+                let id = crate::media::url_id(url);
+                self.media.request(id, url.clone(), 48);
                 if let Some(image) = self.media.get(id) {
-                    let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
-                    paint.image(id, Rect::new(rect.x + 5.0, rect.y + 5.0, 24.0, 24.0), w, h, rgba, [1.0; 4], 0.0);
+                    let (iw, ih, rgba) = (image.width, image.height, image.rgba.clone());
+                    paint.image(id, Rect::new(rect.x + 5.0, rect.y + 5.0, 24.0, 24.0), iw, ih, rgba, [1.0; 4], 0.0);
                     drawn = true;
                 }
             }
             if !drawn {
-                paint.centered_text(rect.x + cell / 2.0, rect.y + 8.0, emoji, 14.0, self.theme.text_normal, false);
+                paint.centered_text(rect.x + cell / 2.0, rect.y + 8.0, &insert, 14.0, self.theme.text_normal, false);
             }
-            self.hit.emoji_cells.push(((*emoji).to_string(), rect));
+            self.hit.emoji_cells.push((insert, rect));
+        };
+        if !customs.is_empty() {
+            paint.text_top(grid_area.x, cy + 2.0, "Custom emoji", 11.0, self.theme.text_muted, true);
+            cy += 18.0;
+            for (index, emoji) in customs.iter().enumerate() {
+                if index > 0 && index % cols == 0 {
+                    cy += cell;
+                }
+                let cx = grid_area.x + (index % cols) as f32 * cell;
+                let insert = if emoji.animated {
+                    format!("<a:{}:{}>", emoji.name, emoji.id)
+                } else {
+                    format!("<:{}:{}>", emoji.name, emoji.id)
+                };
+                draw_cell(paint, cx, cy, insert, Some(crate::media::custom_emoji_url(emoji.id, emoji.animated)));
+            }
+            cy += cell;
         }
+        if show_quick {
+            paint.text_top(grid_area.x, cy + 2.0, "Smileys", 11.0, self.theme.text_muted, true);
+            cy += 18.0;
+            for (index, emoji) in crate::app::QUICK_EMOJI.iter().enumerate() {
+                if index > 0 && index % cols == 0 {
+                    cy += cell;
+                }
+                let cx = grid_area.x + (index % cols) as f32 * cell;
+                draw_cell(paint, cx, cy, (*emoji).to_string(), crate::media::twemoji_url(emoji));
+            }
+        }
+        paint.clip = old_clip;
     }
 
     /// GIF search popover above the composer.

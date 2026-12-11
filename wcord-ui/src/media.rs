@@ -449,6 +449,12 @@ pub fn group_dm_icon_url(channel: &Channel, size: u16) -> Option<String> {
 
 /// Image for a reaction emoji: Discord's CDN for custom emoji, Twemoji for
 /// standard ones (the font atlas has no colour emoji glyphs).
+/// CDN URL for a custom guild emoji image.
+pub fn custom_emoji_url(id: u64, animated: bool) -> String {
+    let extension = if animated { "gif" } else { "png" };
+    format!("https://cdn.discordapp.com/emojis/{id}.{extension}?size=48")
+}
+
 pub fn emoji_url(emoji: &ReactionEmoji) -> Option<String> {
     if let Some(id) = emoji.id {
         return Some(format!("https://cdn.discordapp.com/emojis/{id}.png?size=32"));
@@ -582,6 +588,8 @@ mod tests {
         assert!(emoji_url(&unicode).unwrap().ends_with("1f602.png"));
         let custom = ReactionEmoji { id: Some(123), name: Some("cat".into()) };
         assert_eq!(emoji_url(&custom).unwrap(), "https://cdn.discordapp.com/emojis/123.png?size=32");
+        assert_eq!(custom_emoji_url(123, false), "https://cdn.discordapp.com/emojis/123.png?size=48");
+        assert_eq!(custom_emoji_url(123, true), "https://cdn.discordapp.com/emojis/123.gif?size=48");
         let text = ReactionEmoji { id: None, name: Some(":3".into()) };
         assert!(emoji_url(&text).is_some());
     }

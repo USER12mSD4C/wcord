@@ -239,6 +239,7 @@ fn emoji_picker_draws_cells() {
     app.emoji_picker = Some(wcord_ui::app::EmojiPicker {
         target: None,
         anchor: wcord_ui::app::Rect::new(200.0, 300.0, 100.0, 20.0),
+        ..Default::default()
     });
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
@@ -1430,6 +1431,47 @@ fn own_profile_hides_the_note_field() {
     let text = all_text(&canvas);
     assert!(!text.contains("should not show"), "no note field on own profile: {text}");
     assert_eq!(app.hit.profile_note_field.w, 0.0);
+}
+
+#[test]
+fn emoji_picker_lists_custom_guild_emoji_and_search_filters() {
+    use wcord_core::discord::gateway::GatewayEvent;
+    use wcord_ui::app::{EmojiPicker, Rect};
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10"}],
+        "members": [],
+        "emojis": [
+            {"id": "123", "name": "party_wizard", "animated": true},
+            {"id": "124", "name": "cat"},
+            {"id": "125", "name": "locked", "available": false}
+        ],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.active_guild = Some(10);
+    app.active_channel = Some(11);
+    app.emoji_picker = Some(EmojiPicker { target: None, anchor: Rect::new(100.0, 600.0, 300.0, 40.0), ..Default::default() });
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let inserts: Vec<&str> = app.hit.emoji_cells.iter().map(|(s, _)| s.as_str()).collect();
+    assert!(inserts.contains(&"<a:party_wizard:123>"), "{inserts:?}");
+    assert!(inserts.contains(&"<:cat:124>"), "{inserts:?}");
+    assert!(!inserts.iter().any(|s| s.contains("locked")), "unavailable emoji hidden: {inserts:?}");
+    assert!(inserts.iter().any(|s| s.chars().count() == 1), "quick emoji still listed");
+
+    // Typing a query filters to matching customs only.
+    app.emoji_picker.as_mut().unwrap().query.set("cat");
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let inserts: Vec<&str> = app.hit.emoji_cells.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(inserts, vec!["<:cat:124>"], "search filters to the cat: {inserts:?}");
 }
 
 #[test]

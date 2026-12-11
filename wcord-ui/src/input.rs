@@ -183,10 +183,41 @@ impl WcordApp {
             return;
         }
         if self.emoji_picker.is_some() {
-            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
-                self.emoji_picker = None;
-                self.dirty = true;
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.emoji_picker = None,
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(picker) = &mut self.emoji_picker { picker.query.backspace(); picker.scroll = 0.0; }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(picker) = &mut self.emoji_picker { picker.query.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(picker) = &mut self.emoji_picker { picker.query.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(picker) = &mut self.emoji_picker { picker.query.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some(picker) = &mut self.emoji_picker { picker.query.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some(picker) = &mut self.emoji_picker { picker.query.end(); }
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    if let Some(picker) = &mut self.emoji_picker { picker.scroll += 160.0; }
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    if let Some(picker) = &mut self.emoji_picker { picker.scroll = (picker.scroll - 160.0).max(0.0); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some(picker) = &mut self.emoji_picker { picker.query.insert(text); picker.scroll = 0.0; }
+                        }
+                    }
+                }
             }
+            self.dirty = true;
             return;
         }
         if self.gif_picker.is_some() {
@@ -689,6 +720,11 @@ impl WcordApp {
             self.status_custom_input.insert(text);
             return;
         }
+        if let Some(picker) = &mut self.emoji_picker {
+            picker.query.insert(text);
+            picker.scroll = 0.0;
+            return;
+        }
         match self.screen {
             Screen::Main => {
                 self.composer.insert(text);
@@ -1125,17 +1161,32 @@ impl WcordApp {
             return;
         }
         if let Some(picker) = self.emoji_picker.clone() {
-            if let Some((emoji, _)) = self.hit.emoji_cells.iter().find(|(_, rect)| rect.contains(position)) {
-                let emoji = emoji.clone();
+            let hit_emoji = if self.hit.emoji_panel.contains(position) {
+                self.hit.emoji_cells.iter().find(|(_, rect)| rect.contains(position)).map(|(e, _)| e.clone())
+            } else {
+                None
+            };
+            if let Some(emoji) = hit_emoji {
                 self.emoji_picker = None;
                 match picker.target {
-                    Some((channel, message)) => self.react_to(channel, message, emoji),
+                    Some((channel, message)) => {
+                        // Reactions use the API name ("name:id" for
+                        // custom emoji), not the composer markup.
+                        let api = if let Some(rest) = emoji.strip_prefix("<a:") {
+                            rest.strip_suffix('>').unwrap_or(rest).to_string()
+                        } else if let Some(rest) = emoji.strip_prefix("<:") {
+                            rest.strip_suffix('>').unwrap_or(rest).to_string()
+                        } else {
+                            emoji
+                        };
+                        self.react_to(channel, message, api);
+                    }
                     None => {
                         self.composer.insert(&emoji);
                         self.composer_focused = true;
                     }
                 }
-            } else {
+            } else if !self.hit.emoji_panel.contains(position) {
                 self.emoji_picker = None;
             }
             self.dirty = true;
@@ -1174,13 +1225,13 @@ impl WcordApp {
         }
         if self.hit.composer_emoji.contains(position) {
             self.sticker_picker = None;
-            self.emoji_picker = Some(crate::app::EmojiPicker { target: None, anchor: self.hit.composer });
+            self.emoji_picker = Some(crate::app::EmojiPicker { target: None, anchor: self.hit.composer, ..Default::default() });
             self.dirty = true;
             return;
         }
         if let Some((channel, message, rect)) = self.hit.react_buttons.iter().find(|(_, _, rect)| rect.contains(position)) {
             let (channel, message) = (*channel, *message);
-            self.emoji_picker = Some(crate::app::EmojiPicker { target: Some((channel, message)), anchor: *rect });
+            self.emoji_picker = Some(crate::app::EmojiPicker { target: Some((channel, message)), anchor: *rect, ..Default::default() });
             self.dirty = true;
             return;
         }
@@ -1778,7 +1829,7 @@ impl WcordApp {
                     .as_ref()
                     .map(|menu| crate::app::Rect::new(menu.x, menu.y, 1.0, 1.0))
                     .unwrap_or_default();
-                self.emoji_picker = Some(EmojiPicker { target: Some((channel, message)), anchor });
+                self.emoji_picker = Some(EmojiPicker { target: Some((channel, message)), anchor, ..Default::default() });
             }
             ContextAction::CopyText(text) => self.copy_text(&text),
             ContextAction::ViewProfile(user) => self.open_profile(user),
@@ -2014,6 +2065,13 @@ impl WcordApp {
     }
 
     fn on_scroll(&mut self, amount: f32) {
+        if self.emoji_picker.is_some() && self.mouse.map(|p| self.hit.emoji_panel.contains(p)).unwrap_or(false) {
+            if let Some(picker) = &mut self.emoji_picker {
+                picker.scroll = (picker.scroll - amount).clamp(0.0, 100_000.0);
+            }
+            self.dirty = true;
+            return;
+        }
         if self.threads_open && self.mouse.map(|p| self.hit.threads_panel.contains(p)).unwrap_or(false) {
             self.threads_scroll = (self.threads_scroll - amount).clamp(0.0, self.max_threads_scroll);
             self.dirty = true;
@@ -3122,6 +3180,43 @@ mod tests {
         // Clearing with empty text removes it again.
         app.set_custom_status("");
         assert!(app.config.custom_status.is_empty());
+    }
+
+    #[test]
+    fn clicking_a_custom_emoji_cell_inserts_its_markup() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "emojis": [{"id": "124", "name": "cat"}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        app.active_channel = Some(11);
+        app.emoji_picker = Some(crate::app::EmojiPicker {
+            target: None,
+            anchor: crate::app::Rect::new(100.0, 600.0, 300.0, 40.0),
+            ..Default::default()
+        });
+        app.draw(&mut canvas);
+        let (_, rect) = app
+            .hit
+            .emoji_cells
+            .iter()
+            .find(|(s, _)| s == "<:cat:124>")
+            .cloned()
+            .expect("cat cell");
+        app.on_click(glam::Vec2::new(rect.x + 10.0, rect.y + 10.0));
+        assert_eq!(app.composer.text, "<:cat:124>");
+        assert!(app.emoji_picker.is_none());
     }
 
     #[test]
