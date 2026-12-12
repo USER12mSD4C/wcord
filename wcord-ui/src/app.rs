@@ -3164,6 +3164,27 @@ impl WcordApp {
                 results.push((channel.id, format!("@ {name}")));
             }
         }
+        // Friends without an open DM: choosing the row starts one.
+        // User targets are encoded with the high bit set (snowflakes never
+        // reach it) and decoded in `quick_choose`.
+        const USER_FLAG: Snowflake = 1 << 63;
+        let dm_recipients: std::collections::HashSet<Snowflake> = self
+            .state
+            .channels
+            .values()
+            .filter(|c| c.is_dm())
+            .filter_map(|c| c.recipients.first().map(|u| u.id))
+            .collect();
+        for relationship in &self.relationships {
+            if relationship.kind == wcord_core::discord::model::RELATIONSHIP_FRIEND
+                && !dm_recipients.contains(&relationship.user.id)
+            {
+                results.push((
+                    relationship.user.id | USER_FLAG,
+                    format!("@ {} - new DM", relationship.user.display_name()),
+                ));
+            }
+        }
         if !query.is_empty() {
             results.retain(|(_, label)| label.to_lowercase().contains(&query));
         }
@@ -3184,6 +3205,12 @@ impl WcordApp {
     /// Jump to the channel at `index` and close the switcher.
     pub fn quick_choose(&mut self, index: usize) {
         let Some((channel_id, _)) = self.quick_results.get(index).cloned() else { return };
+        // High-bit entries are friends: start a DM with them instead.
+        if channel_id & (1 << 63) != 0 {
+            self.quick_open = false;
+            self.open_dm(channel_id & !(1 << 63));
+            return;
+        }
         let dm = self.state.channel(channel_id).map(|channel| channel.is_dm()).unwrap_or(false);
         self.quick_open = false;
         if dm {

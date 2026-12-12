@@ -4674,6 +4674,32 @@ mod tests {
     }
 
     #[test]
+    fn quick_switcher_can_start_a_dm_with_a_friend() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::Relationship;
+
+        let mut app = chat_app();
+        let relationship: Relationship = serde_json::from_value(serde_json::json!({
+            "id": "42", "type": 1,
+            "user": {"id": "42", "username": "zoe"}
+        }))
+        .unwrap();
+        app.relationships = vec![relationship];
+        app.open_quick_switcher();
+        let index = app
+            .quick_results
+            .iter()
+            .position(|(_, label)| label.contains("new DM"))
+            .expect("friend appears as a new-DM entry");
+        app.quick_choose(index);
+        assert!(!app.quick_open, "switcher closes after choosing");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::CreateDm { recipient_id: 42 })),
+            "a DM creation request is queued"
+        );
+    }
+
+    #[test]
     fn server_settings_manage_channels_and_names() {
         use crate::app::{ServerSettingsAction, ServerSettingsTab};
         use winit::keyboard::Key;
