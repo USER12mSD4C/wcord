@@ -96,6 +96,11 @@ fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) { 
         }
     };
     window.set_title("wcord");
+    // The backends request 1280x720 at creation, but glutin's builder path
+    // can drop it (observed: a 465x246 window with the login form clipped).
+    // Re-request explicitly and keep the window at a usable minimum size.
+    window.set_min_inner_size(Some(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(960, 600))));
+    let _ = window.request_inner_size(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1280, 720)));
 
     let measurer = backend.create_measurer();
     let canvas_measurer = measurer.clone();
@@ -118,9 +123,16 @@ fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) { 
     let scale = window.scale_factor() as f32 * app.config.ui_scale;
     let mut canvas = UiCanvas::new(backend.get_screen_size() / scale, scale, canvas_measurer);
 
+    let mut size_requested = false;
     event_loop
         .run(move |event, elwt| {
             if let Event::WindowEvent { event: WindowEvent::RedrawRequested, .. } = &event {
+                if !size_requested {
+                    // Pre-map size requests are dropped by winit; ask again
+                    // now that the window exists on screen.
+                    size_requested = true;
+                    let _ = window.request_inner_size(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1280, 720)));
+                }
                 let scale = window.scale_factor() as f32 * app.config.ui_scale;
                 app.scale = scale;
                 let screen = backend.get_screen_size() / scale;

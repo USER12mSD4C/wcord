@@ -1802,14 +1802,19 @@ impl WcordApp {
         );
         paint.rounded(card, 14.0, self.theme.background_primary);
         paint.bordered(card, 14.0, [0.0; 4], 1.0, with_alpha(self.theme.text_muted, 0.25));
+        // Compact spacing on short windows so the whole form stays inside
+        // the card instead of overflowing its bottom edge.
+        let compact = screen.h < 700.0;
+        let old_clip = paint.clip;
+        paint.clip = Some(card);
 
-        paint.text_top(card.x + 28.0, card.y + 22.0, "wcord", 30.0, self.theme.text_bright, false);
-        paint.text_top(card.x + 28.0, card.y + 60.0, "Sign in to Discord", 13.0, self.theme.text_muted, false);
+        paint.text_top(card.x + 28.0, card.y + if compact { 14.0 } else { 22.0 }, "wcord", if compact { 24.0 } else { 30.0 }, self.theme.text_bright, false);
+        paint.text_top(card.x + 28.0, card.y + if compact { 46.0 } else { 60.0 }, "Sign in to Discord", 13.0, self.theme.text_muted, false);
 
         // Login method tabs.
         let mut tab_x = card.x + 28.0;
         for (mode, label) in [(LoginMode::Password, "Log in"), (LoginMode::Qr, "QR code")] {
-            let tab = Rect::new(tab_x, card.y + 86.0, 96.0, 30.0);
+            let tab = Rect::new(tab_x, card.y + if compact { 70.0 } else { 86.0 }, 96.0, 30.0);
             let selected = self.login_mode == mode;
             let color = if selected {
                 self.theme.accent
@@ -1831,10 +1836,10 @@ impl WcordApp {
             tab_x += 104.0;
         }
 
-        let content_y = card.y + 132.0;
+        let content_y = card.y + if compact { 112.0 } else { 132.0 };
         let panel_y = match self.login_mode {
-            LoginMode::Password => self.draw_password_form(paint, card, content_y),
-            LoginMode::Qr => self.draw_qr_panel(paint, card, content_y),
+            LoginMode::Password => self.draw_password_form(paint, card, content_y, compact),
+            LoginMode::Qr => self.draw_qr_panel(paint, card, content_y, compact),
         };
 
         if account_count > 0 {
@@ -1866,31 +1871,33 @@ impl WcordApp {
                 y += 42.0;
             }
         }
+        paint.clip = old_clip;
     }
 
     /// Email/password (and optional MFA) form. Returns the y after the form.
-    fn draw_password_form(&mut self, paint: &mut Paint, card: Rect, y: f32) -> f32 {
+    fn draw_password_form(&mut self, paint: &mut Paint, card: Rect, y: f32, compact: bool) -> f32 {
         let field_w = card.w - 56.0;
         let mut y = y;
+        let (label_gap, field_h, step) = if compact { (12.0, 34.0, 62.0) } else { (16.0, 38.0, 76.0) };
 
         self.draw_login_field(
             paint,
-            Rect::new(card.x + 28.0, y + 16.0, field_w, 38.0),
+            Rect::new(card.x + 28.0, y + label_gap, field_w, field_h),
             LoginField::Email,
             "Email or phone",
             false,
             "you@example.com",
         );
-        y += 76.0;
+        y += step;
         self.draw_login_field(
             paint,
-            Rect::new(card.x + 28.0, y + 16.0, field_w, 38.0),
+            Rect::new(card.x + 28.0, y + label_gap, field_w, field_h),
             LoginField::Password,
             "Password",
             true,
             "your password",
         );
-        y += 76.0;
+        y += step;
         if self.login_mfa_ticket.is_some() {
             let label = if self.login_mfa_methods.iter().any(|m| m == "totp") {
                 "Authenticator code"
@@ -1899,13 +1906,13 @@ impl WcordApp {
             };
             self.draw_login_field(
                 paint,
-                Rect::new(card.x + 28.0, y + 16.0, field_w, 38.0),
+                Rect::new(card.x + 28.0, y + label_gap, field_w, field_h),
                 LoginField::Mfa,
                 label,
                 false,
                 "6-digit code",
             );
-            y += 76.0;
+            y += step;
         }
 
         let submit = Rect::new(card.x + 28.0, y + 8.0, field_w, 38.0);
@@ -1936,8 +1943,9 @@ impl WcordApp {
     }
 
     /// QR code panel. Returns the y after the panel.
-    fn draw_qr_panel(&mut self, paint: &mut Paint, card: Rect, y: f32) -> f32 {
-        let qr_size = 240.0f32.min(card.w - 80.0);
+    fn draw_qr_panel(&mut self, paint: &mut Paint, card: Rect, y: f32, compact: bool) -> f32 {
+        let qr_cap: f32 = if compact { 170.0 } else { 240.0 };
+        let qr_size = qr_cap.min(card.w - 80.0).min((card.h - 190.0).max(110.0));
         let qr_area = Rect::new(card.x + (card.w - qr_size) / 2.0, y, qr_size, qr_size);
         paint.rounded(qr_area.inset(-8.0), 10.0, [1.0, 1.0, 1.0, 1.0]);
         let qr_url = self.qr_url.clone();

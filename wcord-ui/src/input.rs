@@ -3003,6 +3003,22 @@ mod tests {
     }
 
     #[test]
+    fn login_form_fits_a_short_window() {
+        use crate::app::Screen;
+        use yhandi_engine::ui::{TextMeasurer, UiCanvas};
+
+        let mut app = chat_app();
+        app.screen = Screen::Login;
+        let mut canvas = UiCanvas::new(glam::Vec2::new(480.0, 400.0), 1.0, TextMeasurer::new(7.5, 9.6));
+        app.draw(&mut canvas);
+        let submit = app.hit.login_submit;
+        assert!(submit.w > 0.0, "submit button drawn");
+        assert!(submit.bottom() <= 400.0, "submit stays on screen at 400px height: {submit:?}");
+        // Card is screen.h-40 tall starting at y=20, so its bottom is 380.
+        assert!(submit.bottom() <= 380.0, "submit inside the card: {submit:?}");
+    }
+
+    #[test]
     fn update_banner_shows_and_dismisses() {
         let mut app = chat_app();
         let mut canvas = test_canvas();
