@@ -184,6 +184,8 @@ pub enum ContextAction {
     ConfirmKick(Snowflake),
     ConfirmBan(Snowflake),
     CancelAction,
+    ToggleServerFolder(usize),
+    DissolveServerFolder(usize),
 }
 
 /// An open right-click menu.
@@ -472,6 +474,12 @@ impl Rect {
 #[derive(Default)]
 pub struct Hitboxes {
     pub guild_buttons: Vec<(Option<Snowflake>, Rect)>,
+    /// Folder icons in the rail: (index into config.server_folders, rect).
+    pub folder_buttons: Vec<(usize, Rect)>,
+    /// DM/GC sidebar rows (for drag reordering), separate from channel_rows.
+    pub dm_rows: Vec<(Snowflake, Rect)>,
+    /// The guild rail rect (drop targeting).
+    pub rail_rect: Rect,
     /// "Find or start a conversation" pill at the top of the DM sidebar.
     pub dm_search: Rect,
     pub channel_rows: Vec<(Snowflake, Rect)>,
@@ -735,6 +743,9 @@ pub struct WcordApp {
     pub call_dismissed: bool,
     /// Guild under the mouse button, and where the press started.
     pub drag_guild: Option<(Snowflake, Vec2)>,
+    /// DM/GC row being dragged for reordering (same pattern as guilds).
+    pub drag_dm: Option<(Snowflake, Vec2)>,
+    pub dragging_dm: bool,
     pub dragging_guild: bool,
     pub self_mute: bool,
     pub self_deaf: bool,
@@ -950,6 +961,8 @@ impl WcordApp {
             call: None,
             call_dismissed: false,
             drag_guild: None,
+            drag_dm: None,
+            dragging_dm: false,
             dragging_guild: false,
             self_mute: false,
             self_deaf: false,
@@ -1982,6 +1995,11 @@ impl WcordApp {
                 if let Pending::GuildMembers { guild_id } = pending {
                     self.members_loading.remove(&guild_id);
                 }
+                if matches!(pending, Pending::Gifs) {
+                    if let Some(picker) = &mut self.gif_picker {
+                        picker.loading = false;
+                    }
+                }
                 let text = match status {
                     Some(status) => format!("request failed ({status}): {message}"),
                     None => format!("request failed: {message}"),
@@ -2132,6 +2150,14 @@ impl WcordApp {
         self.channel_scroll = 0.0;
         self.member_scroll = 0.0;
         if let Some(guild_id) = guild_id {
+            // Reveal the member row when its folder is collapsed.
+            if let Some(fidx) = self.folder_index_of(guild_id) {
+                if !self.folder_is_open(fidx) {
+                    let key = self.folder_key(fidx);
+                    self.config.open_server_folders.push(key);
+                    self.save_config();
+                }
+            }
             self.load_members(guild_id);
         }
         match guild_id {
@@ -3944,12 +3970,148 @@ impl WcordApp {
             .sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
     }
 
-    /// Finish a drag: move the dragged guild to the hovered slot.
+    /// Index of the folder containing `guild_id`, if any.
+    pub fn folder_index_of(&self, guild_id: Snowflake) -> Option<usize> {
+        self.config
+            .server_folders
+            .iter()
+            .position(|folder| folder.guild_ids.contains(&guild_id))
+    }
+
+    /// Stable identity of a folder for open-state persistence (first member).
+    fn folder_key(&self, index: usize) -> String {
+        self.config.server_folders[index]
+            .guild_ids
+            .first()
+            .map(|id| id.to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn folder_is_open(&self, index: usize) -> bool {
+        self.config.open_server_folders.contains(&self.folder_key(index))
+    }
+
+    /// Expand/collapse a folder (persisted in config).
+    pub fn toggle_server_folder(&mut self, index: usize) {
+        let key = self.folder_key(index);
+        if let Some(pos) = self.config.open_server_folders.iter().position(|k| *k == key) {
+            self.config.open_server_folders.remove(pos);
+        } else {
+            self.config.open_server_folders.push(key);
+        }
+        self.save_config();
+        self.dirty = true;
+    }
+
+    /// Dissolve a folder: members become ungrouped, rail order preserved.
+    pub fn dissolve_server_folder(&mut self, index: usize) {
+        if index >= self.config.server_folders.len() {
+            return;
+        }
+        let key = self.folder_key(index);
+        self.config.open_server_folders.retain(|k| *k != key);
+        self.config.server_folders.remove(index);
+        self.save_config();
+        self.dirty = true;
+    }
+
+    /// Drop folders that fell below two members, and de-duplicate membership.
+    fn prune_server_folders(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for folder in &mut self.config.server_folders {
+            folder.guild_ids.retain(|id| seen.insert(*id));
+        }
+        self.config.server_folders.retain(|folder| folder.guild_ids.len() >= 2);
+        let valid_keys: std::collections::HashSet<String> = self
+            .config
+            .server_folders
+            .iter()
+            .filter_map(|f| f.guild_ids.first().map(|id| id.to_string()))
+            .collect();
+        self.config.open_server_folders.retain(|k| valid_keys.contains(k));
+    }
+
+    /// Move `guild_id` into folder `index` (creating membership), out of any
+    /// folder it was in before.
+    fn move_guild_to_folder(&mut self, guild_id: Snowflake, index: usize) {
+        if let Some(old) = self.folder_index_of(guild_id) {
+            self.config.server_folders[old].guild_ids.retain(|id| *id != guild_id);
+        }
+        if !self.config.server_folders[index].guild_ids.contains(&guild_id) {
+            self.config.server_folders[index].guild_ids.push(guild_id);
+        }
+        self.prune_server_folders();
+    }
+
+    /// DM/GC channels in display order: saved manual order first, then the
+    /// rest by recency (the state's default).
+    pub fn ordered_dms(&self) -> Vec<Snowflake> {
+        let base = self.state.dm_channels();
+        if self.config.dm_order.is_empty() {
+            return base;
+        }
+        let rank: HashMap<Snowflake, usize> = self
+            .config
+            .dm_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        let mut ranked: Vec<Snowflake> = base.iter().copied().filter(|id| rank.contains_key(id)).collect();
+        ranked.sort_by_key(|id| rank[id]);
+        let unranked: Vec<Snowflake> = base.iter().copied().filter(|id| !rank.contains_key(id)).collect();
+        ranked.extend(unranked);
+        ranked
+    }
+
+    /// Finish a DM drag: reorder the DM list and persist the full order.
+    pub fn finish_dm_drag(&mut self, position: Vec2) {
+        let Some((dm_id, _)) = self.drag_dm.take() else { return };
+        let was_dragging = self.dragging_dm;
+        self.dragging_dm = false;
+        if !was_dragging {
+            return;
+        }
+        let target = self
+            .hit
+            .dm_rows
+            .iter()
+            .find(|(_, rect)| rect.contains(position))
+            .map(|(id, _)| *id)
+            .or_else(|| {
+                // Nearest row by vertical center when dropped between rows.
+                self.hit
+                    .dm_rows
+                    .iter()
+                    .min_by_key(|(_, rect)| ((rect.y + rect.h / 2.0) - position.y).abs() as i64)
+                    .map(|(id, _)| *id)
+            });
+        let Some(target) = target else { return };
+        if target == dm_id {
+            return;
+        }
+        let mut order = self.ordered_dms();
+        reorder_guilds(&mut order, dm_id, target);
+        self.config.dm_order = order;
+        self.save_config();
+        self.dirty = true;
+    }
+
+    /// Finish a guild drag, Discord-style: dropping ON an icon (or folder)
+    /// groups it into a folder; dropping between icons reorders (nearest
+    /// slot); dropping outside the rail cancels.
     pub fn finish_guild_drag(&mut self, position: Vec2) {
         let Some((guild_id, _)) = self.drag_guild.take() else { return };
         let was_dragging = self.dragging_guild;
         self.dragging_guild = false;
         if !was_dragging {
+            return;
+        }
+        // Onto a folder icon: join it.
+        if let Some((fidx, _)) = self.hit.folder_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            self.move_guild_to_folder(guild_id, fidx);
+            self.save_config();
+            self.dirty = true;
             return;
         }
         let target = self
@@ -3958,14 +4120,60 @@ impl WcordApp {
             .iter()
             .find(|(id, rect)| id.is_some() && rect.contains(position))
             .and_then(|(id, _)| *id);
-        let Some(target) = target else { return };
-        if target == guild_id {
+        if let Some(target) = target.filter(|t| *t != guild_id) {
+            // Onto another guild's icon: folder semantics.
+            let dragged_folder = self.folder_index_of(guild_id);
+            let target_folder = self.folder_index_of(target);
+            match (dragged_folder, target_folder) {
+                (Some(df), Some(tf)) if df == tf => {
+                    // Reorder within the folder.
+                    let members = &mut self.config.server_folders[df].guild_ids;
+                    reorder_guilds(members, guild_id, target);
+                }
+                (_, Some(tf)) => self.move_guild_to_folder(guild_id, tf),
+                (Some(_), None) => {
+                    // Leave the old folder, start a new one with the target.
+                    if let Some(old) = self.folder_index_of(guild_id) {
+                        self.config.server_folders[old].guild_ids.retain(|id| *id != guild_id);
+                    }
+                    self.config.server_folders.push(wcord_core::config::ServerFolder {
+                        name: String::new(),
+                        guild_ids: vec![target, guild_id],
+                    });
+                }
+                (None, None) => {
+                    self.config.server_folders.push(wcord_core::config::ServerFolder {
+                        name: String::new(),
+                        guild_ids: vec![target, guild_id],
+                    });
+                }
+            }
+            self.prune_server_folders();
+            self.save_config();
+            self.dirty = true;
             return;
         }
-        reorder_guilds(&mut self.state.guild_order, guild_id, target);
-        self.config.guild_order = self.state.guild_order.clone();
-        self.save_config();
-        self.dirty = true;
+        // Between icons (inside the rail): reorder to the nearest slot and
+        // leave any folder.
+        if self.hit.rail_rect.w > 0.0 && self.hit.rail_rect.contains(position) {
+            let nearest = self
+                .hit
+                .guild_buttons
+                .iter()
+                .filter_map(|(id, rect)| id.map(|g| (g, rect.y + rect.h / 2.0)))
+                .min_by_key(|(_, cy)| (cy - position.y).abs() as i64)
+                .map(|(g, _)| g);
+            if let Some(nearest) = nearest.filter(|n| *n != guild_id) {
+                if let Some(old) = self.folder_index_of(guild_id) {
+                    self.config.server_folders[old].guild_ids.retain(|id| *id != guild_id);
+                    self.prune_server_folders();
+                }
+                reorder_guilds(&mut self.state.guild_order, guild_id, nearest);
+                self.config.guild_order = self.state.guild_order.clone();
+                self.save_config();
+                self.dirty = true;
+            }
+        }
     }
 
     /// Caller of an unanswered incoming call.

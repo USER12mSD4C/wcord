@@ -34,6 +34,16 @@ impl Account {
     }
 }
 
+/// A server folder in the guild rail: a named group of guilds shown as one
+/// stacked icon that expands to reveal its members.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerFolder {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub guild_ids: Vec<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -78,6 +88,15 @@ pub struct Config {
     /// Manual guild-rail order (server ids); empty means Discord's order.
     #[serde(default)]
     pub guild_order: Vec<u64>,
+    /// Manual DM/GC list order (channel ids); empty means recency order.
+    #[serde(default)]
+    pub dm_order: Vec<u64>,
+    /// Server folders (groups) shown in the guild rail, like Discord folders.
+    #[serde(default)]
+    pub server_folders: Vec<ServerFolder>,
+    /// Names of server folders currently expanded in the rail.
+    #[serde(default)]
+    pub open_server_folders: Vec<String>,
     /// PulseAudio sink name for voice playback; None is the system default.
     #[serde(default)]
     pub audio_output: Option<String>,
@@ -113,6 +132,9 @@ impl Default for Config {
             last_update_check: 0,
             saved_gifs: Vec::new(),
             guild_order: Vec::new(),
+            dm_order: Vec::new(),
+            server_folders: Vec::new(),
+            open_server_folders: Vec::new(),
             audio_output: None,
             audio_input: None,
             camera: None,

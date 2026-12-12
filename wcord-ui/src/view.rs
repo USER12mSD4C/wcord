@@ -595,7 +595,7 @@ impl WcordApp {
                 });
             }
         }
-        let embeds: Vec<EmbedPlan> = message
+        let mut embeds: Vec<EmbedPlan> = message
             .embeds
             .iter()
             .take(2)
@@ -724,6 +724,24 @@ impl WcordApp {
                 url: media.url.clone(),
                 filename: embed.title.clone().unwrap_or_else(|| "embed".into()),
             });
+        }
+        // The same media must not render twice: once as the big inline
+        // image above and again inside the embed card (where it overflowed
+        // the card and drew a stray thumbnail over the reactions).
+        {
+            let inline_urls: Vec<String> = images.iter().map(|i| i.url.clone()).collect();
+            for plan in embeds.iter_mut() {
+                let dup = |p: &Option<ImagePlan>| {
+                    p.as_ref().map(|i| inline_urls.contains(&i.url)).unwrap_or(false)
+                };
+                if dup(&plan.image) {
+                    plan.image = None;
+                    plan.image_h = 0.0;
+                }
+                if dup(&plan.thumbnail) {
+                    plan.thumbnail = None;
+                }
+            }
         }
         // A bare image URL in the content renders inline too.
         if images.len() < 2 && bare_media {
@@ -1405,8 +1423,10 @@ impl WcordApp {
             y = 8.0;
         }
         let panel = Rect::new(x, y, width, height);
-        paint.rounded(panel, 10.0, self.theme.background_tertiary);
-        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        // Distinct from the window behind it (previously the panel bg matched
+        // the window, so its close button looked like it floated on the frame).
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.text_muted, 0.45));
         self.hit.gif_panel = panel;
 
         let search = Rect::new(panel.x + 10.0, panel.y + 10.0, panel.w - 52.0, 30.0);
@@ -1496,7 +1516,11 @@ impl WcordApp {
             let star = Rect::new(rect.right() - 22.0, rect.y + 4.0, 18.0, 18.0);
             let is_saved = self.config.saved_gifs.iter().any(|saved| saved.src == gif.src);
             paint.rounded(star, 9.0, with_alpha(self.theme.background_primary, 0.75));
-            paint.centered_text(star.x + star.w / 2.0, star.y + 2.0, if is_saved { "*" } else { "+" }, 13.0, if is_saved { self.theme.warning } else { self.theme.text_normal }, false);
+            if is_saved {
+                icon(paint, star, ICON_STAR, 12.0, self.theme.warning);
+            } else {
+                icon(paint, star, ICON_STAR, 12.0, self.theme.text_muted);
+            }
             self.hit.gif_stars.push((gif.clone(), star));
             self.hit.gif_cells.push((gif.src.clone(), rect));
         }
@@ -2117,6 +2141,49 @@ impl WcordApp {
         }
     }
 
+    /// One guild icon in the rail (normal or expanded-folder member size).
+    fn draw_rail_guild(&mut self, paint: &mut Paint, rail: Rect, rect: Rect, guild_id: Snowflake) {
+        let mouse = self.mouse;
+        let Some((initials, icon_url)) = self
+            .state
+            .guilds
+            .get(&guild_id)
+            .map(|guild| (guild.initials(), crate::media::guild_icon_url(guild, crate::media::AVATAR_SIZE)))
+        else {
+            return;
+        };
+        let (unread, mentions) = self.guild_unread(guild_id);
+        let selected = self.active_guild == Some(guild_id);
+        let hover = hovered(mouse, rect);
+        let size = rect.w;
+        let bg = if selected {
+            self.theme.accent
+        } else if hover {
+            mix(self.theme.background_secondary, self.theme.accent, 0.35)
+        } else {
+            self.theme.background_secondary
+        };
+        paint.circle(Vec2::new(rect.x + size / 2.0, rect.y + size / 2.0), size / 2.0, bg);
+        let inner = Rect::new(rect.x + 2.0, rect.y + 2.0, size - 4.0, size - 4.0);
+        if !self.try_draw_avatar_image(paint, inner, icon_url, inner.w / 2.0) {
+            paint.centered_text(rect.x + size / 2.0, rect.y + size * 0.35, &initials, (size * 0.32).min(16.0), [1.0; 4], false);
+        }
+        if selected {
+            paint.rounded(Rect::new(rail.x, rect.y + 12.0, 4.0, 24.0), 2.0, self.theme.text_bright);
+        } else if unread > 0 {
+            paint.rounded(Rect::new(rail.x + 1.0, rect.y + 18.0, 3.0, 12.0), 1.5, self.theme.text_bright);
+        }
+        if mentions > 0 {
+            let badge = Rect::new(rect.right() - 14.0, rect.y - 2.0, 18.0, 16.0);
+            paint.rounded(badge, 8.0, self.theme.danger);
+            paint.centered_text(badge.x + badge.w / 2.0, badge.y + 3.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
+        }
+        if self.dragging_guild && hovered(mouse, rect) {
+            paint.bordered(rect, size / 2.0, [0.0; 4], 2.0, self.theme.accent);
+        }
+        self.hit.guild_buttons.push((Some(guild_id), rect));
+    }
+
     fn draw_guild_rail(&mut self, paint: &mut Paint, rail: Rect) {
         let old_clip = paint.clip;
         paint.clip = Some(rail);
@@ -2124,8 +2191,28 @@ impl WcordApp {
         let size = 48.0;
         let step = size + 8.0;
         let x = rail.x + (rail.w - size) / 2.0;
-        let guild_count = self.state.guild_order.len();
-        let total = 12.0 + (guild_count as f32 + 2.0) * step + 12.0;
+        self.hit.rail_rect = rail;
+        // Scroll height counts rendered entries: an ungrouped guild is one
+        // slot; a folder is one slot, plus one per member when expanded.
+        let entry_count = {
+            let mut count = 0.0f32;
+            let mut seen_folders = std::collections::HashSet::new();
+            for guild_id in &self.state.guild_order {
+                match self.folder_index_of(*guild_id) {
+                    Some(fidx) => {
+                        if seen_folders.insert(fidx) {
+                            count += step;
+                            if self.folder_is_open(fidx) {
+                                count += self.config.server_folders[fidx].guild_ids.len() as f32 * (40.0 + 8.0);
+                            }
+                        }
+                    }
+                    None => count += step,
+                }
+            }
+            count
+        };
+        let total = 12.0 + step + entry_count + step + 12.0;
         self.max_guild_scroll = (total - rail.h).max(0.0);
         self.guild_scroll = self.guild_scroll.clamp(0.0, self.max_guild_scroll);
         let mut y = 12.0 - self.guild_scroll;
@@ -2150,49 +2237,77 @@ impl WcordApp {
         y += step;
 
         let guild_ids = self.state.guild_order.clone();
+        let mut rendered_folders = std::collections::HashSet::new();
         for guild_id in guild_ids {
+            // Folder members render once, as a stacked folder icon at the
+            // slot of their first member (plus member rows when expanded).
+            if let Some(fidx) = self.folder_index_of(guild_id) {
+                if !rendered_folders.insert(fidx) {
+                    continue;
+                }
+                let folder = self.config.server_folders[fidx].clone();
+                let rect = Rect::new(x, y, size, size);
+                y += step;
+                if rect.y >= rail.y && rect.bottom() <= rail.bottom() {
+                    let contains_active = folder.guild_ids.iter().any(|id| Some(*id) == self.active_guild);
+                    let mentions: u32 = folder.guild_ids.iter().map(|id| self.guild_unread(*id).1).sum();
+                    let bg = if contains_active {
+                        self.theme.accent
+                    } else if hovered(mouse, rect) {
+                        mix(self.theme.background_secondary, self.theme.accent, 0.35)
+                    } else {
+                        self.theme.background_secondary
+                    };
+                    paint.rounded(rect, 14.0, bg);
+                    // 2x2 stack of the first four members' icons.
+                    let pad = 7.0;
+                    let cell = (size - pad * 2.0) / 2.0;
+                    for (i, member) in folder.guild_ids.iter().take(4).enumerate() {
+                        let mini = Rect::new(
+                            rect.x + pad + (i % 2) as f32 * cell,
+                            rect.y + pad + (i / 2) as f32 * cell,
+                            cell - 2.0,
+                            cell - 2.0,
+                        );
+                        let (initials, icon_url) = self
+                            .state
+                            .guilds
+                            .get(member)
+                            .map(|g| (g.initials(), crate::media::guild_icon_url(g, crate::media::AVATAR_SIZE)))
+                            .unwrap_or_default();
+                        if !self.try_draw_avatar_image(paint, mini, icon_url, mini.w / 2.0) {
+                            paint.circle(Vec2::new(mini.x + mini.w / 2.0, mini.y + mini.h / 2.0), mini.w / 2.0, avatar_color(*member));
+                            paint.centered_text(mini.x + mini.w / 2.0, mini.y + mini.h * 0.35, &initials, 8.0, [1.0; 4], false);
+                        }
+                    }
+                    if mentions > 0 {
+                        let badge = Rect::new(rect.right() - 14.0, rect.y - 2.0, 18.0, 16.0);
+                        paint.rounded(badge, 8.0, self.theme.danger);
+                        paint.centered_text(badge.x + badge.w / 2.0, badge.y + 3.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
+                    }
+                    if self.dragging_guild && hovered(mouse, rect) {
+                        paint.bordered(rect, 14.0, [0.0; 4], 2.0, self.theme.accent);
+                    }
+                    self.hit.folder_buttons.push((fidx, rect));
+                }
+                if self.folder_is_open(fidx) {
+                    for member in &folder.guild_ids {
+                        let mrect = Rect::new(x + 6.0, y, 40.0, 40.0);
+                        y += 48.0;
+                        if mrect.y < rail.y || mrect.bottom() > rail.bottom() {
+                            continue;
+                        }
+                        self.draw_rail_guild(paint, rail, mrect, *member);
+                    }
+                }
+                continue;
+            }
             let rect = Rect::new(x, y, size, size);
             y += step;
             if rect.y < rail.y || rect.bottom() > rail.bottom() {
                 continue;
             }
-            let Some((initials, icon_url)) = self
-                .state
-                .guilds
-                .get(&guild_id)
-                .map(|guild| (guild.initials(), crate::media::guild_icon_url(guild, crate::media::AVATAR_SIZE)))
-            else {
-                continue;
-            };
-            let (unread, mentions) = self.guild_unread(guild_id);
-            let selected = self.active_guild == Some(guild_id);
-            let hover = hovered(mouse, rect);
-            let bg = if selected {
-                self.theme.accent
-            } else if hover {
-                mix(self.theme.background_secondary, self.theme.accent, 0.35)
-            } else {
-                self.theme.background_secondary
-            };
-            paint.circle(Vec2::new(rect.x + size / 2.0, rect.y + size / 2.0), size / 2.0, bg);
-            let inner = Rect::new(rect.x + 2.0, rect.y + 2.0, size - 4.0, size - 4.0);
-            if !self.try_draw_avatar_image(paint, inner, icon_url, inner.w / 2.0) {
-                paint.centered_text(rect.x + size / 2.0, rect.y + 17.0, &initials, 15.0, [1.0; 4], false);
-            }
-            if selected {
-                paint.rounded(Rect::new(rail.x, rect.y + 12.0, 4.0, 24.0), 2.0, self.theme.text_bright);
-            } else if unread > 0 {
-                paint.rounded(Rect::new(rail.x + 1.0, rect.y + 18.0, 3.0, 12.0), 1.5, self.theme.text_bright);
-            }
-            if mentions > 0 {
-                let badge = Rect::new(rect.right() - 14.0, rect.y - 2.0, 18.0, 16.0);
-                paint.rounded(badge, 8.0, self.theme.danger);
-                paint.centered_text(badge.x + badge.w / 2.0, badge.y + 3.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
-            }
-            if self.dragging_guild && hovered(mouse, rect) {
-                paint.bordered(rect, size / 2.0, [0.0; 4], 2.0, self.theme.accent);
-            }
-            self.hit.guild_buttons.push((Some(guild_id), rect));
+            self.draw_rail_guild(paint, rail, rect, guild_id);
         }
 
         // Ghost of the server being dragged.
@@ -2542,7 +2657,7 @@ impl WcordApp {
                     max_y = max_y.max(friends.bottom());
                 }
                 y += 38.0;
-                let dms = self.state.dm_channels();
+                let dms = self.ordered_dms();
                 if dms.is_empty() {
                     paint.text_top(sidebar.x + 16.0, y + 4.0, "No direct messages", SMALL_FONT, self.theme.text_muted, false);
                 }
@@ -2624,6 +2739,10 @@ impl WcordApp {
                     if unread > 0 && !selected {
                         paint.circle(Vec2::new(rect.right() - 14.0, rect.y + 20.0), 4.0, self.theme.text_bright);
                     }
+                    if self.dragging_dm && hovered(mouse, rect) {
+                        paint.bordered(rect, 5.0, [0.0; 4], 2.0, self.theme.accent);
+                    }
+                    self.hit.dm_rows.push((id, rect));
                     self.hit.channel_rows.push((id, rect));
                     max_y = max_y.max(rect.bottom());
                     y += 42.0;
@@ -6515,6 +6634,7 @@ const ICON_VIDEOCAM: char = '\u{e04b}';
 const ICON_VIDEOCAM_OFF: char = '\u{e04c}';
 const ICON_POLL: char = '\u{e801}';
 const ICON_MUSIC: char = '\u{e405}';
+const ICON_STAR: char = '\u{e838}';
 const ICON_SEARCH: char = '\u{e8b6}';
 
 /// The glyph for a context menu entry.

@@ -21,6 +21,7 @@ pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=j
 /// left the client with DMs only. `GUILDS` is the important bit here.
 pub const DEFAULT_USER_INTENTS: u64 = (1 << 0)   // GUILDS
     | (1 << 3)                                    // GUILD_EMOJIS_AND_STICKERS
+    | (1 << 8)                                    // GUILD_PRESENCES (without it every status reads offline)
     | (1 << 7)                                    // GUILD_VOICE_STATES
     | (1 << 9)                                    // GUILD_MESSAGES
     | (1 << 10)                                   // GUILD_MESSAGE_REACTIONS
@@ -923,6 +924,14 @@ mod tests {
         assert!(is_fatal_close(4014));
         assert!(!is_fatal_close(4009));
         assert!(!is_fatal_close(1006));
+    }
+
+    #[test]
+    fn default_intents_include_presences() {
+        // Without GUILD_PRESENCES Discord sends no presence updates at all
+        // and every status dot renders offline/gray.
+        assert_ne!(DEFAULT_USER_INTENTS & (1 << 8), 0, "GUILD_PRESENCES must be requested");
+        assert_ne!(DEFAULT_USER_INTENTS & (1 << 0), 0, "GUILDS must be requested");
     }
 
     #[test]

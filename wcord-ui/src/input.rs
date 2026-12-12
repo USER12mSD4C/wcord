@@ -41,6 +41,11 @@ impl WcordApp {
                                 self.dragging_guild = true;
                             }
                         }
+                        if let (Some((_, start)), Some(now)) = (self.drag_dm, self.mouse) {
+                            if now.distance(start) > 6.0 {
+                                self.dragging_dm = true;
+                            }
+                        }
                         if let Some(user) = self.volume_drag_user {
                             if let Some((slider_user, rect)) = self.hit.context_slider {
                                 if slider_user == user {
@@ -70,6 +75,7 @@ impl WcordApp {
                             self.volume_drag_user = None;
                             if let Some(position) = self.mouse {
                                 self.finish_guild_drag(position);
+                                self.finish_dm_drag(position);
                             }
                         }
                         self.mouse_down = pressed;
@@ -1413,6 +1419,8 @@ impl WcordApp {
         }
         self.drag_guild = None;
         self.dragging_guild = false;
+        self.drag_dm = None;
+        self.dragging_dm = false;
         // Video playback is modal: any click stops it.
         if self.video.is_some() {
             self.stop_video();
@@ -1638,12 +1646,21 @@ impl WcordApp {
             self.toggle_category(category);
             return;
         }
+        if let Some((fidx, _)) = self.hit.folder_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            self.toggle_server_folder(fidx);
+            return;
+        }
         if let Some((guild, _)) = self.hit.guild_buttons.iter().find(|(_, rect)| rect.contains(position)) {
             let guild = *guild;
             if let Some(guild_id) = guild {
                 self.drag_guild = Some((guild_id, position));
             }
             self.select_guild(guild);
+            return;
+        }
+        if let Some((dm_id, _)) = self.hit.dm_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            self.drag_dm = Some((dm_id, position));
+            self.select_channel(dm_id);
             return;
         }
         if self.hit.dm_search.w > 0.0 && self.hit.dm_search.contains(position) {
@@ -2242,6 +2259,23 @@ impl WcordApp {
                 ContextIcon::Copy,
                 ContextAction::CopyText(channel.to_string()),
             ));
+        } else if let Some((fidx, _)) =
+            self.hit.folder_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned()
+        {
+            use crate::app::{ContextAction, ContextEntry, ContextIcon};
+            entries.push(ContextEntry::new(
+                if self.folder_is_open(fidx) { "Close folder" } else { "Open folder" },
+                ContextIcon::Join,
+                ContextAction::ToggleServerFolder(fidx),
+            ));
+            entries.push(
+                ContextEntry::new(
+                    "Dissolve folder",
+                    ContextIcon::Close,
+                    ContextAction::DissolveServerFolder(fidx),
+                )
+                .danger(),
+            );
         } else if let Some((Some(guild), _)) =
             self.hit.guild_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned()
         {
@@ -2299,6 +2333,8 @@ impl WcordApp {
             ContextAction::JoinChannel(channel) => self.select_channel(channel),
             ContextAction::Pin { channel, message } => self.pin_message(channel, message),
             ContextAction::Unpin { channel, message } => self.unpin_message(channel, message),
+            ContextAction::ToggleServerFolder(index) => self.toggle_server_folder(index),
+            ContextAction::DissolveServerFolder(index) => self.dissolve_server_folder(index),
             ContextAction::UserVolume(_) | ContextAction::CancelAction => {}
             ContextAction::KickMember(user) | ContextAction::ConfirmKick(user) => self.kick_member(user),
             ContextAction::BanMember(user) | ContextAction::ConfirmBan(user) => self.ban_member(user),
@@ -3016,6 +3052,70 @@ mod tests {
         assert!(submit.bottom() <= 400.0, "submit stays on screen at 400px height: {submit:?}");
         // Card is screen.h-40 tall starting at y=20, so its bottom is 380.
         assert!(submit.bottom() <= 380.0, "submit inside the card: {submit:?}");
+    }
+
+    #[test]
+    fn dm_drag_reorders_and_persists_order() {
+        use wcord_core::discord::model::Channel;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        for (id, user) in [(30u64, "bob"), (31, "carol"), (32, "dave")] {
+            let dm: Channel = serde_json::from_value(serde_json::json!({
+                "id": id.to_string(), "type": 1,
+                "recipients": [{"id": (user.len() + 90).to_string(), "username": user}]
+            }))
+            .unwrap();
+            app.state.insert_channel(dm);
+        }
+        app.active_guild = None;
+        app.draw(&mut canvas);
+        let before = app.ordered_dms();
+        assert_eq!(before.len(), 3, "three DMs listed: {before:?}");
+        assert_eq!(app.hit.dm_rows.len(), 3, "dm rows drawn");
+        let dragged = before[0];
+        let (_, last_row) = *app.hit.dm_rows.iter().find(|(id, _)| *id == before[2]).unwrap();
+        app.drag_dm = Some((dragged, glam::Vec2::new(last_row.x + 10.0, last_row.y + 10.0)));
+        app.dragging_dm = true;
+        app.finish_dm_drag(glam::Vec2::new(last_row.x + 10.0, last_row.y + 10.0));
+        let mut expected = before.clone();
+        crate::app::reorder_guilds(&mut expected, dragged, before[2]);
+        assert_eq!(app.config.dm_order, expected, "manual DM order persisted");
+        assert_eq!(app.ordered_dms(), expected, "display order follows the saved order");
+    }
+
+    #[test]
+    fn dropping_a_guild_on_another_creates_a_folder() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild2: Guild = serde_json::from_value(serde_json::json!({
+            "id": "20", "name": "Other", "channels": [], "members": [], "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild2)));
+        app.draw(&mut canvas);
+        let (_, target_rect) = app
+            .hit
+            .guild_buttons
+            .iter()
+            .find(|(id, _)| *id == Some(20))
+            .cloned()
+            .expect("second guild button");
+        let center = glam::Vec2::new(target_rect.x + target_rect.w / 2.0, target_rect.y + target_rect.h / 2.0);
+        app.drag_guild = Some((10, center));
+        app.dragging_guild = true;
+        app.finish_guild_drag(center);
+        assert_eq!(app.config.server_folders.len(), 1, "folder created: {:?}", app.config.server_folders);
+        assert_eq!(app.config.server_folders[0].guild_ids, vec![20, 10]);
+        // Toggle + dissolve round-trip.
+        app.toggle_server_folder(0);
+        assert!(app.folder_is_open(0));
+        app.dissolve_server_folder(0);
+        assert!(app.config.server_folders.is_empty());
+        assert_eq!(app.folder_index_of(10), None);
     }
 
     #[test]
