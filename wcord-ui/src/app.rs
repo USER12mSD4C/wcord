@@ -164,6 +164,7 @@ pub enum ContextAction {
     ViewPins { channel: Snowflake },
     MarkChannelRead(Snowflake),
     CloseDm(Snowflake),
+    RenameGroupDm(Snowflake),
     /// Per-user volume slider row (dragged, not clicked).
     UserVolume(Snowflake),
     KickMember(Snowflake),
@@ -549,6 +550,11 @@ pub struct Hitboxes {
     /// Soundboard picker panel and rows: (sound_id, rect).
     pub soundboard_panel: Rect,
     pub soundboard_rows: Vec<(Snowflake, Rect)>,
+    /// Group DM rename modal controls.
+    pub rename_panel: Rect,
+    pub rename_input: Rect,
+    pub rename_save: Rect,
+    pub rename_cancel: Rect,
     /// "Join voice" button shown when viewing a voice channel we are
     /// not connected to.
     pub voice_join: Rect,
@@ -666,6 +672,8 @@ pub struct WcordApp {
     pub emoji_picker: Option<EmojiPicker>,
     pub sticker_picker: Option<StickerPicker>,
     pub soundboard_picker: Option<SoundboardPicker>,
+    /// Group DM rename modal: (channel_id, name input).
+    pub rename_dm: Option<(Snowflake, TextInput)>,
     pub gif_picker: Option<GifPicker>,
     /// Add-server dialog (invite join or server discovery).
     pub add_server: Option<AddServer>,
@@ -877,6 +885,7 @@ impl WcordApp {
             emoji_picker: None,
             sticker_picker: None,
             soundboard_picker: None,
+            rename_dm: None,
             gif_picker: None,
             add_server: None,
             voice_channel: None,
@@ -3541,6 +3550,39 @@ impl WcordApp {
             view.nick_focus = false;
         }
         self.toast_text("nickname saved");
+        self.dirty = true;
+    }
+
+    /// Open the rename modal for a group DM.
+    pub fn begin_rename_dm(&mut self, channel_id: Snowflake) {
+        let current = self.state.channel(channel_id).and_then(|c| c.name.clone()).unwrap_or_default();
+        self.rename_dm = Some((channel_id, TextInput::new(current)));
+        self.dirty = true;
+    }
+
+    /// Save the group DM rename (channel PATCH + optimistic rename).
+    pub fn save_rename_dm(&mut self) {
+        let Some((channel_id, input)) = &self.rename_dm else { return };
+        let channel_id = *channel_id;
+        let name = input.text.trim().to_string();
+        if name.is_empty() {
+            self.toast_text("group name cannot be empty");
+            return;
+        }
+        self.request(
+            Pending::Server,
+            RestRequest::EditChannel {
+                channel_id,
+                name: Some(name.clone()),
+                topic: None,
+                rate_limit_per_user: None,
+                permission_overwrites: None,
+            },
+        );
+        if let Some(channel) = self.state.channels.get_mut(&channel_id) {
+            channel.name = Some(name);
+        }
+        self.rename_dm = None;
         self.dirty = true;
     }
 

@@ -182,6 +182,39 @@ impl WcordApp {
             }
             return;
         }
+        if self.rename_dm.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.rename_dm = None,
+                Key::Named(NamedKey::Enter) => self.save_rename_dm(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some((_, input)) = &mut self.rename_dm { input.backspace(); }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some((_, input)) = &mut self.rename_dm { input.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some((_, input)) = &mut self.rename_dm { input.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some((_, input)) = &mut self.rename_dm { input.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some((_, input)) = &mut self.rename_dm { input.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some((_, input)) = &mut self.rename_dm { input.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some((_, input)) = &mut self.rename_dm { input.insert(text); }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if self.soundboard_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.soundboard_picker = None,
@@ -1040,6 +1073,19 @@ impl WcordApp {
             if let Some(view) = &mut self.profile {
                 view.nick_focus = false;
             }
+        }
+        // Group DM rename modal captures clicks while open.
+        if self.rename_dm.is_some() {
+            if self.hit.rename_save.contains(position) {
+                self.save_rename_dm();
+            } else if self.hit.rename_cancel.contains(position) {
+                self.rename_dm = None;
+                self.dirty = true;
+            } else if !self.hit.rename_panel.contains(position) {
+                self.rename_dm = None;
+                self.dirty = true;
+            }
+            return;
         }
         // Presence status menu (opened from our own avatar).
         if self.status_menu {
@@ -1994,6 +2040,13 @@ impl WcordApp {
                     ContextIcon::Close,
                     ContextAction::CloseDm(channel),
                 ));
+                if channel_obj.as_ref().map(|c| c.kind == wcord_core::discord::model::CHANNEL_GROUP_DM).unwrap_or(false) {
+                    entries.push(ContextEntry::new(
+                        "Rename group",
+                        ContextIcon::Edit,
+                        ContextAction::RenameGroupDm(channel),
+                    ));
+                }
                 if self.voice_channel == Some(channel) {
                     if let Some(recipient) = channel_obj.as_ref().and_then(|c| c.recipients.first()) {
                         if Some(recipient.id) != self.state.me.as_ref().map(|me| me.id) {
@@ -2084,6 +2137,7 @@ impl WcordApp {
             ContextAction::TimeoutMember(_) => {}
             ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
+            ContextAction::RenameGroupDm(channel) => self.begin_rename_dm(channel),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
             ContextAction::ViewPins { channel } => {
                 if self.active_channel != Some(channel) {
@@ -3711,6 +3765,47 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::Server)),
             "soundboard request queued"
         );
+    }
+
+    #[test]
+    fn group_dm_rename_from_context_menu_saves() {
+        use wcord_core::discord::model::Channel;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let group: Channel = serde_json::from_value(serde_json::json!({
+            "id": "31", "type": 3, "name": "squad",
+            "recipients": [
+                {"id": "2", "username": "bob"},
+                {"id": "3", "username": "carol"},
+                {"id": "4", "username": "dave"}
+            ]
+        }))
+        .unwrap();
+        app.state.insert_channel(group);
+        app.active_guild = None;
+        app.draw(&mut canvas);
+        let row = app.hit.channel_rows.iter().find(|(id, _)| *id == 31).map(|(_, r)| *r).expect("group dm row");
+        app.on_right_click(glam::Vec2::new(row.x + 20.0, row.y + 10.0));
+        let menu = app.context_menu.clone().expect("dm menu");
+        assert!(menu.entries.iter().any(|e| e.label == "Rename group"), "rename entry present");
+        app.draw(&mut canvas);
+        let (_, rename_row) = app
+            .hit
+            .context_rows
+            .iter()
+            .find(|(index, _)| menu.entries.get(*index).map(|e| e.label == "Rename group").unwrap_or(false))
+            .cloned()
+            .expect("rename row");
+        app.on_click(glam::Vec2::new(rename_row.x + 8.0, rename_row.y + 8.0));
+        assert!(app.rename_dm.is_some(), "rename modal opens");
+        app.draw(&mut canvas);
+        assert!(app.hit.rename_panel.w > 0.0 && app.hit.rename_save.w > 0.0);
+        app.rename_dm.as_mut().unwrap().1.set("the squad");
+        let save = app.hit.rename_save;
+        app.on_click(glam::Vec2::new(save.x + 10.0, save.y + 10.0));
+        assert!(app.rename_dm.is_none(), "modal closes after save");
+        assert_eq!(app.state.channel(31).and_then(|c| c.name.as_deref()), Some("the squad"));
     }
 
     #[test]

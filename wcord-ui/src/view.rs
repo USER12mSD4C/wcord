@@ -1055,6 +1055,7 @@ impl WcordApp {
         self.draw_toast(&mut paint, screen);
         self.draw_emoji_picker(&mut paint, screen);
         self.draw_soundboard_picker(&mut paint, screen);
+        self.draw_rename_dm(&mut paint, screen);
         self.draw_sticker_picker(&mut paint, screen);
         self.draw_gif_picker(&mut paint, screen);
         self.draw_add_server(&mut paint, screen);
@@ -1133,6 +1134,45 @@ impl WcordApp {
 
     /// Emoji grid for reactions or composer inserts.
     /// Soundboard picker anchored at the stage sound button.
+    /// Group DM rename modal.
+    fn draw_rename_dm(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some((_, input)) = self.rename_dm.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
+        let w = 380.0f32.min(screen.w - 32.0);
+        let h = 172.0f32;
+        let panel = Rect::new(
+            (screen.w - w) / 2.0,
+            ((screen.h - h) / 2.0).max(8.0),
+            w,
+            h,
+        );
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.rename_panel = panel;
+        paint.text_top(panel.x + 16.0, panel.y + 14.0, "Rename Group", 16.0, self.theme.text_bright, true);
+        let field = Rect::new(panel.x + 16.0, panel.y + 48.0, panel.w - 32.0, 36.0);
+        paint.rounded(field, 6.0, self.theme.background_input);
+        paint.bordered(field, 6.0, [0.0; 4], 1.0, self.theme.accent);
+        let shown = display_text(&input.text);
+        if shown.is_empty() {
+            paint.text_top(field.x + 10.0, field.y + 10.0, "Group name", 12.0, self.theme.text_muted, false);
+        } else {
+            paint.text_clipped(field.x + 10.0, field.y + 10.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+            let before: String = shown.chars().take(input.cursor).collect();
+            let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+            paint.rounded(Rect::new(cx, field.y + 9.0, 2.0, 18.0), 1.0, self.theme.accent);
+        }
+        self.hit.rename_input = field;
+        let save = Rect::new(panel.right() - 204.0, panel.bottom() - 48.0, 90.0, 32.0);
+        paint.rounded(save, 6.0, if hovered(self.mouse, save) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+        paint.centered_text(save.x + save.w / 2.0, save.y + 9.0, "Save", 12.0, [1.0; 4], true);
+        self.hit.rename_save = save;
+        let cancel = Rect::new(save.right() + 8.0, save.y, 90.0, 32.0);
+        paint.rounded(cancel, 6.0, if hovered(self.mouse, cancel) { self.theme.background_hover } else { self.theme.background_selected });
+        paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 9.0, "Cancel", 12.0, self.theme.text_normal, false);
+        self.hit.rename_cancel = cancel;
+    }
+
     fn draw_soundboard_picker(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(picker) = self.soundboard_picker.clone() else { return };
         let sounds = self.available_sounds();
