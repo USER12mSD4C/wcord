@@ -2517,7 +2517,7 @@ impl WcordApp {
         let mut max_y = header_h;
         match self.active_guild {
             Some(guild_id) => {
-                let rows = self.state.guild_sidebar(guild_id);
+                let rows = self.ordered_sidebar_rows(guild_id);
                 if rows.is_empty() {
                     paint.text_top(sidebar.x + 16.0, y + 4.0, "No text channels", SMALL_FONT, self.theme.text_muted, false);
                 }
@@ -2630,6 +2630,9 @@ impl WcordApp {
                                 paint.centered_text(badge.x + badge.w / 2.0, badge.y + 2.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
                             } else if unread > 0 {
                                 paint.circle(Vec2::new(rect.right() - 16.0, y + ROW_H / 2.0), 4.0, self.theme.text_bright);
+                            }
+                            if self.dragging_channel && hovered(mouse, rect) {
+                                paint.bordered(rect, 5.0, [0.0; 4], 2.0, self.theme.accent);
                             }
                             self.hit.channel_rows.push((id, rect));
                             max_y = max_y.max(rect.bottom());

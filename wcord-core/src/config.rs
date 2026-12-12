@@ -91,6 +91,10 @@ pub struct Config {
     /// Manual DM/GC list order (channel ids); empty means recency order.
     #[serde(default)]
     pub dm_order: Vec<u64>,
+    /// Manual in-guild channel order (channel ids), applied within each
+    /// sidebar category segment; empty means Discord's position order.
+    #[serde(default)]
+    pub channel_order: Vec<u64>,
     /// Server folders (groups) shown in the guild rail, like Discord folders.
     #[serde(default)]
     pub server_folders: Vec<ServerFolder>,
@@ -133,6 +137,7 @@ impl Default for Config {
             saved_gifs: Vec::new(),
             guild_order: Vec::new(),
             dm_order: Vec::new(),
+            channel_order: Vec::new(),
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),
             audio_output: None,

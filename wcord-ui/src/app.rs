@@ -746,6 +746,9 @@ pub struct WcordApp {
     pub call_dismissed: bool,
     /// Guild under the mouse button, and where the press started.
     pub drag_guild: Option<(Snowflake, Vec2)>,
+    /// Guild channel row being dragged for reordering.
+    pub drag_channel: Option<(Snowflake, Vec2)>,
+    pub dragging_channel: bool,
     /// DM/GC row being dragged for reordering (same pattern as guilds).
     pub drag_dm: Option<(Snowflake, Vec2)>,
     pub dragging_dm: bool,
@@ -965,6 +968,8 @@ impl WcordApp {
             call: None,
             call_dismissed: false,
             drag_guild: None,
+            drag_channel: None,
+            dragging_channel: false,
             drag_dm: None,
             dragging_dm: false,
             dragging_guild: false,
@@ -4089,6 +4094,106 @@ impl WcordApp {
         let unranked: Vec<Snowflake> = base.iter().copied().filter(|id| !rank.contains_key(id)).collect();
         ranked.extend(unranked);
         ranked
+    }
+
+    /// Guild sidebar rows with the manual channel order applied within
+    /// each category segment. Thread rows stay attached to their parent
+    /// channel's group.
+    pub fn ordered_sidebar_rows(&self, guild_id: Snowflake) -> Vec<wcord_core::SidebarRow> {
+        use wcord_core::SidebarRow;
+        let rows = self.state.guild_sidebar(guild_id);
+        if self.config.channel_order.is_empty() {
+            return rows;
+        }
+        let rank: HashMap<Snowflake, usize> = self
+            .config
+            .channel_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        let is_thread = |id: Snowflake| self.state.channel(id).map(|c| c.is_thread()).unwrap_or(false);
+        let mut out: Vec<SidebarRow> = Vec::with_capacity(rows.len());
+        let mut segment: Vec<Vec<SidebarRow>> = Vec::new();
+        let flush = |segment: &mut Vec<Vec<SidebarRow>>, out: &mut Vec<SidebarRow>| {
+            segment.sort_by_key(|group| match group.first() {
+                Some(SidebarRow::Channel { id }) => rank.get(id).copied().unwrap_or(usize::MAX),
+                _ => usize::MAX,
+            });
+            for group in segment.drain(..) {
+                out.extend(group);
+            }
+        };
+        for row in rows {
+            match row {
+                SidebarRow::Category { .. } => {
+                    flush(&mut segment, &mut out);
+                    out.push(row);
+                }
+                SidebarRow::Channel { id } => {
+                    if is_thread(id) {
+                        match segment.last_mut() {
+                            Some(group) => group.push(row),
+                            None => segment.push(vec![row]),
+                        }
+                    } else {
+                        segment.push(vec![row]);
+                    }
+                }
+            }
+        }
+        flush(&mut segment, &mut out);
+        out
+    }
+
+    /// Finish a channel drag: reorder within the guild's channel list and
+    /// persist the merged global manual order.
+    pub fn finish_channel_drag(&mut self, position: Vec2) {
+        let Some((channel_id, _)) = self.drag_channel.take() else { return };
+        let was_dragging = self.dragging_channel;
+        self.dragging_channel = false;
+        if !was_dragging {
+            return;
+        }
+        let Some(guild_id) = self.active_guild else { return };
+        let is_thread = |id: Snowflake| self.state.channel(id).map(|c| c.is_thread()).unwrap_or(false);
+        let target = self
+            .hit
+            .channel_rows
+            .iter()
+            .find(|(id, rect)| rect.contains(position) && !is_thread(*id))
+            .map(|(id, _)| *id)
+            .or_else(|| {
+                self.hit
+                    .channel_rows
+                    .iter()
+                    .filter(|(id, _)| !is_thread(*id))
+                    .min_by_key(|(_, rect)| ((rect.y + rect.h / 2.0) - position.y).abs() as i64)
+                    .map(|(id, _)| *id)
+            });
+        let Some(target) = target.filter(|t| *t != channel_id) else { return };
+        // Current displayed non-thread channels of this guild, flattened.
+        let mut flat: Vec<Snowflake> = self
+            .ordered_sidebar_rows(guild_id)
+            .iter()
+            .filter_map(|row| match row {
+                wcord_core::SidebarRow::Channel { id } if !is_thread(*id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if !flat.contains(&channel_id) || !flat.contains(&target) {
+            return;
+        }
+        reorder_guilds(&mut flat, channel_id, target);
+        // Merge into the global manual order at the guild's existing slot.
+        let first_pos = self.config.channel_order.iter().position(|id| flat.contains(id));
+        self.config.channel_order.retain(|id| !flat.contains(id));
+        let at = first_pos.unwrap_or(self.config.channel_order.len()).min(self.config.channel_order.len());
+        for (i, id) in flat.iter().enumerate() {
+            self.config.channel_order.insert(at + i, *id);
+        }
+        self.save_config();
+        self.dirty = true;
     }
 
     /// Finish a DM drag: reorder the DM list and persist the full order.

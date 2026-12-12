@@ -46,6 +46,11 @@ impl WcordApp {
                                 self.dragging_dm = true;
                             }
                         }
+                        if let (Some((_, start)), Some(now)) = (self.drag_channel, self.mouse) {
+                            if now.distance(start) > 6.0 {
+                                self.dragging_channel = true;
+                            }
+                        }
                         if let Some(user) = self.volume_drag_user {
                             if let Some((slider_user, rect)) = self.hit.context_slider {
                                 if slider_user == user {
@@ -76,6 +81,7 @@ impl WcordApp {
                             if let Some(position) = self.mouse {
                                 self.finish_guild_drag(position);
                                 self.finish_dm_drag(position);
+                                self.finish_channel_drag(position);
                             }
                         }
                         self.mouse_down = pressed;
@@ -1468,6 +1474,8 @@ impl WcordApp {
         self.dragging_guild = false;
         self.drag_dm = None;
         self.dragging_dm = false;
+        self.drag_channel = None;
+        self.dragging_channel = false;
         // Video playback is modal: any click stops it.
         if self.video.is_some() {
             self.stop_video();
@@ -1717,6 +1725,11 @@ impl WcordApp {
 
         if let Some((channel, _)) = self.hit.channel_rows.iter().find(|(_, rect)| rect.contains(position)) {
             let channel = *channel;
+            if self.active_guild.is_some()
+                && !self.state.channel(channel).map(|c| c.is_thread()).unwrap_or(false)
+            {
+                self.drag_channel = Some((channel, position));
+            }
             if self.state.channel(channel).map(|c| c.is_voice_like()).unwrap_or(false) {
                 // Clicking a voice channel joins it and opens the voice
                 // view, like Discord. Clicking the channel we are
@@ -3105,6 +3118,34 @@ mod tests {
         assert!(submit.bottom() <= 400.0, "submit stays on screen at 400px height: {submit:?}");
         // Card is screen.h-40 tall starting at y=20, so its bottom is 380.
         assert!(submit.bottom() <= 380.0, "submit inside the card: {submit:?}");
+    }
+
+    #[test]
+    fn channel_drag_reorders_and_persists_order() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let row14 = app
+            .hit
+            .channel_rows
+            .iter()
+            .find(|(id, _)| *id == 14)
+            .cloned()
+            .expect("random channel row");
+        let center = glam::Vec2::new(row14.1.x + 10.0, row14.1.y + 10.0);
+        app.drag_channel = Some((11, center));
+        app.dragging_channel = true;
+        app.finish_channel_drag(center);
+        assert_eq!(app.config.channel_order, vec![14, 11], "manual channel order persisted");
+        let ids: Vec<u64> = app
+            .ordered_sidebar_rows(10)
+            .iter()
+            .filter_map(|row| match row {
+                wcord_core::SidebarRow::Channel { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![14, 11], "sidebar follows the saved order");
     }
 
     #[test]
