@@ -49,6 +49,7 @@ pub struct MemberRow {
     pub timed_out: bool,
 }
 
+#[derive(Debug, Clone)]
 pub enum SidebarRow {
     Category { id: Snowflake, name: String },
     Channel { id: Snowflake },

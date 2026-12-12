@@ -95,6 +95,11 @@ pub struct Config {
     /// sidebar category segment; empty means Discord's position order.
     #[serde(default)]
     pub channel_order: Vec<u64>,
+    /// Local channel category overrides from drags across categories:
+    /// `(channel_id, category_id)` pairs (category 0 = uncategorized).
+    /// Display-only; the server-side parent is untouched.
+    #[serde(default)]
+    pub channel_parents: Vec<(u64, u64)>,
     /// Server folders (groups) shown in the guild rail, like Discord folders.
     #[serde(default)]
     pub server_folders: Vec<ServerFolder>,
@@ -138,6 +143,7 @@ impl Default for Config {
             guild_order: Vec::new(),
             dm_order: Vec::new(),
             channel_order: Vec::new(),
+            channel_parents: Vec::new(),
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),
             audio_output: None,

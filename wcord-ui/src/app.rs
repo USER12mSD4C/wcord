@@ -4097,12 +4097,13 @@ impl WcordApp {
     }
 
     /// Guild sidebar rows with the manual channel order applied within
-    /// each category segment. Thread rows stay attached to their parent
-    /// channel's group.
+    /// each category segment, plus local category overrides from drags
+    /// across categories. Thread rows stay attached to their parent
+    /// channel's group and move with it.
     pub fn ordered_sidebar_rows(&self, guild_id: Snowflake) -> Vec<wcord_core::SidebarRow> {
         use wcord_core::SidebarRow;
         let rows = self.state.guild_sidebar(guild_id);
-        if self.config.channel_order.is_empty() {
+        if self.config.channel_order.is_empty() && self.config.channel_parents.is_empty() {
             return rows;
         }
         let rank: HashMap<Snowflake, usize> = self
@@ -4112,37 +4113,58 @@ impl WcordApp {
             .enumerate()
             .map(|(i, id)| (*id, i))
             .collect();
+        let overrides: HashMap<Snowflake, Snowflake> = self.config.channel_parents.iter().copied().collect();
         let is_thread = |id: Snowflake| self.state.channel(id).map(|c| c.is_thread()).unwrap_or(false);
-        let mut out: Vec<SidebarRow> = Vec::with_capacity(rows.len());
-        let mut segment: Vec<Vec<SidebarRow>> = Vec::new();
-        let flush = |segment: &mut Vec<Vec<SidebarRow>>, out: &mut Vec<SidebarRow>| {
-            segment.sort_by_key(|group| match group.first() {
-                Some(SidebarRow::Channel { id }) => rank.get(id).copied().unwrap_or(usize::MAX),
-                _ => usize::MAX,
-            });
-            for group in segment.drain(..) {
-                out.extend(group);
-            }
-        };
+
+        // Parse into category order + channel groups (thread rows attached).
+        struct Group {
+            head: Snowflake,
+            orig_parent: Snowflake,
+            rows: Vec<SidebarRow>,
+        }
+        let mut categories: Vec<(Snowflake, SidebarRow)> = Vec::new();
+        let mut groups: Vec<Group> = Vec::new();
+        let mut cur_parent: Snowflake = 0;
         for row in rows {
             match row {
-                SidebarRow::Category { .. } => {
-                    flush(&mut segment, &mut out);
-                    out.push(row);
+                SidebarRow::Category { id, .. } => {
+                    cur_parent = id;
+                    categories.push((id, row));
                 }
                 SidebarRow::Channel { id } => {
                     if is_thread(id) {
-                        match segment.last_mut() {
-                            Some(group) => group.push(row),
-                            None => segment.push(vec![row]),
+                        match groups.last_mut() {
+                            Some(group) => group.rows.push(row),
+                            None => groups.push(Group { head: id, orig_parent: cur_parent, rows: vec![row] }),
                         }
                     } else {
-                        segment.push(vec![row]);
+                        groups.push(Group { head: id, orig_parent: cur_parent, rows: vec![row] });
                     }
                 }
             }
         }
-        flush(&mut segment, &mut out);
+        let known: std::collections::HashSet<Snowflake> = categories.iter().map(|(id, _)| *id).collect();
+        let effective_parent = |group: &Group| -> Snowflake {
+            let parent = overrides.get(&group.head).copied().unwrap_or(group.orig_parent);
+            if parent == 0 || known.contains(&parent) {
+                parent
+            } else {
+                0 // stale override (category deleted): fall back to orphans
+            }
+        };
+        let mut out: Vec<SidebarRow> = Vec::new();
+        let mut emit_bucket = |parent: Snowflake, out: &mut Vec<SidebarRow>| {
+            let mut bucket: Vec<&Group> = groups.iter().filter(|g| effective_parent(g) == parent).collect();
+            bucket.sort_by_key(|g| rank.get(&g.head).copied().unwrap_or(usize::MAX));
+            for group in bucket {
+                out.extend(group.rows.iter().cloned());
+            }
+        };
+        emit_bucket(0, &mut out);
+        for (cat_id, cat_row) in &categories {
+            out.push(cat_row.clone());
+            emit_bucket(*cat_id, &mut out);
+        }
         out
     }
 
@@ -4172,6 +4194,27 @@ impl WcordApp {
                     .map(|(id, _)| *id)
             });
         let Some(target) = target.filter(|t| *t != channel_id) else { return };
+        // Cross-category move: remember the target segment's category as a
+        // local override (display-only; server parent untouched).
+        {
+            let mut target_parent: Snowflake = 0;
+            for row in self.ordered_sidebar_rows(guild_id) {
+                match row {
+                    wcord_core::SidebarRow::Category { id, .. } => target_parent = id,
+                    wcord_core::SidebarRow::Channel { id } if id == target => break,
+                    _ => {}
+                }
+            }
+            let server_parent = self
+                .state
+                .channel(channel_id)
+                .and_then(|c| c.parent_id)
+                .unwrap_or(0);
+            self.config.channel_parents.retain(|(child, _)| *child != channel_id);
+            if target_parent != server_parent {
+                self.config.channel_parents.push((channel_id, target_parent));
+            }
+        }
         // Current displayed non-thread channels of this guild, flattened.
         let mut flat: Vec<Snowflake> = self
             .ordered_sidebar_rows(guild_id)
