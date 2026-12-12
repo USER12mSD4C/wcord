@@ -182,6 +182,38 @@ impl WcordApp {
             }
             return;
         }
+        if self.forward_picker.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.forward_picker = None,
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some((_, _, input)) = &mut self.forward_picker { input.backspace(); }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some((_, _, input)) = &mut self.forward_picker { input.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some((_, _, input)) = &mut self.forward_picker { input.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some((_, _, input)) = &mut self.forward_picker { input.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some((_, _, input)) = &mut self.forward_picker { input.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some((_, _, input)) = &mut self.forward_picker { input.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some((_, _, input)) = &mut self.forward_picker { input.insert(text); }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if self.rename_dm.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.rename_dm = None,
@@ -873,6 +905,10 @@ impl WcordApp {
             self.status_custom_input.insert(text);
             return;
         }
+        if let Some((_, _, input)) = &mut self.forward_picker {
+            input.insert(text);
+            return;
+        }
         if self.poll_compose && self.poll_focus != 0 {
             if self.poll_focus == 1 {
                 self.poll_question.insert(text);
@@ -1083,6 +1119,16 @@ impl WcordApp {
                 self.dirty = true;
             } else if !self.hit.rename_panel.contains(position) {
                 self.rename_dm = None;
+                self.dirty = true;
+            }
+            return;
+        }
+        // Forward picker modal captures clicks while open.
+        if self.forward_picker.is_some() {
+            if let Some((dest, _)) = self.hit.forward_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                self.send_forward(dest);
+            } else if !self.hit.forward_panel.contains(position) {
+                self.forward_picker = None;
                 self.dirty = true;
             }
             return;
@@ -1929,6 +1975,11 @@ impl WcordApp {
                 ContextAction::Reply { channel, message },
             ));
             entries.push(ContextEntry::new(
+                "Forward",
+                ContextIcon::Join,
+                ContextAction::ForwardMessage { channel, message },
+            ));
+            entries.push(ContextEntry::new(
                 "Add reaction",
                 ContextIcon::Emoji,
                 ContextAction::AddReaction { channel, message },
@@ -2138,6 +2189,7 @@ impl WcordApp {
             ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::RenameGroupDm(channel) => self.begin_rename_dm(channel),
+            ContextAction::ForwardMessage { channel, message } => self.begin_forward(channel, message),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
             ContextAction::ViewPins { channel } => {
                 if self.active_channel != Some(channel) {
@@ -3806,6 +3858,30 @@ mod tests {
         app.on_click(glam::Vec2::new(save.x + 10.0, save.y + 10.0));
         assert!(app.rename_dm.is_none(), "modal closes after save");
         assert_eq!(app.state.channel(31).and_then(|c| c.name.as_deref()), Some("the squad"));
+    }
+
+    #[test]
+    fn forward_picker_lists_destinations_and_sends() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::Channel;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        // Message 20 exists in channel 11 from chat_app.
+        app.begin_forward(11, 20);
+        app.draw(&mut canvas);
+        let dests: Vec<u64> = app.hit.forward_rows.iter().map(|(id, _)| *id).collect();
+        assert!(dests.contains(&11), "source guild channel listed: {dests:?}");
+        assert!(dests.contains(&30), "DM listed: {dests:?}");
+        let (_, dm_row) = app.hit.forward_rows.iter().find(|(id, _)| *id == 30).cloned().unwrap();
+        app.on_click(glam::Vec2::new(dm_row.x + 10.0, dm_row.y + 10.0));
+        assert!(app.forward_picker.is_none(), "picker closes after sending");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "forward request queued");
     }
 
     #[test]

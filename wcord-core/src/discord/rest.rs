@@ -25,6 +25,8 @@ pub enum RestRequest {
     SendMessage { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake> },
     /// Send a poll message (question + plain-text answers).
     SendPoll { channel_id: Snowflake, content: String, nonce: String, question: String, answers: Vec<String>, duration_secs: u32, allow_multiselect: bool },
+    /// Forward a message into another channel (reference type 1).
+    ForwardMessage { channel_id: Snowflake, source_channel_id: Snowflake, message_id: Snowflake },
     /// Vote on one poll answer (answer_id is the 0-based answer index).
     VotePoll { channel_id: Snowflake, message_id: Snowflake, answer_id: i32 },
     SendMessageWithFiles { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, files: Vec<std::path::PathBuf> },
@@ -210,7 +212,7 @@ impl RestRequest {
             RestRequest::FetchMessages { .. }
             | RestRequest::FetchPins { .. }
             | RestRequest::FetchActiveThreads { .. } => "GET",
-            RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } | RestRequest::SendPoll { .. } | RestRequest::SendSoundboardSound { .. } => "POST",
+            RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } | RestRequest::SendPoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::ForwardMessage { .. } => "POST",
             RestRequest::VotePoll { .. } => "PUT",
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
@@ -252,7 +254,7 @@ impl RestRequest {
                 }
                 path
             }
-            RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } => {
+            RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } | RestRequest::ForwardMessage { channel_id, .. } => {
                 format!("{api_base}/channels/{channel_id}/messages")
             }
             RestRequest::SendSoundboardSound { channel_id, .. } => {
@@ -373,7 +375,9 @@ impl RestRequest {
         match self {
             RestRequest::GetMe => "GET /users/@me".into(),
             RestRequest::FetchMessages { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
-            RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
+            RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } | RestRequest::ForwardMessage { channel_id, .. } => {
+                format!("POST /channels/{channel_id}/messages")
+            }
             RestRequest::SendSoundboardSound { channel_id, .. } => format!("POST /channels/{channel_id}/send-soundboard-sound"),
             RestRequest::VotePoll { channel_id, message_id, .. } => format!("PUT /channels/{channel_id}/messages/{message_id}/reactions"),
             RestRequest::SendMessageWithFiles { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
@@ -443,6 +447,16 @@ impl RestRequest {
             }
             RestRequest::SendSoundboardSound { sound_id, .. } => {
                 RequestBody::Json(json!({ "sound_id": sound_id.to_string() }))
+            }
+            RestRequest::ForwardMessage { source_channel_id, message_id, .. } => {
+                RequestBody::Json(json!({
+                    "content": "",
+                    "message_reference": {
+                        "type": 1,
+                        "message_id": message_id.to_string(),
+                        "channel_id": source_channel_id.to_string(),
+                    },
+                }))
             }
             RestRequest::SendPoll { content, nonce, question, answers, duration_secs, allow_multiselect, .. } => {
                 let mut payload = send_payload(content, nonce, None);
@@ -685,6 +699,9 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad messages payload: {e}"), retry_after: None },
             }
         }
+        RestRequest::ForwardMessage { channel_id, .. } => serde_json::from_value::<Message>(value)
+            .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
         RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
         RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
             .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
@@ -1220,6 +1237,18 @@ mod tests {
         assert_eq!(sound.path("https://x/api"), "https://x/api/channels/15/send-soundboard-sound");
         match sound.body() {
             RequestBody::Json(body) => assert_eq!(body["sound_id"], "55"),
+            _ => panic!("expected a JSON body"),
+        }
+
+        let forward = RestRequest::ForwardMessage { channel_id: 30, source_channel_id: 11, message_id: 20 };
+        assert_eq!(forward.method(), "POST");
+        assert_eq!(forward.path("https://x/api"), "https://x/api/channels/30/messages");
+        match forward.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["message_reference"]["type"], 1);
+                assert_eq!(body["message_reference"]["message_id"], "20");
+                assert_eq!(body["message_reference"]["channel_id"], "11");
+            }
             _ => panic!("expected a JSON body"),
         }
 

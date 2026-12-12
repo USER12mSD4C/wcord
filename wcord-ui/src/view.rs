@@ -1056,6 +1056,7 @@ impl WcordApp {
         self.draw_emoji_picker(&mut paint, screen);
         self.draw_soundboard_picker(&mut paint, screen);
         self.draw_rename_dm(&mut paint, screen);
+        self.draw_forward_picker(&mut paint, screen);
         self.draw_sticker_picker(&mut paint, screen);
         self.draw_gif_picker(&mut paint, screen);
         self.draw_add_server(&mut paint, screen);
@@ -1134,6 +1135,60 @@ impl WcordApp {
 
     /// Emoji grid for reactions or composer inserts.
     /// Soundboard picker anchored at the stage sound button.
+    /// Forward-message destination picker modal.
+    fn draw_forward_picker(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some((src_channel, src_message, input)) = self.forward_picker.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
+        let w = 420.0f32.min(screen.w - 32.0);
+        let h = 380.0f32.min(screen.h - 120.0).max(220.0);
+        let panel = Rect::new((screen.w - w) / 2.0, ((screen.h - h) / 2.0).max(8.0), w, h);
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.forward_panel = panel;
+        paint.text_top(panel.x + 16.0, panel.y + 14.0, "Forward to", 16.0, self.theme.text_bright, true);
+        // Source preview line.
+        if let Some(src) = self.state.messages(src_channel).find(|m| m.id == src_message) {
+            let preview = truncate_width(&display_text(&src.content), panel.w - 32.0, 11.0, false);
+            paint.text_clipped(panel.x + 16.0, panel.y + 38.0 + 11.0 * ASCENT, &format!("{}: {}", src.author.display_name(), preview), 11.0, self.theme.text_muted, false, panel.w - 32.0);
+        }
+        let field = Rect::new(panel.x + 16.0, panel.y + 58.0, panel.w - 32.0, 32.0);
+        paint.rounded(field, 6.0, self.theme.background_input);
+        paint.bordered(field, 6.0, [0.0; 4], 1.0, self.theme.accent);
+        let shown = display_text(&input.text);
+        if shown.is_empty() {
+            paint.text_top(field.x + 10.0, field.y + 9.0, "Search channels", 12.0, self.theme.text_muted, false);
+        } else {
+            paint.text_clipped(field.x + 10.0, field.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+            let before: String = shown.chars().take(input.cursor).collect();
+            let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+            paint.rounded(Rect::new(cx, field.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+        }
+        self.hit.forward_input = field;
+        let list = Rect::new(panel.x + 8.0, field.bottom() + 8.0, panel.w - 16.0, panel.bottom() - field.bottom() - 16.0);
+        let old_clip = paint.clip;
+        paint.clip = Some(list);
+        self.hit.forward_rows.clear();
+        let destinations = self.forward_destinations(&input.text);
+        if destinations.is_empty() {
+            paint.text_top(list.x + 8.0, list.y + 10.0, "No matching channels.", 12.0, self.theme.text_muted, false);
+        }
+        let mut ry = list.y;
+        for (dest_id, label, sublabel) in &destinations {
+            if ry + 38.0 > list.bottom() {
+                break;
+            }
+            let row = Rect::new(list.x, ry, list.w, 34.0);
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 6.0, self.theme.background_hover);
+            }
+            paint.text_clipped(row.x + 10.0, row.y + 9.0 + 13.0 * ASCENT, label, 13.0, self.theme.text_normal, false, row.w - 20.0);
+            paint.text_top(row.right() - 150.0, row.y + 10.0, sublabel, 10.0, self.theme.text_muted, false);
+            self.hit.forward_rows.push((*dest_id, row));
+            ry += 38.0;
+        }
+        paint.clip = old_clip;
+    }
+
     /// Group DM rename modal.
     fn draw_rename_dm(&mut self, paint: &mut Paint, screen: Rect) {
         let Some((_, input)) = self.rename_dm.clone() else { return };

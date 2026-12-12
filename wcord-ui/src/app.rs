@@ -165,6 +165,7 @@ pub enum ContextAction {
     MarkChannelRead(Snowflake),
     CloseDm(Snowflake),
     RenameGroupDm(Snowflake),
+    ForwardMessage { channel: Snowflake, message: Snowflake },
     /// Per-user volume slider row (dragged, not clicked).
     UserVolume(Snowflake),
     KickMember(Snowflake),
@@ -552,6 +553,10 @@ pub struct Hitboxes {
     pub soundboard_rows: Vec<(Snowflake, Rect)>,
     /// Group DM rename modal controls.
     pub rename_panel: Rect,
+    /// Forward picker modal controls.
+    pub forward_panel: Rect,
+    pub forward_input: Rect,
+    pub forward_rows: Vec<(Snowflake, Rect)>,
     pub rename_input: Rect,
     pub rename_save: Rect,
     pub rename_cancel: Rect,
@@ -674,6 +679,8 @@ pub struct WcordApp {
     pub soundboard_picker: Option<SoundboardPicker>,
     /// Group DM rename modal: (channel_id, name input).
     pub rename_dm: Option<(Snowflake, TextInput)>,
+    /// Forward-message picker: (source channel, message, search input).
+    pub forward_picker: Option<(Snowflake, Snowflake, TextInput)>,
     pub gif_picker: Option<GifPicker>,
     /// Add-server dialog (invite join or server discovery).
     pub add_server: Option<AddServer>,
@@ -886,6 +893,7 @@ impl WcordApp {
             sticker_picker: None,
             soundboard_picker: None,
             rename_dm: None,
+            forward_picker: None,
             gif_picker: None,
             add_server: None,
             voice_channel: None,
@@ -3551,6 +3559,51 @@ impl WcordApp {
         }
         self.toast_text("nickname saved");
         self.dirty = true;
+    }
+
+    /// Open the forward picker for a message.
+    pub fn begin_forward(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        self.forward_picker = Some((channel_id, message_id, TextInput::default()));
+        self.dirty = true;
+    }
+
+    /// Forward the picked message into `dest_channel_id`.
+    pub fn send_forward(&mut self, dest_channel_id: Snowflake) {
+        let Some((source_channel_id, message_id, _)) = self.forward_picker.clone() else { return };
+        self.forward_picker = None;
+        self.request(
+            Pending::Server,
+            RestRequest::ForwardMessage { channel_id: dest_channel_id, source_channel_id, message_id },
+        );
+        self.toast_text("forwarded");
+        self.dirty = true;
+    }
+
+    /// Forward destinations: the active guild's text-like channels
+    /// plus every DM, as (id, label, sublabel).
+    pub fn forward_destinations(&self, query: &str) -> Vec<(Snowflake, String, String)> {
+        let mut out: Vec<(Snowflake, String, String)> = Vec::new();
+        if let Some(guild_id) = self.active_guild {
+            if let Some(guild) = self.state.guilds.get(&guild_id) {
+                for channel in &guild.channels {
+                    if channel.is_text_like() {
+                        out.push((
+                            channel.id,
+                            channel.display_name(self.state.me.as_ref()),
+                            guild.name.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        for id in self.state.dm_channels() {
+            out.push((id, self.state.channel_name(id), "Direct Message".into()));
+        }
+        let q = query.to_lowercase();
+        if !q.is_empty() {
+            out.retain(|(_, label, sub)| label.to_lowercase().contains(&q) || sub.to_lowercase().contains(&q));
+        }
+        out
     }
 
     /// Open the rename modal for a group DM.
