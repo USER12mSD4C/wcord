@@ -75,6 +75,12 @@ Notes:
   mention badges. The green plus opens the add-server dialog: resolve an
   invite (and join it) or browse the public server directory
   (`/discoverable-guilds`) and join from there.
+- Drag reordering everywhere, persisted locally: servers in the rail,
+  DMs/GCs in the DM list, channels (within and across categories), and
+  categories themselves. Dropping a server onto another server groups
+  them into a folder (stacked icon; click to expand, right-click to
+  rename or dissolve, drag the folder to move the whole group).
+- The last opened channel per server (and last DM) is restored on launch.
 - Messages: grouping, replies, markdown stripping, mention/emoji resolution,
   role colors, inline image attachments (GIFs show their first frame), file
   attachments, embeds (including embed images, so sent GIFs show up instead of
@@ -109,7 +115,11 @@ Notes:
   created from any message with the hover "thread" button.
 - Message search over the cached history (`Ctrl+F`) with jump-to-message.
 - Settings: themes, plugins, accounts, presence, notifications, UI scale,
-  logout.
+  logout. The Account page mirrors Discord's (username/email/phone,
+  Password & Security, accounts, presence, updates) with a searchable nav.
+- Self-update: checks GitHub Releases on startup (twice a day at most) and
+  offers a banner to download, verify, swap in, and restart into the new
+  binary. See `scripts/release.sh` for publishing.
 - Desktop notifications for mentions and DMs (`notify-send`).
 - Vulkan or OpenGL backend (`WCORD_BACKEND=opengl`).
 - Idle CPU near zero: winit `Wait` + an `EventLoopProxy` waker, redraws only

@@ -37,12 +37,21 @@ fi
 
 echo "== publishing release $TAG to $REPO =="
 API="https://api.github.com/repos/$REPO"
+# Release notes from git history since the previous tag.
+PREV="$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)"
+if [ -n "$PREV" ]; then
+  RANGE="$PREV..$TAG"
+else
+  RANGE="-20"
+fi
+NOTES="$(git log --pretty=format:'- %s' "$RANGE" 2>/dev/null | sed 's/^## //' | head -40)"
+PAYLOAD="$(TAG="$TAG" NOTES="$NOTES" python3 -c 'import json,os; print(json.dumps({"tag_name": os.environ["TAG"], "name": "wcord " + os.environ["TAG"], "body": os.environ.get("NOTES",""), "draft": False, "prerelease": False}))')"
 # Create the release (ignore 'already exists' and continue to upload).
 curl -fsSL -X POST "$API/releases" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Accept: application/vnd.github+json" \
   -H "Content-Type: application/json" \
-  -d "{\"tag_name\": \"$TAG\", \"name\": \"wcord $TAG\", \"draft\": false, \"prerelease\": false}" \
+  -d "$PAYLOAD" \
   >/dev/null || echo "release $TAG may already exist; uploading assets anyway"
 
 UPLOAD="https://uploads.github.com/repos/$REPO/releases/$(curl -fsSL "$API/releases/tags/$TAG" -H "Authorization: Bearer $TOKEN" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')/assets"
