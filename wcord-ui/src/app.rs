@@ -746,6 +746,9 @@ pub struct WcordApp {
     pub call_dismissed: bool,
     /// Guild under the mouse button, and where the press started.
     pub drag_guild: Option<(Snowflake, Vec2)>,
+    /// Folder icon being dragged to a new rail slot.
+    pub drag_folder: Option<(usize, Vec2)>,
+    pub dragging_folder: bool,
     /// Category header being dragged for reordering.
     pub drag_category: Option<(Snowflake, Vec2)>,
     pub dragging_category: bool,
@@ -971,6 +974,8 @@ impl WcordApp {
             call: None,
             call_dismissed: false,
             drag_guild: None,
+            drag_folder: None,
+            dragging_folder: false,
             drag_category: None,
             dragging_category: false,
             drag_channel: None,
@@ -4299,6 +4304,56 @@ impl WcordApp {
         for (i, id) in flat.iter().enumerate() {
             self.config.category_order.insert(at + i, *id);
         }
+        self.save_config();
+        self.dirty = true;
+    }
+
+    /// Finish a folder drag: a plain click toggles the folder; a drag
+    /// moves all its members together to the target rail slot.
+    pub fn finish_folder_drag(&mut self, position: Vec2) {
+        let Some((index, _)) = self.drag_folder.take() else { return };
+        let was_dragging = self.dragging_folder;
+        self.dragging_folder = false;
+        if !was_dragging {
+            self.toggle_server_folder(index);
+            return;
+        }
+        let Some(folder) = self.config.server_folders.get(index).cloned() else { return };
+        // Nearest other rail entry (guild icon or folder icon) by center Y.
+        let mut best: Option<(f32, Snowflake)> = None;
+        for (id, rect) in &self.hit.guild_buttons {
+            if let Some(id) = id {
+                if !folder.guild_ids.contains(id) {
+                    let d = (rect.y + rect.h / 2.0 - position.y).abs();
+                    if best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
+                        best = Some((d, *id));
+                    }
+                }
+            }
+        }
+        for (fidx, rect) in &self.hit.folder_buttons {
+            if *fidx != index {
+                if let Some(first) = self.config.server_folders[*fidx].guild_ids.first() {
+                    let d = (rect.y + rect.h / 2.0 - position.y).abs();
+                    if best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
+                        best = Some((d, *first));
+                    }
+                }
+            }
+        }
+        let Some((_, target)) = best else { return };
+        let members = &folder.guild_ids;
+        self.state.guild_order.retain(|id| !members.contains(id));
+        let at = self
+            .state
+            .guild_order
+            .iter()
+            .position(|id| *id == target)
+            .unwrap_or(self.state.guild_order.len());
+        for (i, id) in members.iter().enumerate() {
+            self.state.guild_order.insert(at + i, *id);
+        }
+        self.config.guild_order = self.state.guild_order.clone();
         self.save_config();
         self.dirty = true;
     }

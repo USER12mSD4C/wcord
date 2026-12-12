@@ -2368,7 +2368,7 @@ impl WcordApp {
                         paint.rounded(badge, 8.0, self.theme.danger);
                         paint.centered_text(badge.x + badge.w / 2.0, badge.y + 3.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
                     }
-                    if self.dragging_guild && hovered(mouse, rect) {
+                    if (self.dragging_guild || self.dragging_folder) && hovered(mouse, rect) {
                         paint.bordered(rect, 14.0, [0.0; 4], 2.0, self.theme.accent);
                     }
                     self.hit.folder_buttons.push((fidx, rect));
@@ -2855,7 +2855,17 @@ impl WcordApp {
         self.channel_scroll = self.channel_scroll.clamp(0.0, self.max_channel_scroll);
 
         // Ghost of the DM/GC, channel, or category being dragged.
-        let ghost_label: Option<String> = if self.dragging_dm {
+        let ghost_label: Option<String> = if self.dragging_folder {
+            self.drag_folder.and_then(|(index, _)| {
+                self.config.server_folders.get(index).map(|folder| {
+                    if folder.name.is_empty() {
+                        "Folder".to_string()
+                    } else {
+                        folder.name.clone()
+                    }
+                })
+            })
+        } else if self.dragging_dm {
             self.drag_dm.map(|(dm_id, _)| {
                 let name = self.state.channel_name(dm_id);
                 name.chars().filter(|c| !c.is_whitespace()).take(2).collect::<String>().to_uppercase()

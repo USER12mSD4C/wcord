@@ -46,6 +46,11 @@ impl WcordApp {
                                 self.dragging_dm = true;
                             }
                         }
+                        if let (Some((_, start)), Some(now)) = (self.drag_folder, self.mouse) {
+                            if now.distance(start) > 6.0 {
+                                self.dragging_folder = true;
+                            }
+                        }
                         if let (Some((_, start)), Some(now)) = (self.drag_category, self.mouse) {
                             if now.distance(start) > 6.0 {
                                 self.dragging_category = true;
@@ -88,6 +93,7 @@ impl WcordApp {
                                 self.finish_dm_drag(position);
                                 self.finish_channel_drag(position);
                                 self.finish_category_drag(position);
+                                self.finish_folder_drag(position);
                             }
                         }
                         self.mouse_down = pressed;
@@ -1484,6 +1490,8 @@ impl WcordApp {
         self.dragging_channel = false;
         self.drag_category = None;
         self.dragging_category = false;
+        self.drag_folder = None;
+        self.dragging_folder = false;
         // Video playback is modal: any click stops it.
         if self.video.is_some() {
             self.stop_video();
@@ -1723,7 +1731,9 @@ impl WcordApp {
             return;
         }
         if let Some((fidx, _)) = self.hit.folder_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned() {
-            self.toggle_server_folder(fidx);
+            // Toggle happens on release (finish_folder_drag) so dragging
+            // the folder itself can reposition it.
+            self.drag_folder = Some((fidx, position));
             return;
         }
         if let Some((guild, _)) = self.hit.guild_buttons.iter().find(|(_, rect)| rect.contains(position)) {
@@ -3343,6 +3353,47 @@ mod tests {
         app.dissolve_server_folder(0);
         assert!(app.config.server_folders.is_empty());
         assert_eq!(app.folder_index_of(10), None);
+    }
+
+    #[test]
+    fn folder_drag_moves_all_members_together() {
+        use wcord_core::config::ServerFolder;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        for id in ["20", "30"] {
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": id, "name": format!("G{id}"), "channels": [], "members": [], "roles": []
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        }
+        assert_eq!(app.state.guild_order, vec![10, 20, 30]);
+        app.config.server_folders = vec![ServerFolder { name: "F".into(), guild_ids: vec![20, 10] }];
+        app.draw(&mut canvas);
+        let (_, folder_rect) = app.hit.folder_buttons.first().cloned().expect("folder icon drawn");
+        let (_, g30) = app
+            .hit
+            .guild_buttons
+            .iter()
+            .find(|(id, _)| *id == Some(30))
+            .cloned()
+            .expect("guild 30 button");
+        let center = glam::Vec2::new(g30.x + g30.w / 2.0, g30.y + g30.h / 2.0);
+        app.drag_folder = Some((0, glam::Vec2::new(folder_rect.x, folder_rect.y)));
+        app.dragging_folder = true;
+        app.finish_folder_drag(center);
+        assert_eq!(app.state.guild_order, vec![20, 10, 30], "members moved together before the target");
+        assert_eq!(app.config.guild_order, vec![20, 10, 30], "order persisted");
+        // A plain click still toggles expansion on release.
+        app.draw(&mut canvas);
+        let (_, folder_rect) = app.hit.folder_buttons.first().cloned().unwrap();
+        let press = glam::Vec2::new(folder_rect.x + 10.0, folder_rect.y + 10.0);
+        app.on_click(press);
+        app.finish_folder_drag(press);
+        assert!(app.folder_is_open(0), "click-release toggles the folder open");
     }
 
     #[test]
