@@ -1518,6 +1518,7 @@ impl WcordApp {
                 }
                 NetMsg::Log(line) => self.status_line = line,
                 NetMsg::UpdateAvailable(info) => {
+                    log::info!("update: v{} available (running v{})", info.version, wcord_core::update::VERSION);
                     self.update_status = format!("v{} available", info.version);
                     self.update_available = Some(info.clone());
                     self.update_manual = false;
@@ -1529,6 +1530,7 @@ impl WcordApp {
                     }
                 }
                 NetMsg::UpdateUpToDate => {
+                    log::info!("update: up to date (v{})", wcord_core::update::VERSION);
                     self.update_status = format!("up to date (v{})", wcord_core::update::VERSION);
                     if self.update_manual {
                         self.toast_text("wcord is up to date");
