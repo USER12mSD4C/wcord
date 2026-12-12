@@ -82,8 +82,14 @@ pub enum RestRequest {
 
     GuildEdit { guild_id: Snowflake, name: String },
     CreateGuildChannel { guild_id: Snowflake, name: String, kind: u8 },
-    /// Edit a channel's name, topic and slowmode (only set fields send).
-    EditChannel { channel_id: Snowflake, name: Option<String>, topic: Option<String>, rate_limit_per_user: Option<u32> },
+    /// Edit a channel's name, topic, slowmode and permission overwrites.
+    EditChannel {
+        channel_id: Snowflake,
+        name: Option<String>,
+        topic: Option<String>,
+        rate_limit_per_user: Option<u32>,
+        permission_overwrites: Option<Vec<crate::discord::model::PermissionOverwrite>>,
+    },
     DeleteChannel { channel_id: Snowflake },
     CreateInvite { channel_id: Snowflake },
     FetchGuildInvites { guild_id: Snowflake },
@@ -478,7 +484,7 @@ impl RestRequest {
                     "mentionable": mentionable,
                 }))
             }
-            RestRequest::EditChannel { name, topic, rate_limit_per_user, .. } => {
+            RestRequest::EditChannel { name, topic, rate_limit_per_user, permission_overwrites, .. } => {
                 let mut body = serde_json::Map::new();
                 if let Some(name) = name {
                     body.insert("name".into(), Value::String(name.clone()));
@@ -488,6 +494,12 @@ impl RestRequest {
                 }
                 if let Some(rate) = rate_limit_per_user {
                     body.insert("rate_limit_per_user".into(), Value::Number((*rate).into()));
+                }
+                if let Some(overwrites) = permission_overwrites {
+                    body.insert(
+                        "permission_overwrites".into(),
+                        serde_json::to_value(overwrites).unwrap_or(Value::Array(Vec::new())),
+                    );
                 }
                 RequestBody::Json(Value::Object(body))
             }
@@ -1141,6 +1153,30 @@ mod tests {
         let ban = RestRequest::BanMember { guild_id: 10, user_id: 2 };
         assert_eq!(ban.method(), "PUT");
         assert_eq!(ban.path("https://x/api"), "https://x/api/guilds/10/bans/2");
+        let edit_channel = RestRequest::EditChannel {
+            channel_id: 11,
+            name: Some("general".into()),
+            topic: None,
+            rate_limit_per_user: Some(5),
+            permission_overwrites: Some(vec![crate::discord::model::PermissionOverwrite {
+                id: 10,
+                kind: 0,
+                allow: 2048,
+                deny: 0,
+            }]),
+        };
+        assert_eq!(edit_channel.method(), "PATCH");
+        assert_eq!(edit_channel.path("https://x/api"), "https://x/api/channels/11");
+        match edit_channel.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "general");
+                assert_eq!(body["permission_overwrites"][0]["id"], "10");
+                assert_eq!(body["permission_overwrites"][0]["allow"], "2048");
+                assert!(body.get("topic").is_none());
+            }
+            _ => panic!("expected a JSON body"),
+        }
+
         let timeout = RestRequest::TimeoutMember { guild_id: 10, user_id: 2, until: Some("2026-12-11T18:00:00.000000+00:00".into()) };
         assert_eq!(timeout.method(), "PATCH");
         assert_eq!(timeout.path("https://x/api"), "https://x/api/guilds/10/members/2");

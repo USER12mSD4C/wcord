@@ -2128,6 +2128,18 @@ impl WcordApp {
                     settings.edit_focus = 0;
                 }
             }
+            Action::ToggleOverwrites => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.edit_overwrites_open = !settings.edit_overwrites_open;
+                }
+            }
+            Action::SelectOverwriteRole(role_id) => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.edit_overwrite_role = Some(role_id);
+                }
+            }
+            Action::ToggleOverwriteAllow(bit) => self.toggle_overwrite_bit(bit, true),
+            Action::ToggleOverwriteDeny(bit) => self.toggle_overwrite_bit(bit, false),
             Action::CreateRole => self.begin_create_role(),
             Action::EditRole(role_id) => self.begin_edit_role(role_id),
             Action::FocusRoleName => {
@@ -3023,6 +3035,37 @@ mod tests {
             assert_eq!(settings.edit_name.text, "general");
         }
         app.draw(&mut canvas);
+        // Open the permissions section and allow Send Messages for
+        // @everyone (the default selected role).
+        let (_, toggle_rect) = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find(|(action, _)| matches!(action, ServerSettingsAction::ToggleOverwrites))
+            .cloned()
+            .expect("permissions toggle row");
+        app.on_click(glam::Vec2::new(toggle_rect.x + 8.0, toggle_rect.y + 8.0));
+        assert!(app.server_settings.as_ref().unwrap().edit_overwrites_open);
+        app.draw(&mut canvas);
+        let (_, allow_rect) = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find(|(action, _)| matches!(action, ServerSettingsAction::ToggleOverwriteAllow(wcord_core::discord::model::PERM_SEND_MESSAGES)))
+            .cloned()
+            .expect("allow send toggle");
+        app.on_click(glam::Vec2::new(allow_rect.x + 8.0, allow_rect.y + 8.0));
+        let entry = app
+            .server_settings
+            .as_ref()
+            .unwrap()
+            .edit_overwrites
+            .iter()
+            .find(|ow| ow.kind == 0 && ow.id == 10)
+            .cloned()
+            .expect("@everyone overwrite entry");
+        assert_ne!(entry.allow & wcord_core::discord::model::PERM_SEND_MESSAGES, 0);
+
         {
             let settings = app.server_settings.as_mut().unwrap();
             settings.edit_topic.set("the topic");
@@ -3032,6 +3075,14 @@ mod tests {
         let channel = app.state.channel(11).unwrap();
         assert_eq!(channel.topic.as_deref(), Some("the topic"));
         assert_eq!(channel.rate_limit_per_user, 15);
+        assert!(
+            channel
+                .permission_overwrites
+                .iter()
+                .any(|ow| ow.id == 10 && ow.allow & wcord_core::discord::model::PERM_SEND_MESSAGES != 0),
+            "overwrite saved onto the channel: {:?}",
+            channel.permission_overwrites
+        );
         assert!(app.pending.values().any(|p| matches!(p, Pending::Server)));
         assert_eq!(app.server_settings.as_ref().and_then(|s| s.editing_channel), None);
     }

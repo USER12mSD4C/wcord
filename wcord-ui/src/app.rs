@@ -209,6 +209,10 @@ pub enum ServerSettingsAction {
     FocusEditRate,
     SaveChannelEdit,
     CancelChannelEdit,
+    ToggleOverwrites,
+    SelectOverwriteRole(Snowflake),
+    ToggleOverwriteAllow(u64),
+    ToggleOverwriteDeny(u64),
     CreateRole,
     EditRole(Snowflake),
     FocusRoleName,
@@ -242,6 +246,10 @@ pub struct ServerSettings {
     pub edit_rate: crate::widgets::TextInput,
     /// Which edit field is focused: 0 none, 1 name, 2 topic, 3 slowmode.
     pub edit_focus: u8,
+    /// Permission-overwrite editor inside the channel edit panel.
+    pub edit_overwrites_open: bool,
+    pub edit_overwrite_role: Option<Snowflake>,
+    pub edit_overwrites: Vec<wcord_core::discord::model::PermissionOverwrite>,
     /// Role being created/edited inline (Roles tab).
     pub editing_role: Option<Snowflake>,
     pub creating_role: bool,
@@ -2781,6 +2789,44 @@ impl WcordApp {
             settings.name_focused = false;
             settings.channel_focused = false;
             settings.scroll = 0.0;
+            settings.edit_overwrites = channel.permission_overwrites.clone();
+            settings.edit_overwrite_role = Some(channel.guild_id.unwrap_or_default());
+            settings.edit_overwrites_open = false;
+        }
+        self.dirty = true;
+    }
+
+    /// Toggle one permission bit in the selected role's overwrite
+    /// (allow and deny are mutually exclusive, like Discord's grid).
+    pub fn toggle_overwrite_bit(&mut self, bit: u64, allow_side: bool) {
+        use wcord_core::discord::model::PermissionOverwrite;
+        let Some(settings) = &mut self.server_settings else { return };
+        let Some(role_id) = settings.edit_overwrite_role else { return };
+        let idx = match settings.edit_overwrites.iter().position(|ow| ow.kind == 0 && ow.id == role_id) {
+            Some(idx) => idx,
+            None => {
+                settings.edit_overwrites.push(PermissionOverwrite {
+                    id: role_id,
+                    kind: 0,
+                    allow: 0,
+                    deny: 0,
+                });
+                settings.edit_overwrites.len() - 1
+            }
+        };
+        let entry = &mut settings.edit_overwrites[idx];
+        if allow_side {
+            if entry.allow & bit != 0 {
+                entry.allow &= !bit;
+            } else {
+                entry.allow |= bit;
+                entry.deny &= !bit;
+            }
+        } else if entry.deny & bit != 0 {
+            entry.deny &= !bit;
+        } else {
+            entry.deny |= bit;
+            entry.allow &= !bit;
         }
         self.dirty = true;
     }
@@ -2793,6 +2839,14 @@ impl WcordApp {
         let name = settings.edit_name.text.trim().to_string();
         let topic = settings.edit_topic.text.trim().to_string();
         let rate: u32 = settings.edit_rate.text.trim().parse().unwrap_or(0);
+        // Role overwrites with both bits clear are dropped; member
+        // overwrites pass through untouched.
+        let overwrites: Vec<wcord_core::discord::model::PermissionOverwrite> = settings
+            .edit_overwrites
+            .iter()
+            .filter(|ow| ow.kind != 0 || ow.allow != 0 || ow.deny != 0)
+            .cloned()
+            .collect();
         self.request(
             Pending::Server,
             RestRequest::EditChannel {
@@ -2800,6 +2854,7 @@ impl WcordApp {
                 name: if name.is_empty() { None } else { Some(name.clone()) },
                 topic: Some(topic.clone()),
                 rate_limit_per_user: Some(rate),
+                permission_overwrites: Some(overwrites.clone()),
             },
         );
         if let Some(channel) = self.state.channels.get_mut(&channel_id) {
@@ -2808,6 +2863,7 @@ impl WcordApp {
             }
             channel.topic = if topic.is_empty() { None } else { Some(topic) };
             channel.rate_limit_per_user = rate;
+            channel.permission_overwrites = overwrites;
         }
         if let Some(settings) = &mut self.server_settings {
             settings.editing_channel = None;

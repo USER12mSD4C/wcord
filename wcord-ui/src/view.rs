@@ -3087,7 +3087,31 @@ impl WcordApp {
                 y += 46.0;
                 if let Some(edit_id) = settings.editing_channel {
                     let voice_edit = self.state.channel(edit_id).map(|c| c.is_voice_like()).unwrap_or(false);
-                    let panel_h = if voice_edit { 96.0 } else { 152.0 };
+                    // Roles offered in the permission-overwrite editor.
+                    let mut ow_roles: Vec<(Snowflake, String, u32)> = self
+                        .state
+                        .guilds
+                        .get(&settings.guild_id)
+                        .map(|g| {
+                            let mut roles: Vec<&wcord_core::discord::model::Role> = g.roles.iter().collect();
+                            roles.sort_by_key(|r| std::cmp::Reverse(r.position));
+                            roles
+                                .into_iter()
+                                .take(8)
+                                .map(|r| (r.id, r.name.clone(), r.color))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if ow_roles.is_empty() {
+                        ow_roles.push((settings.guild_id, "@everyone".into(), 0));
+                    }
+                    let ow_extra = 34.0
+                        + if settings.edit_overwrites_open {
+                            ow_roles.len() as f32 * 26.0 + 6.0 + 18.0 + 12.0 * 26.0 + 8.0
+                        } else {
+                            0.0
+                        };
+                    let panel_h = (if voice_edit { 114.0 } else { 218.0 }) + ow_extra;
                     let panel = Rect::new(content.x, y, content.w, panel_h);
                     paint.rounded(panel, 8.0, self.theme.background_secondary);
                     let mut ey = y + 10.0;
@@ -3110,6 +3134,78 @@ impl WcordApp {
                         field(paint, ey, "Slowmode (seconds)", &settings.edit_rate.text, settings.edit_focus == 3, rate_rect);
                         self.hit.server_settings_rows.push((ServerSettingsAction::FocusEditRate, rate_rect));
                         ey += 52.0;
+                    }
+                    // Permission overwrites (per-role allow/deny grid).
+                    {
+                        use wcord_core::discord::model as m;
+                        const OW_PERMS: [(&str, u64); 12] = [
+                            ("Administrator", m::PERM_ADMINISTRATOR),
+                            ("Manage Server", m::PERM_MANAGE_GUILD),
+                            ("Manage Channels", m::PERM_MANAGE_CHANNELS),
+                            ("Manage Roles", m::PERM_MANAGE_ROLES),
+                            ("Kick Members", m::PERM_KICK_MEMBERS),
+                            ("Ban Members", m::PERM_BAN_MEMBERS),
+                            ("View Channels", m::PERM_VIEW_CHANNEL),
+                            ("Send Messages", m::PERM_SEND_MESSAGES),
+                            ("Manage Messages", m::PERM_MANAGE_MESSAGES),
+                            ("Mention @everyone", m::PERM_MENTION_EVERYONE),
+                            ("Connect", m::PERM_CONNECT),
+                            ("Speak", m::PERM_SPEAK_MEMBERS),
+                        ];
+                        let trow = Rect::new(panel.x + 12.0, ey + 4.0, 220.0, 24.0);
+                        paint.text_top(
+                            trow.x,
+                            trow.y + 4.0,
+                            if settings.edit_overwrites_open { "Permissions  -" } else { "Permissions  +" },
+                            12.0,
+                            self.theme.text_bright,
+                            true,
+                        );
+                        self.hit.server_settings_rows.push((ServerSettingsAction::ToggleOverwrites, trow));
+                        ey += 34.0;
+                        if settings.edit_overwrites_open {
+                            for (role_id, role_name, rcolor) in &ow_roles {
+                                let row = Rect::new(panel.x + 12.0, ey, 320.0, 24.0);
+                                let selected = settings.edit_overwrite_role == Some(*role_id);
+                                if selected {
+                                    paint.rounded(row, 5.0, with_alpha(self.theme.accent, 0.28));
+                                } else if hovered(self.mouse, row) {
+                                    paint.rounded(row, 5.0, self.theme.background_hover);
+                                }
+                                let dot = if *rcolor != 0 { role_color(*rcolor) } else { self.theme.text_muted };
+                                paint.circle(Vec2::new(row.x + 10.0, row.y + 12.0), 4.0, dot);
+                                paint.text_clipped(row.x + 20.0, row.y + 5.0, role_name, 12.0, self.theme.text_normal, false, row.w - 24.0);
+                                self.hit.server_settings_rows.push((ServerSettingsAction::SelectOverwriteRole(*role_id), row));
+                                ey += 26.0;
+                            }
+                            ey += 6.0;
+                            let selected_id = settings.edit_overwrite_role.unwrap_or(settings.guild_id);
+                            let entry = settings
+                                .edit_overwrites
+                                .iter()
+                                .find(|ow| ow.kind == 0 && ow.id == selected_id);
+                            let (allow, deny) = entry.map(|ow| (ow.allow, ow.deny)).unwrap_or((0, 0));
+                            paint.text_top(panel.right() - 120.0, ey, "Deny", 10.0, self.theme.text_muted, true);
+                            paint.text_top(panel.right() - 52.0, ey, "Allow", 10.0, self.theme.text_muted, true);
+                            ey += 18.0;
+                            for (label, bit) in OW_PERMS {
+                                let by = ey;
+                                paint.text_top(panel.x + 12.0, by + 4.0, label, 12.0, self.theme.text_normal, false);
+                                let deny_box = Rect::new(panel.right() - 128.0, by + 2.0, 18.0, 18.0);
+                                let allow_box = Rect::new(panel.right() - 60.0, by + 2.0, 18.0, 18.0);
+                                for (on, bx, color) in [(deny & bit != 0, deny_box, self.theme.danger), (allow & bit != 0, allow_box, self.theme.accent)] {
+                                    paint.rounded(bx, 4.0, if on { color } else { self.theme.background_tertiary });
+                                    paint.bordered(bx, 4.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                                    if on {
+                                        icon(paint, bx, ICON_CHECK, 12.0, [1.0; 4]);
+                                    }
+                                }
+                                self.hit.server_settings_rows.push((ServerSettingsAction::ToggleOverwriteDeny(bit), Rect::new(deny_box.x - 4.0, by, 26.0, 24.0)));
+                                self.hit.server_settings_rows.push((ServerSettingsAction::ToggleOverwriteAllow(bit), Rect::new(allow_box.x - 4.0, by, 26.0, 24.0)));
+                                ey += 26.0;
+                            }
+                            ey += 8.0;
+                        }
                     }
                     let save = Rect::new(panel.x + 12.0, ey + 12.0, 90.0, 30.0);
                     paint.rounded(save, 6.0, if hovered(self.mouse, save) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
