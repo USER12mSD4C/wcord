@@ -2,12 +2,17 @@
 **/target
 
 # Local configuration and secrets: sessions live outside the repo and must
-# never be committed.
+# never be committed. Tokens are passed to scripts/release.sh via the
+# GH_TOKEN environment variable only — never written to a file in this repo.
 config.json
 .env
 .env.*
 *.pem
 *.key
+*.token
+*token*.txt
+.gh-token
+gh-token*
 
 # Build/test artifacts
 *.log
