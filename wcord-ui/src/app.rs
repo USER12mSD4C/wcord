@@ -2620,6 +2620,8 @@ impl WcordApp {
                     size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
                     url: String::new(),
                     content_type: None,
+                    width: None,
+                    height: None,
                 })
                 .collect(),
             ..Message::default()

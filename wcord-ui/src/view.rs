@@ -364,6 +364,17 @@ struct ImagePlan {
     id: u32,
     url: String,
     filename: String,
+    /// Vertical slot this image occupies in the message (aspect-derived).
+    slot_h: f32,
+}
+
+/// Layout height for an inline image: fit width 360 by aspect ratio when
+/// the server told us the dimensions, clamped to a sane range.
+fn image_slot_h(width: Option<u32>, height: Option<u32>) -> f32 {
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (360.0 * h as f32 / w as f32).clamp(56.0, 300.0) + 4.0,
+        _ => 184.0,
+    }
 }
 
 #[derive(Clone)]
@@ -579,6 +590,7 @@ impl WcordApp {
                     id: crate::media::url_id(&attachment.url),
                     url: attachment.url.clone(),
                     filename: attachment.filename.clone(),
+                    slot_h: image_slot_h(attachment.width, attachment.height),
                 });
             } else {
                 let media = media_kind(&attachment.filename, attachment.content_type.as_deref());
@@ -640,6 +652,7 @@ impl WcordApp {
                         id: crate::media::url_id(&media.url),
                         url: media.url.clone(),
                         filename: String::new(),
+                        slot_h: image_slot_h(media.width, media.height),
                     })
                 };
                 let image = media_plan(&embed.image);
@@ -703,6 +716,7 @@ impl WcordApp {
                 id: crate::media::url_id(&url),
                 url,
                 filename: sticker.name.clone(),
+                slot_h: 184.0,
             });
         }
         // GIF and media embeds (Tenor/Klipy links unfurl into these).
@@ -723,6 +737,7 @@ impl WcordApp {
                 id: crate::media::url_id(&media.url),
                 url: media.url.clone(),
                 filename: embed.title.clone().unwrap_or_else(|| "embed".into()),
+                slot_h: image_slot_h(media.width, media.height),
             });
         }
         // The same media must not render twice: once as the big inline
@@ -749,6 +764,7 @@ impl WcordApp {
                 id: crate::media::url_id(bare),
                 url: bare.to_string(),
                 filename: "image".into(),
+                slot_h: 184.0,
             });
         }
 
@@ -785,7 +801,7 @@ impl WcordApp {
         }
         height += lines.len().max(1) as f32 * MSG_LINE_H;
         height += attachments.len() as f32 * 17.0;
-        height += images.len() as f32 * 184.0;
+        height += images.iter().map(|image| image.slot_h).sum::<f32>();
         height += reaction_rows.len() as f32 * 24.0;
         for embed in &embeds {
             height += embed_card_height(embed);
@@ -4904,8 +4920,9 @@ impl WcordApp {
                 line_y += 17.0;
             }
             for image in &plan.images {
-                if line_y >= area.y && line_y + 180.0 <= area.bottom() {
-                    let rect = Rect::new(text_x, line_y, width.min(360.0), 180.0);
+                let slot_h = image.slot_h;
+                if line_y >= area.y && line_y + slot_h <= area.bottom() {
+                    let rect = Rect::new(text_x, line_y, width.min(360.0), (slot_h - 4.0).max(40.0));
                     let loaded = self.media.get(image.id).map(|img| (img.width, img.height, img.rgba.clone()));
                     match loaded {
                         Some((w, h, rgba)) => {
@@ -4921,7 +4938,7 @@ impl WcordApp {
                         }
                     }
                 }
-                line_y += 184.0;
+                line_y += slot_h;
             }
             for embed in &plan.embeds {
                 let card = Rect::new(text_x, line_y, width.min(420.0), embed_card_height(embed));
@@ -6766,6 +6783,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_slot_height_follows_aspect_ratio() {
+        // 16:9 at width 360 -> 202.5 + padding.
+        assert!((image_slot_h(Some(1920), Some(1080)) - 206.5).abs() < 0.01);
+        // Square clamps to the 300 cap (+ padding).
+        assert!((image_slot_h(Some(500), Some(500)) - 304.0).abs() < 0.01);
+        // Very wide short image clamps to the 56 floor (+ padding).
+        assert!((image_slot_h(Some(4000), Some(100)) - 60.0).abs() < 0.01);
+        // Unknown dimensions keep the legacy slot.
+        assert_eq!(image_slot_h(None, None), 184.0);
+        assert_eq!(image_slot_h(Some(0), Some(100)), 184.0);
+    }
+
+    #[test]
     fn icon_glyphs_come_from_the_font_atlas() {
         let atlas = yhandi_engine::text::FontAtlas::load_system();
         for glyph in [
@@ -6773,7 +6803,7 @@ mod tests {
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
             ICON_REPLY, ICON_CHECK, ICON_CLOSE, ICON_PIN, ICON_COPY, ICON_MENTION,
-            ICON_STICKER, ICON_SEARCH, ICON_VIDEOCAM, ICON_VIDEOCAM_OFF, ICON_POLL, ICON_MUSIC,
+            ICON_STICKER, ICON_SEARCH, ICON_VIDEOCAM, ICON_VIDEOCAM_OFF, ICON_POLL, ICON_MUSIC, ICON_STAR,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

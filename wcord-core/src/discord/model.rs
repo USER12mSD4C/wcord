@@ -427,6 +427,10 @@ pub struct Attachment {
     pub url: String,
     #[serde(default)]
     pub content_type: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
