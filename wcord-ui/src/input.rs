@@ -46,6 +46,11 @@ impl WcordApp {
                                 self.dragging_dm = true;
                             }
                         }
+                        if let (Some((_, start)), Some(now)) = (self.drag_category, self.mouse) {
+                            if now.distance(start) > 6.0 {
+                                self.dragging_category = true;
+                            }
+                        }
                         if let (Some((_, start)), Some(now)) = (self.drag_channel, self.mouse) {
                             if now.distance(start) > 6.0 {
                                 self.dragging_channel = true;
@@ -82,6 +87,7 @@ impl WcordApp {
                                 self.finish_guild_drag(position);
                                 self.finish_dm_drag(position);
                                 self.finish_channel_drag(position);
+                                self.finish_category_drag(position);
                             }
                         }
                         self.mouse_down = pressed;
@@ -1476,6 +1482,8 @@ impl WcordApp {
         self.dragging_dm = false;
         self.drag_channel = None;
         self.dragging_channel = false;
+        self.drag_category = None;
+        self.dragging_category = false;
         // Video playback is modal: any click stops it.
         if self.video.is_some() {
             self.stop_video();
@@ -1709,7 +1717,9 @@ impl WcordApp {
         if let Some((category, _)) =
             self.hit.category_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
         {
-            self.toggle_category(category);
+            // Toggle happens on release (finish_category_drag) so a drag
+            // can reorder categories instead of collapsing them.
+            self.drag_category = Some((category, position));
             return;
         }
         if let Some((fidx, _)) = self.hit.folder_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned() {
@@ -3160,6 +3170,59 @@ mod tests {
     }
 
     #[test]
+    fn category_drag_reorders_categories() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "77", "name": "Cats",
+            "channels": [
+                {"id": "50", "type": 4, "name": "Alpha", "guild_id": "77", "position": 0},
+                {"id": "51", "type": 4, "name": "Beta", "guild_id": "77", "position": 1},
+                {"id": "12", "type": 0, "name": "a1", "guild_id": "77", "parent_id": "50", "position": 0},
+                {"id": "14", "type": 0, "name": "b1", "guild_id": "77", "parent_id": "51", "position": 0}
+            ],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(77);
+        app.select_channel(12);
+        app.draw(&mut canvas);
+        let (_, beta_header) = app
+            .hit
+            .category_rows
+            .iter()
+            .find(|(id, _)| *id == 51)
+            .cloned()
+            .expect("Beta category row");
+        let center = glam::Vec2::new(beta_header.x + 10.0, beta_header.y + 10.0);
+        app.drag_category = Some((50, center));
+        app.dragging_category = true;
+        app.finish_category_drag(center);
+        assert_eq!(app.config.category_order, vec![51, 50], "category order persisted");
+        let cats: Vec<u64> = app
+            .ordered_sidebar_rows(77)
+            .iter()
+            .filter_map(|row| match row {
+                wcord_core::SidebarRow::Category { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cats, vec![51, 50], "sidebar follows the saved category order");
+        // A plain click (no drag) still toggles collapse on release.
+        app.draw(&mut canvas);
+        let (_, header) = app.hit.category_rows.iter().find(|(id, _)| *id == 51).cloned().unwrap();
+        let press = glam::Vec2::new(header.x + 8.0, header.y + 8.0);
+        app.on_click(press);
+        app.finish_category_drag(press);
+        assert!(app.collapsed_categories.contains(&51), "click-release toggles collapse");
+    }
+
+    #[test]
     fn channel_drag_moves_channel_across_categories() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Guild;
@@ -3356,6 +3419,8 @@ mod tests {
         assert!(listed(&app).contains(&11) && listed(&app).contains(&14));
         let (_, header) = app.hit.category_rows.iter().find(|(id, _)| *id == 12).cloned().expect("category row");
         app.on_click(glam::Vec2::new(header.x + 8.0, header.y + 8.0));
+        // Release without dragging toggles the collapse (press only arms it).
+        app.finish_category_drag(glam::Vec2::new(header.x + 8.0, header.y + 8.0));
         app.draw(&mut canvas);
         let after = listed(&app);
         assert!(!after.contains(&11), "the collapsed category's channel is hidden");

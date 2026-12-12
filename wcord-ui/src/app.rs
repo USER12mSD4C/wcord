@@ -746,6 +746,9 @@ pub struct WcordApp {
     pub call_dismissed: bool,
     /// Guild under the mouse button, and where the press started.
     pub drag_guild: Option<(Snowflake, Vec2)>,
+    /// Category header being dragged for reordering.
+    pub drag_category: Option<(Snowflake, Vec2)>,
+    pub dragging_category: bool,
     /// Guild channel row being dragged for reordering.
     pub drag_channel: Option<(Snowflake, Vec2)>,
     pub dragging_channel: bool,
@@ -968,6 +971,8 @@ impl WcordApp {
             call: None,
             call_dismissed: false,
             drag_guild: None,
+            drag_category: None,
+            dragging_category: false,
             drag_channel: None,
             dragging_channel: false,
             drag_dm: None,
@@ -4103,7 +4108,10 @@ impl WcordApp {
     pub fn ordered_sidebar_rows(&self, guild_id: Snowflake) -> Vec<wcord_core::SidebarRow> {
         use wcord_core::SidebarRow;
         let rows = self.state.guild_sidebar(guild_id);
-        if self.config.channel_order.is_empty() && self.config.channel_parents.is_empty() {
+        if self.config.channel_order.is_empty()
+            && self.config.channel_parents.is_empty()
+            && self.config.category_order.is_empty()
+        {
             return rows;
         }
         let rank: HashMap<Snowflake, usize> = self
@@ -4161,7 +4169,16 @@ impl WcordApp {
             }
         };
         emit_bucket(0, &mut out);
-        for (cat_id, cat_row) in &categories {
+        let cat_rank: HashMap<Snowflake, usize> = self
+            .config
+            .category_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        let mut sorted_categories = categories;
+        sorted_categories.sort_by_key(|(id, _)| cat_rank.get(id).copied().unwrap_or(usize::MAX));
+        for (cat_id, cat_row) in &sorted_categories {
             out.push(cat_row.clone());
             emit_bucket(*cat_id, &mut out);
         }
@@ -4234,6 +4251,53 @@ impl WcordApp {
         let at = first_pos.unwrap_or(self.config.channel_order.len()).min(self.config.channel_order.len());
         for (i, id) in flat.iter().enumerate() {
             self.config.channel_order.insert(at + i, *id);
+        }
+        self.save_config();
+        self.dirty = true;
+    }
+
+    /// Finish a category drag: a plain click (no drag movement) toggles
+    /// the category; an actual drag reorders categories and persists.
+    pub fn finish_category_drag(&mut self, position: Vec2) {
+        let Some((category_id, _)) = self.drag_category.take() else { return };
+        let was_dragging = self.dragging_category;
+        self.dragging_category = false;
+        if !was_dragging {
+            self.toggle_category(category_id);
+            return;
+        }
+        let Some(guild_id) = self.active_guild else { return };
+        let target = self
+            .hit
+            .category_rows
+            .iter()
+            .find(|(_, rect)| rect.contains(position))
+            .map(|(id, _)| *id)
+            .or_else(|| {
+                self.hit
+                    .category_rows
+                    .iter()
+                    .min_by_key(|(_, rect)| ((rect.y + rect.h / 2.0) - position.y).abs() as i64)
+                    .map(|(id, _)| *id)
+            });
+        let Some(target) = target.filter(|t| *t != category_id) else { return };
+        let mut flat: Vec<Snowflake> = self
+            .ordered_sidebar_rows(guild_id)
+            .iter()
+            .filter_map(|row| match row {
+                wcord_core::SidebarRow::Category { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if !flat.contains(&category_id) || !flat.contains(&target) {
+            return;
+        }
+        reorder_guilds(&mut flat, category_id, target);
+        let first_pos = self.config.category_order.iter().position(|id| flat.contains(id));
+        self.config.category_order.retain(|id| !flat.contains(id));
+        let at = first_pos.unwrap_or(self.config.category_order.len()).min(self.config.category_order.len());
+        for (i, id) in flat.iter().enumerate() {
+            self.config.category_order.insert(at + i, *id);
         }
         self.save_config();
         self.dirty = true;

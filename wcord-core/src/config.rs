@@ -100,6 +100,9 @@ pub struct Config {
     /// Display-only; the server-side parent is untouched.
     #[serde(default)]
     pub channel_parents: Vec<(u64, u64)>,
+    /// Manual category order (category ids) in guild sidebars.
+    #[serde(default)]
+    pub category_order: Vec<u64>,
     /// Server folders (groups) shown in the guild rail, like Discord folders.
     #[serde(default)]
     pub server_folders: Vec<ServerFolder>,
@@ -144,6 +147,7 @@ impl Default for Config {
             dm_order: Vec::new(),
             channel_order: Vec::new(),
             channel_parents: Vec::new(),
+            category_order: Vec::new(),
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),
             audio_output: None,

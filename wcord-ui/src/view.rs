@@ -2541,6 +2541,9 @@ impl WcordApp {
                             if hovered(mouse, header) {
                                 paint.rounded(header, 4.0, self.theme.background_hover);
                             }
+                            if self.dragging_category && hovered(mouse, header) {
+                                paint.bordered(header, 4.0, [0.0; 4], 2.0, self.theme.accent);
+                            }
                             paint.text_top(
                                 sidebar.x + 12.0,
                                 y + 8.0,
