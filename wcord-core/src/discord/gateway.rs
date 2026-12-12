@@ -35,7 +35,9 @@ fn is_fatal_close(code: u16) -> bool {
 }
 
 fn is_clear_session_close(code: u16) -> bool {
-    matches!(code, 4007 | 4009)
+    // 4003 (not authenticated): the session is dead or was never established;
+    // resuming it loops forever, so drop it and identify fresh.
+    matches!(code, 4003 | 4007 | 4009)
 }
 
 fn close_reason(code: u16) -> &'static str {
@@ -437,6 +439,46 @@ fn presence_payload_custom(status: &str, custom_status: &str) -> Value {
     })
 }
 
+/// Send one queued UI command on an authenticated socket. Presence,
+/// voice-state and stream commands are only valid after READY/RESUMED;
+/// sending them earlier gets the socket closed with 4003.
+fn send_command_payload(socket: &mut Socket, cmd: &GatewayCommand) {
+    match cmd {
+        GatewayCommand::Presence { status } => {
+            let _ = send_json(socket, &presence_payload(status));
+        }
+        GatewayCommand::PresenceCustom { status, custom_status } => {
+            let _ = send_json(socket, &presence_payload_custom(status, custom_status));
+        }
+        GatewayCommand::StreamCreate { guild_id, channel_id } => {
+            let d = json!({
+                "type": if guild_id.is_some() { "guild" } else { "call" },
+                "guild_id": guild_id.map(|id| id.to_string()),
+                "channel_id": channel_id.to_string(),
+                "preferred_region": null,
+                "paused": false,
+            });
+            let _ = send_json(socket, &json!({ "op": 18, "d": d }));
+        }
+        GatewayCommand::StreamDelete { stream_key } => {
+            let _ = send_json(socket, &json!({ "op": 19, "d": { "stream_key": stream_key } }));
+        }
+        GatewayCommand::StreamWatch { stream_key } => {
+            let _ = send_json(socket, &json!({ "op": 20, "d": { "stream_key": stream_key } }));
+        }
+        GatewayCommand::VoiceState { guild_id, channel_id, self_mute, self_deaf } => {
+            let d = json!({
+                "guild_id": guild_id.map(|id| id.to_string()),
+                "channel_id": channel_id.map(|id| id.to_string()),
+                "self_mute": self_mute,
+                "self_deaf": self_deaf,
+            });
+            let _ = send_json(socket, &json!({ "op": 4, "d": d }));
+        }
+        _ => {}
+    }
+}
+
 /// Runs one websocket session. `session` is a clone so that partially
 /// received data (sequence, session id) can be written back even on failure.
 fn run_socket(
@@ -484,6 +526,10 @@ fn run_socket(
 
     let mut acked = true;
     let mut next_heartbeat = Instant::now() + interval;
+    // Payloads other than Identify/Resume are only valid once the session
+    // is authenticated (READY/RESUMED); sending earlier earns a 4003 close.
+    let mut authenticated = false;
+    let mut deferred: std::collections::VecDeque<GatewayCommand> = std::collections::VecDeque::new();
 
     loop {
         // Heartbeat timing.
@@ -509,38 +555,22 @@ fn run_socket(
                     let _ = socket.close(None);
                     return Err(RunOutcome::Shutdown);
                 }
-                Ok(GatewayCommand::Presence { status }) => {
-                    session.status = status.clone();
-                    let _ = send_json(socket, &presence_payload(&status));
+                Ok(cmd @ (GatewayCommand::Presence { .. } | GatewayCommand::PresenceCustom { .. })) => {
+                    if let GatewayCommand::Presence { status } | GatewayCommand::PresenceCustom { status, .. } = &cmd {
+                        session.status = status.clone();
+                    }
+                    if authenticated {
+                        send_command_payload(socket, &cmd);
+                    } else if deferred.len() < 64 {
+                        deferred.push_back(cmd);
+                    }
                 }
-                Ok(GatewayCommand::PresenceCustom { status, custom_status }) => {
-                    session.status = status.clone();
-                    let _ = send_json(socket, &presence_payload_custom(&status, &custom_status));
-                }
-                Ok(GatewayCommand::StreamCreate { guild_id, channel_id }) => {
-                    let d = json!({
-                        "type": if guild_id.is_some() { "guild" } else { "call" },
-                        "guild_id": guild_id.map(|id| id.to_string()),
-                        "channel_id": channel_id.to_string(),
-                        "preferred_region": null,
-                        "paused": false,
-                    });
-                    let _ = send_json(socket, &json!({ "op": 18, "d": d }));
-                }
-                Ok(GatewayCommand::StreamDelete { stream_key }) => {
-                    let _ = send_json(socket, &json!({ "op": 19, "d": { "stream_key": stream_key } }));
-                }
-                Ok(GatewayCommand::StreamWatch { stream_key }) => {
-                    let _ = send_json(socket, &json!({ "op": 20, "d": { "stream_key": stream_key } }));
-                }
-                Ok(GatewayCommand::VoiceState { guild_id, channel_id, self_mute, self_deaf }) => {
-                    let d = json!({
-                        "guild_id": guild_id.map(|id| id.to_string()),
-                        "channel_id": channel_id.map(|id| id.to_string()),
-                        "self_mute": self_mute,
-                        "self_deaf": self_deaf,
-                    });
-                    let _ = send_json(socket, &json!({ "op": 4, "d": d }));
+                Ok(cmd @ (GatewayCommand::StreamCreate { .. } | GatewayCommand::StreamDelete { .. } | GatewayCommand::StreamWatch { .. } | GatewayCommand::VoiceState { .. })) => {
+                    if authenticated {
+                        send_command_payload(socket, &cmd);
+                    } else if deferred.len() < 64 {
+                        deferred.push_back(cmd);
+                    }
                 }
                 Ok(GatewayCommand::Start { token, status }) => {
                     // Token changed: drop this session and identify again.
@@ -612,8 +642,16 @@ fn run_socket(
                             session.session_id = Some(ready.session_id.clone());
                             session.resume_url = ready.resume_gateway_url.clone();
                             emit(GatewayEvent::Ready(Box::new(ready)));
+                            authenticated = true;
+                            while let Some(cmd) = deferred.pop_front() {
+                                send_command_payload(socket, &cmd);
+                            }
                         } else if name == "RESUMED" {
                             emit(GatewayEvent::Resumed);
+                            authenticated = true;
+                            while let Some(cmd) = deferred.pop_front() {
+                                send_command_payload(socket, &cmd);
+                            }
                         } else {
                             dispatch(name, payload.d, emit);
                         }
@@ -889,9 +927,15 @@ mod tests {
 
     #[test]
     fn session_clearing_close_codes() {
+        assert!(is_clear_session_close(4003));
         assert!(is_clear_session_close(4007));
         assert!(is_clear_session_close(4009));
         assert!(!is_clear_session_close(4008));
+        // And 4003 maps to a non-resumable invalid session, not a resume loop.
+        assert!(matches!(
+            close_outcome(Some(4003), None),
+            RunOutcome::InvalidSession { resumable: false }
+        ));
     }
 
     #[test]

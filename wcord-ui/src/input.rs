@@ -2888,7 +2888,9 @@ mod tests {
             let value: u64 = nonce.parse().unwrap();
             let millis = value >> 22;
             let now = crate::app::now_millis();
-            assert!(millis <= now && now - millis < 5_000, "timestamp bits sane: {millis} vs {now}");
+            // Allow a couple ms of future drift: monotonic issuance can
+            // carry the low bits into the next millisecond under load.
+            assert!(millis <= now + 2 && now.saturating_sub(millis) < 5_000, "timestamp bits sane: {millis} vs {now}");
         }
     }
 
