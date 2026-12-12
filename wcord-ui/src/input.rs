@@ -808,7 +808,22 @@ impl WcordApp {
                                 self.settings_search.clear();
                             }
                         }
-                        Key::Named(NamedKey::Enter) => self.settings_search_focus = false,
+                        Key::Named(NamedKey::Enter) => {
+                            // Jump to the first tab matching the search.
+                            for (tab, label) in [
+                                (SettingsTab::Account, "Account"),
+                                (SettingsTab::Voice, "Voice & Video"),
+                                (SettingsTab::Themes, "Appearance"),
+                                (SettingsTab::Plugins, "Plugins"),
+                            ] {
+                                if self.settings_tab_visible(tab, label) {
+                                    self.settings_tab = tab;
+                                    self.settings_scroll = 0.0;
+                                    break;
+                                }
+                            }
+                            self.settings_search_focus = false;
+                        }
                         Key::Named(NamedKey::Backspace) => self.settings_search.backspace(),
                         Key::Named(NamedKey::Delete) => self.settings_search.delete(),
                         Key::Named(NamedKey::ArrowLeft) => self.settings_search.left(),

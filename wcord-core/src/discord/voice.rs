@@ -2026,7 +2026,12 @@ mod tests {
 
     /// Full handshake against a mock voice gateway and UDP socket. With
     /// `streams` set it runs as a Go Live media connection instead of voice.
+    ///
+    /// Serialized: these spawn several timed threads and flake under
+    /// parallel test load (5-10 s deadlines expire while the runner is busy).
     fn mock_handshake(streams: Option<Value>) {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // UDP: discovery reply, then one audio packet.
         let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
         let udp_port = udp_server.local_addr().unwrap().port();
@@ -2138,7 +2143,7 @@ mod tests {
 
         // Wait for the receiving event (audio packet decrypted).
         let mut received = false;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             match events.recv_timeout(Duration::from_millis(500)) {
                 Ok(VoiceEvent::Receiving { ssrc }) => {

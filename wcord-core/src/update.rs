@@ -112,7 +112,7 @@ pub fn check_for_update(current: &str, repo: &str) -> Result<Option<UpdateInfo>,
 /// executable. Returns the destination path.
 pub fn download_update(info: &UpdateInfo, dest: &Path) -> Result<PathBuf, String> {
     let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(120)).build();
-    let mut response = agent
+    let response = agent
         .get(&info.url)
         .set("User-Agent", &format!("wcord/{VERSION}"))
         .call()
@@ -225,6 +225,75 @@ mod tests {
         if let Some(info) = &result {
             assert!(is_newer(VERSION, &info.version));
         }
+    }
+
+    /// Serve `payload` once over a throwaway HTTP server; returns the URL.
+    fn serve_once(payload: Vec<u8>) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                // Drain the request headers first so closing never RSTs
+                // with unread receive data.
+                let mut req = [0u8; 4096];
+                let _ = stream.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+                // Half-close, then wait for the client to finish/close
+                // instead of dropping into unread data (RST).
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let mut sink = [0u8; 4096];
+                loop {
+                    match stream.read(&mut sink) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+            }
+        });
+        format!("http://127.0.0.1:{port}/wcord-x86_64-linux")
+    }
+
+    fn test_info(url: String) -> UpdateInfo {
+        UpdateInfo {
+            tag: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            notes: String::new(),
+            url,
+            asset_name: ASSET_NAME.into(),
+        }
+    }
+
+    #[test]
+    fn download_writes_elf_and_rejects_bad_payloads() {
+        let dest = std::env::temp_dir().join(format!("wcord-dl-test-{}", std::process::id()));
+        // Valid-looking ELF payload over the minimum size.
+        let mut payload = b"\x7fELF".to_vec();
+        payload.resize(1_100_000, 0xAB);
+        let info = test_info(serve_once(payload.clone()));
+        let got = download_update(&info, &dest).expect("download succeeds");
+        assert_eq!(std::fs::read(&got).unwrap(), payload);
+        let _ = std::fs::remove_file(&dest);
+
+        // Too small: refused even with ELF magic.
+        let small = test_info(serve_once(b"\x7fELFtiny".to_vec()));
+        let err = download_update(&small, &dest).unwrap_err();
+        assert!(err.contains("too small"), "{err}");
+
+        // Big enough but not ELF: refused.
+        let mut junk = vec![b'J'; 1_100_000];
+        junk[0] = b'J';
+        let junk_info = test_info(serve_once(junk));
+        let err = download_update(&junk_info, &dest).unwrap_err();
+        assert!(err.contains("not an ELF"), "{err}");
     }
 
     #[test]
