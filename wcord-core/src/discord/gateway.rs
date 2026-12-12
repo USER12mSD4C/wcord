@@ -105,6 +105,7 @@ pub enum GatewayEvent {
     ReactionRemoveEmoji { channel_id: Snowflake, message_id: Snowflake, emoji: ReactionEmoji },
     TypingStart { channel_id: Snowflake, user_id: Snowflake },
     PresenceUpdate { guild_id: Option<Snowflake>, presence: Presence },
+    SoundboardSoundsUpdate { guild_id: Snowflake, sounds: Vec<SoundboardSound> },
     GuildRoleCreate { guild_id: Snowflake, role: Role },
     GuildRoleUpdate { guild_id: Snowflake, role: Role },
     GuildRoleDelete { guild_id: Snowflake, role_id: Snowflake },
@@ -666,6 +667,16 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
         "CHANNEL_CREATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelCreate(Box::new(c))),
         "CHANNEL_UPDATE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelUpdate(Box::new(c))),
         "CHANNEL_DELETE" => serde_json::from_value::<Channel>(d).map(|c| GatewayEvent::ChannelDelete(Box::new(c))),
+        "SOUNDBOARD_SOUNDS_UPDATE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let sounds = d
+                .get("soundboard_sounds")
+                .and_then(|v| serde_json::from_value::<Vec<SoundboardSound>>(v.clone()).ok());
+            if let (Some(guild_id), Some(sounds)) = (guild_id, sounds) {
+                emit(GatewayEvent::SoundboardSoundsUpdate { guild_id, sounds });
+            }
+            return;
+        }
         "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
             let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
             let role = d.get("role").cloned().and_then(|v| serde_json::from_value::<Role>(v).ok());

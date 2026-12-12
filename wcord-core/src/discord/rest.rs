@@ -67,6 +67,8 @@ pub enum RestRequest {
     BanMember { guild_id: Snowflake, user_id: Snowflake },
     /// Time out (or untimeout, with None) a guild member.
     TimeoutMember { guild_id: Snowflake, user_id: Snowflake, until: Option<String> },
+    /// Play a soundboard sound in a voice channel.
+    SendSoundboardSound { channel_id: Snowflake, sound_id: Snowflake },
     /// Set a member's guild nickname (None removes it).
     EditMemberNick { guild_id: Snowflake, user_id: Snowflake, nick: Option<String> },
     /// Full profile of a user (bio, banner, mutual servers, guild member).
@@ -208,7 +210,7 @@ impl RestRequest {
             RestRequest::FetchMessages { .. }
             | RestRequest::FetchPins { .. }
             | RestRequest::FetchActiveThreads { .. } => "GET",
-            RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } | RestRequest::SendPoll { .. } => "POST",
+            RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } | RestRequest::SendPoll { .. } | RestRequest::SendSoundboardSound { .. } => "POST",
             RestRequest::VotePoll { .. } => "PUT",
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
@@ -252,6 +254,9 @@ impl RestRequest {
             }
             RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } => {
                 format!("{api_base}/channels/{channel_id}/messages")
+            }
+            RestRequest::SendSoundboardSound { channel_id, .. } => {
+                format!("{api_base}/channels/{channel_id}/send-soundboard-sound")
             }
             RestRequest::VotePoll { channel_id, message_id, answer_id } => format!(
                 "{api_base}/channels/{channel_id}/messages/{message_id}/reactions/{answer_id}.0/@me?answer_id={answer_id}"
@@ -369,6 +374,7 @@ impl RestRequest {
             RestRequest::GetMe => "GET /users/@me".into(),
             RestRequest::FetchMessages { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
             RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
+            RestRequest::SendSoundboardSound { channel_id, .. } => format!("POST /channels/{channel_id}/send-soundboard-sound"),
             RestRequest::VotePoll { channel_id, message_id, .. } => format!("PUT /channels/{channel_id}/messages/{message_id}/reactions"),
             RestRequest::SendMessageWithFiles { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
             RestRequest::EditMessage { channel_id, .. } | RestRequest::DeleteMessage { channel_id, .. } => {
@@ -434,6 +440,9 @@ impl RestRequest {
         match self {
             RestRequest::SendMessage { content, nonce, reply_to, .. } => {
                 RequestBody::Json(send_payload(content, nonce, *reply_to))
+            }
+            RestRequest::SendSoundboardSound { sound_id, .. } => {
+                RequestBody::Json(json!({ "sound_id": sound_id.to_string() }))
             }
             RestRequest::SendPoll { content, nonce, question, answers, duration_secs, allow_multiselect, .. } => {
                 let mut payload = send_payload(content, nonce, None);
@@ -676,6 +685,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad messages payload: {e}"), retry_after: None },
             }
         }
+        RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
         RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
             .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
@@ -842,7 +852,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -1202,6 +1212,14 @@ mod tests {
                 assert_eq!(body["permission_overwrites"][0]["allow"], "2048");
                 assert!(body.get("topic").is_none());
             }
+            _ => panic!("expected a JSON body"),
+        }
+
+        let sound = RestRequest::SendSoundboardSound { channel_id: 15, sound_id: 55 };
+        assert_eq!(sound.method(), "POST");
+        assert_eq!(sound.path("https://x/api"), "https://x/api/channels/15/send-soundboard-sound");
+        match sound.body() {
+            RequestBody::Json(body) => assert_eq!(body["sound_id"], "55"),
             _ => panic!("expected a JSON body"),
         }
 

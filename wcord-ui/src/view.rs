@@ -1054,6 +1054,7 @@ impl WcordApp {
         paint.layer = 1.0;
         self.draw_toast(&mut paint, screen);
         self.draw_emoji_picker(&mut paint, screen);
+        self.draw_soundboard_picker(&mut paint, screen);
         self.draw_sticker_picker(&mut paint, screen);
         self.draw_gif_picker(&mut paint, screen);
         self.draw_add_server(&mut paint, screen);
@@ -1131,6 +1132,65 @@ impl WcordApp {
     }
 
     /// Emoji grid for reactions or composer inserts.
+    /// Soundboard picker anchored at the stage sound button.
+    fn draw_soundboard_picker(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(picker) = self.soundboard_picker.clone() else { return };
+        let sounds = self.available_sounds();
+        let row_h = 38.0;
+        let content_h = (sounds.len() as f32 * row_h).max(30.0);
+        let w = 300.0f32;
+        let h = (content_h + 44.0).clamp(90.0, (screen.h - 120.0).max(180.0).min(360.0));
+        let x = picker.anchor.x.clamp(8.0, (screen.right() - w - 8.0).max(8.0));
+        let mut y = picker.anchor.y - h - 8.0;
+        if y < 8.0 {
+            y = (picker.anchor.bottom() + 8.0).min(screen.bottom() - h - 8.0);
+        }
+        let panel = Rect::new(x, y, w, h);
+        paint.rounded(panel, 8.0, self.theme.background_tertiary);
+        paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.soundboard_panel = panel;
+        paint.text_top(panel.x + 12.0, panel.y + 10.0, "Soundboard", 13.0, self.theme.text_bright, true);
+        let list = Rect::new(panel.x + 8.0, panel.y + 36.0, panel.w - 16.0, panel.h - 44.0);
+        let max_scroll = (content_h - list.h).max(0.0);
+        let scroll = picker.scroll.clamp(0.0, max_scroll);
+        if let Some(p) = &mut self.soundboard_picker {
+            p.scroll = scroll;
+        }
+        let old_clip = paint.clip;
+        paint.clip = Some(list);
+        self.hit.soundboard_rows.clear();
+        if sounds.is_empty() {
+            paint.text_top(list.x + 4.0, list.y + 8.0, "No sounds in this server yet.", 12.0, self.theme.text_muted, false);
+        }
+        let mut ry = list.y - scroll;
+        for sound in &sounds {
+            let row = Rect::new(list.x, ry, list.w, 34.0);
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 6.0, self.theme.background_hover);
+            }
+            let mut lx = row.x + 8.0;
+            let emoji_url = sound.emoji_id.map(|id| crate::media::custom_emoji_url(id, false));
+            if let Some(url) = emoji_url {
+                let id = crate::media::url_id(&url);
+                self.media.request(id, url, 48);
+                if let Some(image) = self.media.get(id) {
+                    paint.image(id, Rect::new(lx, row.y + 5.0, 24.0, 24.0), image.width, image.height, image.rgba.clone(), [1.0; 4], 0.0);
+                    lx += 30.0;
+                }
+            }
+            if lx == row.x + 8.0 {
+                if let Some(name) = &sound.emoji_name {
+                    paint.text_top(lx, row.y + 10.0, name, 12.0, self.theme.text_normal, false);
+                    lx += text_width(name, 12.0, false) + 8.0;
+                }
+            }
+            paint.text_clipped(lx, row.y + 10.0 + 13.0 * ASCENT, &sound.name, 13.0, self.theme.text_normal, false, row.right() - lx - 8.0);
+            self.hit.soundboard_rows.push((sound.id, row));
+            ry += row_h;
+        }
+        paint.clip = old_clip;
+    }
+
     fn draw_emoji_picker(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(picker) = self.emoji_picker.clone() else { return };
         let cols = 8usize;
@@ -2455,7 +2515,7 @@ impl WcordApp {
                             .map(|a| (a, self.theme.text_muted))
                     };
                     if let Some((sub, sub_color)) = subline {
-                        paint.text_clipped(rect.x + 46.0, rect.y + 20.0, &sub, 11.0, sub_color, false, row_width - 60.0);
+                        paint.text_clipped(rect.x + 46.0, rect.y + 20.0 + 11.0 * ASCENT, &sub, 11.0, sub_color, false, row_width - 60.0);
                     }
                     if unread > 0 && !selected {
                         paint.circle(Vec2::new(rect.right() - 14.0, rect.y + 20.0), 4.0, self.theme.text_bright);
@@ -4213,12 +4273,13 @@ impl WcordApp {
         // Centered control bar: mic, screen share, then the wide
         // red hangup button standing apart, like real Discord.
         let btn_h = 40.0;
-        let group_w = 48.0 + 8.0 + 48.0 + 8.0 + 48.0 + 14.0 + 68.0;
+        let group_w = 48.0 + 8.0 + 48.0 + 8.0 + 48.0 + 8.0 + 48.0 + 14.0 + 68.0;
         let gx = panel.x + (panel.w - group_w) / 2.0;
         let mic = Rect::new(gx, controls_y, 48.0, btn_h);
         let camera = Rect::new(mic.right() + 8.0, controls_y, 48.0, btn_h);
         let share = Rect::new(camera.right() + 8.0, controls_y, 48.0, btn_h);
-        let hangup = Rect::new(share.right() + 14.0, controls_y, 68.0, btn_h);
+        let sound = Rect::new(share.right() + 8.0, controls_y, 48.0, btn_h);
+        let hangup = Rect::new(sound.right() + 14.0, controls_y, 68.0, btn_h);
         let ctrl_bg = with_alpha(self.theme.background_hover, 0.55);
         paint.rounded(mic, 8.0, if self.self_mute { self.theme.danger } else { ctrl_bg });
         if hovered(mouse, mic) && !self.self_mute {
@@ -4244,6 +4305,13 @@ impl WcordApp {
         }
         icon(paint, share, ICON_SCREEN_SHARE, 18.0, [1.0; 4]);
         self.hit.stage_screen = share;
+        let sound_open = self.soundboard_picker.is_some();
+        paint.rounded(sound, 8.0, if sound_open { with_alpha(self.theme.accent, 0.85) } else { ctrl_bg });
+        if hovered(mouse, sound) && !sound_open {
+            paint.rounded(sound, 8.0, self.theme.background_hover);
+        }
+        icon(paint, sound, ICON_MUSIC, 18.0, [1.0; 4]);
+        self.hit.stage_sound = sound;
         paint.rounded(hangup, 8.0, self.theme.danger);
         icon(paint, hangup, ICON_CALL_END, 18.0, [1.0; 4]);
         self.hit.call_hangup = hangup;
@@ -5419,7 +5487,7 @@ impl WcordApp {
                 let hint = if view.nick_focus { "Type a nickname, Enter saves" } else { "Add a nickname" };
                 paint.text_top(field.x + 10.0, field.y + 9.0, hint, 12.0, self.theme.text_muted, false);
             } else {
-                paint.text_clipped(field.x + 10.0, field.y + 9.0, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+                paint.text_clipped(field.x + 10.0, field.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
                 if view.nick_focus {
                     let before: String = shown.chars().take(view.nick.cursor).collect();
                     let cx = field.x + 10.0 + text_width(&before, 12.0, false);
@@ -5557,7 +5625,7 @@ impl WcordApp {
                 let hint = if view.note_focus { "Type a note, Enter saves" } else { "Click to add a note" };
                 paint.text_top(field.x + 10.0, field.y + 9.0, hint, 12.0, self.theme.text_muted, false);
             } else {
-                paint.text_clipped(field.x + 10.0, field.y + 9.0, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+                paint.text_clipped(field.x + 10.0, field.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
                 if view.note_focus {
                     let before: String = shown.chars().take(view.note.cursor).collect();
                     let cx = field.x + 10.0 + text_width(&before, 12.0, false);
@@ -6110,6 +6178,7 @@ const ICON_STICKER: char = '\u{e707}';
 const ICON_VIDEOCAM: char = '\u{e04b}';
 const ICON_VIDEOCAM_OFF: char = '\u{e04c}';
 const ICON_POLL: char = '\u{e801}';
+const ICON_MUSIC: char = '\u{e405}';
 const ICON_SEARCH: char = '\u{e8b6}';
 
 /// The glyph for a context menu entry.
@@ -6213,7 +6282,7 @@ mod tests {
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
             ICON_REPLY, ICON_CHECK, ICON_CLOSE, ICON_PIN, ICON_COPY, ICON_MENTION,
-            ICON_STICKER, ICON_SEARCH, ICON_VIDEOCAM, ICON_VIDEOCAM_OFF, ICON_POLL,
+            ICON_STICKER, ICON_SEARCH, ICON_VIDEOCAM, ICON_VIDEOCAM_OFF, ICON_POLL, ICON_MUSIC,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

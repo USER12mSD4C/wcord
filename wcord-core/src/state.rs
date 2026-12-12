@@ -698,6 +698,15 @@ impl ClientState {
                     if guild.icon.is_some() {
                         existing.icon = guild.icon.clone();
                     }
+                    if !guild.emojis.is_empty() {
+                        existing.emojis = guild.emojis.clone();
+                    }
+                    if !guild.stickers.is_empty() {
+                        existing.stickers = guild.stickers.clone();
+                    }
+                    if !guild.soundboard_sounds.is_empty() {
+                        existing.soundboard_sounds = guild.soundboard_sounds.clone();
+                    }
                     existing.unavailable = guild.unavailable;
                 } else {
                     self.guild_order.push(guild.id);
@@ -810,6 +819,11 @@ impl ClientState {
                     // by user scan all keys.
                     let key_guild = guild_id.unwrap_or(0);
                     self.presences.insert((key_guild, user.id), presence.clone());
+                }
+            }
+            GatewayEvent::SoundboardSoundsUpdate { guild_id, sounds } => {
+                if let Some(guild) = self.guilds.get_mut(guild_id) {
+                    guild.soundboard_sounds = sounds.clone();
                 }
             }
             GatewayEvent::GuildRoleCreate { guild_id, role } | GatewayEvent::GuildRoleUpdate { guild_id, role } => {

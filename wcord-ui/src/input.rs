@@ -182,6 +182,20 @@ impl WcordApp {
             }
             return;
         }
+        if self.soundboard_picker.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.soundboard_picker = None,
+                Key::Named(NamedKey::PageDown) => {
+                    if let Some(picker) = &mut self.soundboard_picker { picker.scroll += 160.0; }
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    if let Some(picker) = &mut self.soundboard_picker { picker.scroll = (picker.scroll - 160.0).max(0.0); }
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
         if self.emoji_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.emoji_picker = None,
@@ -1522,6 +1536,33 @@ impl WcordApp {
             self.toggle_camera();
             return;
         }
+        if self.hit.stage_sound.w > 0.0 && self.hit.stage_sound.contains(position) {
+            if self.soundboard_picker.is_some() {
+                let was_open_anchor = self.soundboard_picker.as_ref().map(|p| p.anchor);
+                if was_open_anchor == Some(self.hit.stage_sound) {
+                    self.soundboard_picker = None;
+                    self.dirty = true;
+                    return;
+                }
+            }
+            self.soundboard_picker = Some(crate::app::SoundboardPicker {
+                anchor: self.hit.stage_sound,
+                ..Default::default()
+            });
+            self.dirty = true;
+            return;
+        }
+        if self.soundboard_picker.is_some() {
+            if self.hit.soundboard_panel.contains(position) {
+                if let Some((sound_id, _)) = self.hit.soundboard_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                    self.send_soundboard(sound_id);
+                }
+                return;
+            }
+            self.soundboard_picker = None;
+            self.dirty = true;
+            // fall through: the click also acts on what is under it
+        }
         if self.hit.voice_deaf.contains(position) {
             self.toggle_deafen();
             return;
@@ -2274,6 +2315,13 @@ impl WcordApp {
     }
 
     fn on_scroll(&mut self, amount: f32) {
+        if self.soundboard_picker.is_some() && self.mouse.map(|p| self.hit.soundboard_panel.contains(p)).unwrap_or(false) {
+            if let Some(picker) = &mut self.soundboard_picker {
+                picker.scroll = (picker.scroll - amount).clamp(0.0, 100_000.0);
+            }
+            self.dirty = true;
+            return;
+        }
         if self.emoji_picker.is_some() && self.mouse.map(|p| self.hit.emoji_panel.contains(p)).unwrap_or(false) {
             if let Some(picker) = &mut self.emoji_picker {
                 picker.scroll = (picker.scroll - amount).clamp(0.0, 100_000.0);
@@ -3625,6 +3673,44 @@ mod tests {
         let c2 = counts.iter().find(|c| c.id == 2).unwrap();
         assert_eq!((c1.count, c1.me_voted), (2, false), "vote moved off answer 1");
         assert_eq!((c2.count, c2.me_voted), (2, true), "vote landed on answer 2");
+    }
+
+    #[test]
+    fn soundboard_row_click_sends_the_sound() {
+        use crate::app::{Pending, SoundboardPicker};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+                {"id": "15", "type": 2, "name": "Lounge", "guild_id": "10", "position": 1}
+            ],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "soundboard_sounds": [{"sound_id": "55", "name": "airhorn"}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        app.voice_channel = Some(15);
+        app.voice_connected = true;
+        app.soundboard_picker = Some(SoundboardPicker {
+            anchor: crate::app::Rect::new(600.0, 600.0, 48.0, 40.0),
+            ..Default::default()
+        });
+        app.draw(&mut canvas);
+        let (_, row) = app.hit.soundboard_rows.iter().find(|(id, _)| *id == 55).cloned().expect("airhorn row");
+        app.on_click(glam::Vec2::new(row.x + 10.0, row.y + 10.0));
+        assert!(app.soundboard_picker.is_none(), "picker closes after sending");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Server)),
+            "soundboard request queued"
+        );
     }
 
     #[test]

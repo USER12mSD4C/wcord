@@ -270,6 +270,8 @@ pub struct Guild {
     #[serde(default)]
     pub emojis: Vec<GuildEmoji>,
     #[serde(default)]
+    pub soundboard_sounds: Vec<SoundboardSound>,
+    #[serde(default)]
     pub unavailable: bool,
 }
 
@@ -790,6 +792,21 @@ pub struct GuildEmoji {
     #[serde(default)]
     pub animated: bool,
     /// False when locked behind a boost level or role (None = available).
+    #[serde(default)]
+    pub available: Option<bool>,
+}
+
+/// One soundboard sound of a guild.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SoundboardSound {
+    #[serde(with = "snowflake", rename = "sound_id")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, with = "snowflake::option")]
+    pub emoji_id: Option<Snowflake>,
+    #[serde(default)]
+    pub emoji_name: Option<String>,
     #[serde(default)]
     pub available: Option<bool>,
 }

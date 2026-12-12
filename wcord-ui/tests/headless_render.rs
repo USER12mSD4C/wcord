@@ -1516,6 +1516,44 @@ fn poll_card_draws_question_answers_and_vote_rows() {
 }
 
 #[test]
+fn soundboard_picker_lists_sounds_and_sends_the_pick() {
+    use wcord_core::discord::gateway::GatewayEvent;
+    use wcord_core::discord::model::Guild;
+    use wcord_ui::app::SoundboardPicker;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10",
+        "name": "Test Guild",
+        "channels": [{"id": "15", "type": 2, "name": "Lounge", "guild_id": "10"}],
+        "members": [],
+        "soundboard_sounds": [
+            {"sound_id": "55", "name": "airhorn", "emoji_name": "📣"},
+            {"sound_id": "56", "name": "sad trombone", "available": false}
+        ],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.active_guild = Some(10);
+    app.active_channel = Some(15);
+    app.voice_channel = Some(15);
+    app.voice_connected = true;
+    app.soundboard_picker = Some(SoundboardPicker {
+        anchor: wcord_ui::app::Rect::new(600.0, 600.0, 48.0, 40.0),
+        ..Default::default()
+    });
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("airhorn"), "{text}");
+    assert!(!text.contains("sad trombone"), "unavailable sound hidden: {text}");
+    assert!(app.hit.soundboard_rows.iter().any(|(id, _)| *id == 55));
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

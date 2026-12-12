@@ -337,6 +337,13 @@ pub struct StickerPicker {
     pub anchor: Rect,
 }
 
+/// Soundboard picker shown from the call stage.
+#[derive(Debug, Clone, Default)]
+pub struct SoundboardPicker {
+    pub anchor: Rect,
+    pub scroll: f32,
+}
+
 /// Emoji offered by the picker (unicode, rendered as Twemoji images).
 pub const QUICK_EMOJI: &[&str] = &[
     "😀", "😂", "🤣", "😊", "😍", "🤔", "😎", "😭", "😡", "👍", "👎", "❤️", "🔥", "✨", "🎉", "💯",
@@ -419,7 +426,7 @@ pub enum FriendAction {
     Unblock,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -538,6 +545,10 @@ pub struct Hitboxes {
     pub stage_mute: Rect,
     pub stage_screen: Rect,
     pub stage_camera: Rect,
+    pub stage_sound: Rect,
+    /// Soundboard picker panel and rows: (sound_id, rect).
+    pub soundboard_panel: Rect,
+    pub soundboard_rows: Vec<(Snowflake, Rect)>,
     /// "Join voice" button shown when viewing a voice channel we are
     /// not connected to.
     pub voice_join: Rect,
@@ -654,6 +665,7 @@ pub struct WcordApp {
     pub viewer: Option<ViewerImage>,
     pub emoji_picker: Option<EmojiPicker>,
     pub sticker_picker: Option<StickerPicker>,
+    pub soundboard_picker: Option<SoundboardPicker>,
     pub gif_picker: Option<GifPicker>,
     /// Add-server dialog (invite join or server discovery).
     pub add_server: Option<AddServer>,
@@ -864,6 +876,7 @@ impl WcordApp {
             viewer: None,
             emoji_picker: None,
             sticker_picker: None,
+            soundboard_picker: None,
             gif_picker: None,
             add_server: None,
             voice_channel: None,
@@ -2831,6 +2844,33 @@ impl WcordApp {
         stickers
     }
 
+    /// Soundboard sounds of the guild we are connected in, by name.
+    pub fn available_sounds(&self) -> Vec<wcord_core::discord::model::SoundboardSound> {
+        let guild_id = self
+            .voice_channel
+            .and_then(|id| self.state.channel(id))
+            .and_then(|c| c.guild_id)
+            .or(self.active_guild);
+        let mut sounds = guild_id
+            .and_then(|id| self.state.guilds.get(&id))
+            .map(|guild| guild.soundboard_sounds.clone())
+            .unwrap_or_default();
+        sounds.retain(|s| s.available != Some(false));
+        sounds.sort_by(|a, b| a.name.cmp(&b.name));
+        sounds
+    }
+
+    /// Play a soundboard sound in the current voice channel.
+    pub fn send_soundboard(&mut self, sound_id: Snowflake) {
+        let Some(channel_id) = self.voice_channel else { return };
+        self.soundboard_picker = None;
+        self.request(
+            Pending::Server,
+            RestRequest::SendSoundboardSound { channel_id, sound_id },
+        );
+        self.dirty = true;
+    }
+
     /// Custom emojis of the active guild that we may use, by name.
     pub fn available_emojis(&self) -> Vec<wcord_core::discord::model::GuildEmoji> {
         let mut emojis = self
@@ -3757,6 +3797,7 @@ impl WcordApp {
         self.voice_server = None;
         self.voice_started = false;
         self.voice_connected = false;
+        self.soundboard_picker = None;
         self.network.voice_disconnect();
         self.dirty = true;
     }
@@ -3999,6 +4040,7 @@ impl WcordApp {
                 self.voice_connected = false;
                 self.screen_sharing = false;
                 self.camera_on = false;
+                self.soundboard_picker = None;
                 self.clear_local_preview();
                 self.voice_channel = None;
                 self.voice_guild = None;
@@ -4011,6 +4053,7 @@ impl WcordApp {
                 self.voice_connected = false;
                 self.screen_sharing = false;
                 self.camera_on = false;
+                self.soundboard_picker = None;
                 self.clear_local_preview();
                 self.voice_channel = None;
                 self.voice_guild = None;
