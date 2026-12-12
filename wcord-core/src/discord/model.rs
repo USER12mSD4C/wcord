@@ -854,6 +854,8 @@ pub struct Message {
     pub mentions: Vec<User>,
     #[serde(default)]
     pub message_reference: Option<MessageReference>,
+    #[serde(default)]
+    pub poll: Option<Poll>,
     /// Local-only flag for optimistic messages that have not been confirmed.
     #[serde(skip)]
     pub pending: bool,
@@ -868,6 +870,63 @@ impl Message {
     }
 }
 
+/// A poll attached to a message.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Poll {
+    #[serde(default)]
+    pub question: PollQuestion,
+    #[serde(default)]
+    pub answers: Vec<PollAnswer>,
+    #[serde(default)]
+    pub expiry: Option<String>,
+    #[serde(default)]
+    pub allow_multiselect: bool,
+    #[serde(default)]
+    pub layout_type: u32,
+    #[serde(default)]
+    pub results: Option<PollResults>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PollQuestion {
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PollAnswer {
+    #[serde(default)]
+    pub answer_id: i32,
+    #[serde(default)]
+    pub poll_media: PollMedia,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PollMedia {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub emoji: Option<ReactionEmoji>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PollResults {
+    #[serde(default)]
+    pub is_finalized: bool,
+    #[serde(default)]
+    pub answer_counts: Vec<PollAnswerCount>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PollAnswerCount {
+    #[serde(default)]
+    pub id: i32,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub me_voted: bool,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MessageUpdate {
     #[serde(with = "snowflake")]
@@ -880,6 +939,8 @@ pub struct MessageUpdate {
     pub embeds: Option<Vec<Embed>>,
     #[serde(default)]
     pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub poll: Option<Poll>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -1479,6 +1479,43 @@ fn emoji_picker_lists_custom_guild_emoji_and_search_filters() {
 }
 
 #[test]
+fn poll_card_draws_question_answers_and_vote_rows() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:52:20.123000+00:00",
+        "poll": {
+            "question": {"text": "Best editor?"},
+            "answers": [
+                {"answer_id": 1, "poll_media": {"text": "wcord"}},
+                {"answer_id": 2, "poll_media": {"text": "something else"}}
+            ],
+            "expiry": "2999-01-01T00:00:00.000000+00:00",
+            "allow_multiselect": false,
+            "layout_type": 1,
+            "results": {"is_finalized": false, "answer_counts": [{"id": 1, "count": 3, "me_voted": true}, {"id": 2, "count": 1, "me_voted": false}]}
+        }
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Best editor?"), "{text}");
+    assert!(text.contains("wcord"), "{text}");
+    assert!(text.contains("something else"), "{text}");
+    assert!(text.contains("75%"), "{text}");
+    assert!(text.contains("4 votes"), "{text}");
+    assert_eq!(app.hit.poll_answers.len(), 2, "both answers clickable");
+}
+
+#[test]
 fn replies_render_their_own_content_and_a_preview() {
     let mut app = test_app();
     app.screen = Screen::Main;

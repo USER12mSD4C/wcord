@@ -23,6 +23,10 @@ pub enum RestRequest {
     PinMessage { channel_id: Snowflake, message_id: Snowflake },
     UnpinMessage { channel_id: Snowflake, message_id: Snowflake },
     SendMessage { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake> },
+    /// Send a poll message (question + plain-text answers).
+    SendPoll { channel_id: Snowflake, content: String, nonce: String, question: String, answers: Vec<String>, duration_secs: u32, allow_multiselect: bool },
+    /// Vote on one poll answer (answer_id is the 0-based answer index).
+    VotePoll { channel_id: Snowflake, message_id: Snowflake, answer_id: i32 },
     SendMessageWithFiles { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, files: Vec<std::path::PathBuf> },
     EditMessage { channel_id: Snowflake, message_id: Snowflake, content: String },
     DeleteMessage { channel_id: Snowflake, message_id: Snowflake },
@@ -204,7 +208,8 @@ impl RestRequest {
             RestRequest::FetchMessages { .. }
             | RestRequest::FetchPins { .. }
             | RestRequest::FetchActiveThreads { .. } => "GET",
-            RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } => "POST",
+            RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } | RestRequest::SendPoll { .. } => "POST",
+            RestRequest::VotePoll { .. } => "PUT",
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
@@ -245,7 +250,12 @@ impl RestRequest {
                 }
                 path
             }
-            RestRequest::SendMessage { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
+            RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } => {
+                format!("{api_base}/channels/{channel_id}/messages")
+            }
+            RestRequest::VotePoll { channel_id, message_id, answer_id } => format!(
+                "{api_base}/channels/{channel_id}/messages/{message_id}/reactions/{answer_id}.0/@me?answer_id={answer_id}"
+            ),
             RestRequest::SendMessageWithFiles { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
             RestRequest::EditMessage { channel_id, message_id, .. } => {
                 format!("{api_base}/channels/{channel_id}/messages/{message_id}")
@@ -358,7 +368,8 @@ impl RestRequest {
         match self {
             RestRequest::GetMe => "GET /users/@me".into(),
             RestRequest::FetchMessages { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
-            RestRequest::SendMessage { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
+            RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
+            RestRequest::VotePoll { channel_id, message_id, .. } => format!("PUT /channels/{channel_id}/messages/{message_id}/reactions"),
             RestRequest::SendMessageWithFiles { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
             RestRequest::EditMessage { channel_id, .. } | RestRequest::DeleteMessage { channel_id, .. } => {
                 format!("{} /channels/{channel_id}/messages", self.method())
@@ -423,6 +434,22 @@ impl RestRequest {
         match self {
             RestRequest::SendMessage { content, nonce, reply_to, .. } => {
                 RequestBody::Json(send_payload(content, nonce, *reply_to))
+            }
+            RestRequest::SendPoll { content, nonce, question, answers, duration_secs, allow_multiselect, .. } => {
+                let mut payload = send_payload(content, nonce, None);
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert(
+                        "poll".into(),
+                        json!({
+                            "question": { "text": question },
+                            "answers": answers.iter().map(|a| json!({ "poll_media": { "text": a } })).collect::<Vec<_>>(),
+                            "duration": duration_secs,
+                            "allow_multiselect": allow_multiselect,
+                            "layout_type": 1,
+                        }),
+                    );
+                }
+                RequestBody::Json(payload)
             }
             RestRequest::SendMessageWithFiles { content, nonce, reply_to, files, .. } => {
                 RequestBody::Multipart {
@@ -652,7 +679,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
             .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
-        RestRequest::SendMessage { channel_id, nonce, .. } | RestRequest::SendMessageWithFiles { channel_id, nonce, .. } => {
+        RestRequest::SendMessage { channel_id, nonce, .. } | RestRequest::SendMessageWithFiles { channel_id, nonce, .. } | RestRequest::SendPoll { channel_id, nonce, .. } => {
             serde_json::from_value::<Message>(value)
                 .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: nonce.clone(), message })
                 .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None })
@@ -716,7 +743,8 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         | RestRequest::KickMember { .. }
         | RestRequest::BanMember { .. }
         | RestRequest::TimeoutMember { .. }
-        | RestRequest::EditMemberNick { .. } => RestOutcome::Done,
+        | RestRequest::EditMemberNick { .. }
+        | RestRequest::VotePoll { .. } => RestOutcome::Done,
         RestRequest::FetchRelationships => match serde_json::from_value::<Vec<Relationship>>(value) {
             Ok(relationships) => RestOutcome::Relationships(relationships),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad relationships payload: {e}"), retry_after: None },
@@ -814,7 +842,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,

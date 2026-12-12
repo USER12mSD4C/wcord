@@ -761,6 +761,9 @@ impl ClientState {
                         if let Some(embeds) = &update.embeds {
                             message.embeds = embeds.clone();
                         }
+                        if let Some(poll) = &update.poll {
+                            message.poll = Some(poll.clone());
+                        }
                         if update.edited_timestamp.is_some() {
                             message.edited_timestamp = update.edited_timestamp.clone();
                         }

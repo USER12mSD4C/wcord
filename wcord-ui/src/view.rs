@@ -329,6 +329,16 @@ struct AttachmentPlan {
 }
 
 #[derive(Clone)]
+struct PollPlan {
+    question_lines: Vec<String>,
+    answers: Vec<(i32, String, Option<String>, u32, bool)>,
+    has_results: bool,
+    ended: bool,
+    total_votes: u32,
+    allow_multiselect: bool,
+}
+
+#[derive(Clone)]
 struct EmbedFieldPlan {
     name: String,
     lines: Vec<String>,
@@ -389,6 +399,7 @@ pub struct MsgPlan {
     self_mentions: Vec<String>,
     /// Pretty date label when this message starts a new day.
     date_label: Option<String>,
+    poll: Option<PollPlan>,
     height: f32,
     y: f32,
 }
@@ -761,6 +772,47 @@ impl WcordApp {
         for embed in &embeds {
             height += embed_card_height(embed);
         }
+        let poll = message.poll.as_ref().map(|poll| {
+            let card_text_w = (width.min(420.0) - 24.0).max(60.0);
+            let mut question_lines = wrap_text(&display_text(&poll.question.text), card_text_w, 15.0, true);
+            question_lines.truncate(2);
+            let counts: std::collections::HashMap<i32, (u32, bool)> = poll
+                .results
+                .as_ref()
+                .map(|r| r.answer_counts.iter().map(|c| (c.id, (c.count, c.me_voted))).collect())
+                .unwrap_or_default();
+            let total_votes: u32 = counts.values().map(|(c, _)| *c).sum();
+            let ended = poll.results.as_ref().map(|r| r.is_finalized).unwrap_or(false)
+                || poll
+                    .expiry
+                    .as_deref()
+                    .map(|e| e < crate::widgets::now_iso().as_str())
+                    .unwrap_or(false);
+            PollPlan {
+                question_lines,
+                answers: poll
+                    .answers
+                    .iter()
+                    .map(|a| {
+                        let (count, voted) = counts.get(&a.answer_id).copied().unwrap_or((0, false));
+                        (
+                            a.answer_id,
+                            display_text(a.poll_media.text.as_deref().unwrap_or("")),
+                            a.poll_media.emoji.as_ref().and_then(crate::media::emoji_url),
+                            count,
+                            voted,
+                        )
+                    })
+                    .collect(),
+                has_results: poll.results.is_some(),
+                ended,
+                total_votes,
+                allow_multiselect: poll.allow_multiselect,
+            }
+        });
+        if let Some(poll_plan) = &poll {
+            height += poll_card_height(poll_plan);
+        }
         if !compact {
             height = height.max(46.0);
         }
@@ -802,6 +854,7 @@ impl WcordApp {
             mentions,
             self_mentions,
             date_label: if date_changed { Some(pretty_date(&date)) } else { None },
+            poll,
             height,
             y: 0.0,
         }
@@ -2775,11 +2828,12 @@ impl WcordApp {
         // With no call bar, the messages panel still clears the header
         // panel by one frame gap.
         let messages_top = chat.y + HEADER_H + call_h + if call_h == 0.0 { FRAME_GAP } else { 0.0 };
+        let poll_panel_h = if self.poll_compose { 280.0 } else { 0.0 };
         let messages = Rect::new(
             chat.x,
             messages_top,
             chat.w,
-            composer.y - FRAME_GAP - typing_h - messages_top,
+            composer.y - FRAME_GAP - typing_h - poll_panel_h - messages_top,
         );
         self.hit.messages_area = messages;
         self.hit.composer = composer;
@@ -2788,6 +2842,10 @@ impl WcordApp {
         self.draw_voice_video(paint, messages);
         self.draw_composer(paint, composer, inner_width, banners);
         self.draw_mentions(paint, composer);
+        if self.poll_compose {
+            let panel = Rect::new(chat.x + 16.0, composer.y - FRAME_GAP - poll_panel_h, chat.w - 32.0, poll_panel_h);
+            self.draw_poll_compose(paint, panel);
+        }
         if !typing.is_empty() {
             let dots = ".".repeat(((now_millis() / 500) % 4) as usize);
             let names = typing.join(", ");
@@ -3840,6 +3898,55 @@ impl WcordApp {
         }
     }
 
+    /// Poll creation panel above the composer: question, up to four
+    /// answers, and the multiple-choice toggle.
+    fn draw_poll_compose(&mut self, paint: &mut Paint, panel: Rect) {
+        paint.rounded(panel, 8.0, self.theme.background_secondary);
+        paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        paint.text_top(panel.x + 12.0, panel.y + 10.0, "Create a poll", 13.0, self.theme.text_bright, true);
+        paint.text_top(panel.right() - 190.0, panel.y + 12.0, "Enter: next / send • Esc: cancel", 10.0, self.theme.text_muted, false);
+
+        let field = |paint: &mut Paint, rect: Rect, value: &str, cursor: usize, focused: bool, placeholder: &str| {
+            paint.rounded(rect, 6.0, self.theme.background_input);
+            paint.bordered(rect, 6.0, [0.0; 4], 1.0, if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.8) });
+            let shown = display_text(value);
+            if shown.is_empty() {
+                paint.text_top(rect.x + 10.0, rect.y + 10.0, placeholder, 12.0, self.theme.text_muted, false);
+            } else {
+                paint.text_clipped(rect.x + 10.0, rect.y + 10.0, &shown, 12.0, self.theme.text_normal, false, rect.w - 20.0);
+                if focused {
+                    let before: String = shown.chars().take(cursor).collect();
+                    let cx = rect.x + 10.0 + text_width(&before, 12.0, false);
+                    paint.rounded(Rect::new(cx, rect.y + 9.0, 2.0, 18.0), 1.0, self.theme.accent);
+                }
+            }
+        };
+
+        let mut y = panel.y + 34.0;
+        let qrect = Rect::new(panel.x + 12.0, y, panel.w - 24.0, 34.0);
+        field(paint, qrect, &self.poll_question.text, self.poll_question.cursor, self.poll_focus == 1, "Question");
+        self.hit.poll_question_field = qrect;
+        y += 40.0;
+        self.hit.poll_answer_fields.clear();
+        for i in 0..4 {
+            let arect = Rect::new(panel.x + 12.0, y, panel.w - 24.0, 34.0);
+            let placeholder = if i < 2 { format!("Answer {} (required)", i + 1) } else { format!("Answer {} (optional)", i + 1) };
+            let input = &self.poll_answers[i];
+            field(paint, arect, &input.text, input.cursor, self.poll_focus == (i as u8 + 2), &placeholder);
+            self.hit.poll_answer_fields.push(arect);
+            y += 40.0;
+        }
+        let multi_row = Rect::new(panel.x + 12.0, y + 2.0, 280.0, 24.0);
+        let mbox = Rect::new(multi_row.x, multi_row.y + 3.0, 18.0, 18.0);
+        paint.rounded(mbox, 4.0, if self.poll_multiselect { self.theme.accent } else { self.theme.background_tertiary });
+        paint.bordered(mbox, 4.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        if self.poll_multiselect {
+            icon(paint, mbox, ICON_CHECK, 12.0, [1.0; 4]);
+        }
+        paint.text_top(mbox.right() + 8.0, multi_row.y + 5.0, "Allow multiple answers", 12.0, self.theme.text_normal, false);
+        self.hit.poll_multi_toggle = multi_row;
+    }
+
     /// Full-height voice channel view: the stage fills the chat column
     /// while connected; otherwise a join invitation.
     fn draw_voice_view(&mut self, paint: &mut Paint, chat: Rect) {
@@ -4538,6 +4645,79 @@ impl WcordApp {
                 }
                 line_y += card.h + 4.0;
             }
+            if let Some(poll) = &plan.poll {
+                let card = Rect::new(text_x, line_y, width.min(420.0), poll_card_height(poll));
+                if line_y >= area.y && card.bottom() <= area.bottom() {
+                    paint.rounded(card, 8.0, with_alpha(self.theme.background_secondary, 0.92));
+                    paint.bordered(card, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                    let mut py = card.y + 10.0;
+                    for qline in &poll.question_lines {
+                        paint.text_top(card.x + 12.0, py + 2.0, qline, 15.0, self.theme.text_bright, true);
+                        py += 19.0;
+                    }
+                    py += 4.0;
+                    for (answer_id, label, emoji_url, count, voted) in &poll.answers {
+                        let row = Rect::new(card.x + 10.0, py, card.w - 20.0, 30.0);
+                        let clickable = !poll.ended;
+                        if clickable && hovered(mouse, row) {
+                            paint.rounded(row, 6.0, self.theme.background_hover);
+                        }
+                        if poll.has_results && poll.total_votes > 0 {
+                            let frac = *count as f32 / poll.total_votes as f32;
+                            if frac > 0.0 {
+                                paint.rounded(Rect::new(row.x, row.y, row.w * frac, row.h), 6.0, with_alpha(self.theme.accent, 0.28));
+                            }
+                        }
+                        // Radio (single) or checkbox (multi) marker.
+                        let marker = Vec2::new(row.x + 12.0, row.y + 15.0);
+                        if poll.allow_multiselect {
+                            let mrect = Rect::new(marker.x - 7.0, marker.y - 7.0, 14.0, 14.0);
+                            paint.rounded(mrect, 3.0, if *voted { self.theme.accent } else { self.theme.background_tertiary });
+                            paint.bordered(mrect, 3.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                            if *voted {
+                                icon(paint, mrect, ICON_CHECK, 11.0, [1.0; 4]);
+                            }
+                        } else if *voted {
+                            paint.circle(marker, 7.0, self.theme.accent);
+                            paint.circle(marker, 3.0, [1.0; 4]);
+                        } else {
+                            paint.circle(marker, 7.0, self.theme.background_tertiary);
+                            paint.bordered(Rect::new(marker.x - 7.0, marker.y - 7.0, 14.0, 14.0), 7.0, [0.0; 4], 1.5, with_alpha(self.theme.border, 0.9));
+                        }
+                        let mut lx = row.x + 26.0;
+                        if let Some(url) = emoji_url {
+                            let id = crate::media::url_id(url);
+                            self.media.request(id, url.clone(), 36);
+                            if let Some(image) = self.media.get(id) {
+                                paint.image(id, Rect::new(lx, row.y + 6.0, 18.0, 18.0), image.width, image.height, image.rgba.clone(), [1.0; 4], 0.0);
+                            }
+                            lx += 22.0;
+                        }
+                        if !label.is_empty() {
+                            paint.text_clipped(lx, row.y + 8.0, label, 13.0, self.theme.text_normal, false, row.right() - lx - 52.0);
+                        }
+                        if poll.has_results {
+                            let pct = if poll.total_votes > 0 {
+                                (*count as f32 * 100.0 / poll.total_votes as f32).round() as u32
+                            } else {
+                                0
+                            };
+                            paint.text_top(row.right() - 44.0, row.y + 8.0, &format!("{pct}%"), 12.0, self.theme.text_muted, true);
+                        }
+                        if clickable {
+                            self.hit.poll_answers.push((channel_id, plan.id, *answer_id, row));
+                        }
+                        py += 36.0;
+                    }
+                    let footer = if poll.ended {
+                        format!("Poll ended • {} votes", poll.total_votes)
+                    } else {
+                        format!("{} votes", poll.total_votes)
+                    };
+                    paint.text_top(card.x + 12.0, py + 4.0, &footer, 10.0, self.theme.text_muted, false);
+                }
+                line_y += card.h + 4.0;
+            }
             for row in &plan.reaction_rows {
                 let mut x = text_x;
                 for reaction in row {
@@ -4933,6 +5113,12 @@ impl WcordApp {
         }
         icon(paint, gif_button, ICON_GIF, 16.0, self.theme.text_muted);
         self.hit.composer_gif = gif_button;
+        let poll_button = Rect::new(composer.right() - 172.0, composer.bottom() - 26.0, 28.0, 20.0);
+        if hovered(self.mouse, poll_button) {
+            paint.rounded(poll_button, 5.0, self.theme.background_hover);
+        }
+        icon(paint, poll_button, ICON_POLL, 16.0, if self.poll_compose { self.theme.accent } else { self.theme.text_muted });
+        self.hit.composer_poll = poll_button;
         let file_button = Rect::new(composer.right() - 104.0, composer.bottom() - 26.0, 28.0, 20.0);
         if hovered(self.mouse, file_button) {
             paint.rounded(file_button, 5.0, self.theme.background_hover);
@@ -5923,6 +6109,7 @@ const ICON_PIN: char = '\u{f10d}';
 const ICON_STICKER: char = '\u{e707}';
 const ICON_VIDEOCAM: char = '\u{e04b}';
 const ICON_VIDEOCAM_OFF: char = '\u{e04c}';
+const ICON_POLL: char = '\u{e801}';
 const ICON_SEARCH: char = '\u{e8b6}';
 
 /// The glyph for a context menu entry.
@@ -5952,6 +6139,10 @@ fn icon(paint: &mut Paint, area: Rect, glyph: char, size: f32, color: Color) {
     let width = text_width(&text, size, false);
     let baseline = icon_baseline(area.y + area.h / 2.0, glyph, size, false);
     paint.text(area.x + (area.w - width) / 2.0, baseline, &text, size, color, false);
+}
+
+fn poll_card_height(poll: &PollPlan) -> f32 {
+    14.0 + poll.question_lines.len() as f32 * 19.0 + poll.answers.len() as f32 * 36.0 + 26.0 + 4.0
 }
 
 fn embed_field_height(field: &EmbedFieldPlan) -> f32 {
@@ -6022,7 +6213,7 @@ mod tests {
             ICON_EMOJI, ICON_GIF, ICON_ATTACH, ICON_EDIT, ICON_DELETE, ICON_PLAY, ICON_STOP,
             ICON_REACT, ICON_FORUM, ICON_ADD, ICON_CALL, ICON_CALL_END, ICON_VOLUME,
             ICON_REPLY, ICON_CHECK, ICON_CLOSE, ICON_PIN, ICON_COPY, ICON_MENTION,
-            ICON_STICKER, ICON_SEARCH, ICON_VIDEOCAM, ICON_VIDEOCAM_OFF,
+            ICON_STICKER, ICON_SEARCH, ICON_VIDEOCAM, ICON_VIDEOCAM_OFF, ICON_POLL,
         ] {
             assert!(
                 atlas.glyphs.contains(glyph, FontType::SansSerif),

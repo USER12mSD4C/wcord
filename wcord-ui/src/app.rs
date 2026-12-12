@@ -574,6 +574,13 @@ pub struct Hitboxes {
     pub link_buttons: Vec<(String, Rect)>,
     /// Clickable reply previews: jump to the referenced message.
     pub reply_jumps: Vec<(Snowflake, Snowflake, Rect)>,
+    /// Composer poll button and the poll editor fields.
+    pub composer_poll: Rect,
+    pub poll_question_field: Rect,
+    pub poll_answer_fields: Vec<Rect>,
+    pub poll_multi_toggle: Rect,
+    /// Clickable poll answer rows: (channel, message, answer_id, rect).
+    pub poll_answers: Vec<(Snowflake, Snowflake, i32, Rect)>,
     /// Forum view controls.
     pub forum_create_button: Rect,
     pub forum_title_field: Rect,
@@ -699,6 +706,13 @@ pub struct WcordApp {
     pub status_menu: bool,
     pub status_custom_focus: bool,
     pub status_custom_input: TextInput,
+    /// Poll creation mode: question + up to four answers above the composer.
+    pub poll_compose: bool,
+    pub poll_question: TextInput,
+    pub poll_answers: Vec<TextInput>,
+    /// 0 none, 1 question, 2..5 answers[0..4].
+    pub poll_focus: u8,
+    pub poll_multiselect: bool,
     /// Per-channel slowmode deadline after our last sent message.
     pub slowmode_until: std::collections::HashMap<Snowflake, Instant>,
     /// Per channel: (last-read message when the channel was opened,
@@ -884,6 +898,11 @@ impl WcordApp {
             status_menu: false,
             status_custom_focus: false,
             status_custom_input: TextInput::default(),
+            poll_compose: false,
+            poll_question: TextInput::default(),
+            poll_answers: (0..4).map(|_| TextInput::default()).collect(),
+            poll_focus: 0,
+            poll_multiselect: false,
             slowmode_until: std::collections::HashMap::new(),
             unread_anchor: std::collections::HashMap::new(),
             mention_open: false,
@@ -2129,6 +2148,86 @@ impl WcordApp {
         }
     }
 
+    /// Toggle the poll composer (question + answers above the box).
+    pub fn toggle_poll_compose(&mut self) {
+        self.poll_compose = !self.poll_compose;
+        if self.poll_compose {
+            self.forum_create = false;
+            self.forum_title_focus = false;
+            self.poll_focus = 1;
+            self.composer_focused = false;
+        } else {
+            self.poll_focus = 0;
+        }
+        self.dirty = true;
+    }
+
+    /// Vote on a poll answer (optimistic local tally; the gateway's
+    /// MESSAGE_UPDATE confirms). Single-choice polls move the vote.
+    pub fn vote_poll(&mut self, channel_id: Snowflake, message_id: Snowflake, answer_id: i32) {
+        use wcord_core::discord::model::{PollAnswerCount, PollResults};
+        let Some(message) = self
+            .state
+            .messages
+            .get_mut(&channel_id)
+            .and_then(|queue| queue.iter_mut().find(|m| m.id == message_id))
+        else {
+            return;
+        };
+        let Some(poll) = &mut message.poll else { return };
+        if poll.results.as_ref().map(|r| r.is_finalized).unwrap_or(false) {
+            return;
+        }
+        if let Some(expiry) = &poll.expiry {
+            if expiry.as_str() < crate::widgets::now_iso().as_str() {
+                return;
+            }
+        }
+        if !poll.answers.iter().any(|a| a.answer_id == answer_id) {
+            return;
+        }
+        let multi = poll.allow_multiselect;
+        let results = poll.results.get_or_insert_with(|| PollResults {
+            is_finalized: false,
+            answer_counts: poll
+                .answers
+                .iter()
+                .map(|a| PollAnswerCount { id: a.answer_id, count: 0, me_voted: false })
+                .collect(),
+        });
+        if !results.answer_counts.iter().any(|c| c.id == answer_id) {
+            results.answer_counts.push(PollAnswerCount { id: answer_id, count: 0, me_voted: false });
+        }
+        if multi {
+            let entry = results.answer_counts.iter_mut().find(|c| c.id == answer_id).unwrap();
+            if entry.me_voted {
+                entry.me_voted = false;
+                entry.count = entry.count.saturating_sub(1);
+            } else {
+                entry.me_voted = true;
+                entry.count += 1;
+            }
+        } else {
+            for entry in results.answer_counts.iter_mut() {
+                if entry.id == answer_id {
+                    if !entry.me_voted {
+                        entry.me_voted = true;
+                        entry.count += 1;
+                    }
+                } else if entry.me_voted {
+                    entry.me_voted = false;
+                    entry.count = entry.count.saturating_sub(1);
+                }
+            }
+        }
+        drop(message);
+        self.request(
+            Pending::Server,
+            RestRequest::VotePoll { channel_id, message_id, answer_id },
+        );
+        self.dirty = true;
+    }
+
     pub fn send_composer(&mut self) {
         let Some(channel_id) = self.active_channel else { return };
         // In a forum's create-post mode, Enter publishes the post
@@ -2151,6 +2250,95 @@ impl WcordApp {
             self.forum_title.clear();
             self.forum_create = false;
             self.forum_title_focus = false;
+            self.dirty = true;
+            return;
+        }
+        if self.poll_compose {
+            use wcord_core::discord::model::{Poll, PollAnswer, PollMedia, PollQuestion};
+            if let Some(remaining) = self.slowmode_remaining(channel_id) {
+                self.toast_text(format!("Slow down - try again in {}s", remaining.as_secs().max(1)));
+                return;
+            }
+            if !self.attachments.is_empty() {
+                self.toast_text("polls cannot have attachments");
+                return;
+            }
+            let question = self.poll_question.text.trim().to_string();
+            let answers: Vec<String> = self
+                .poll_answers
+                .iter()
+                .map(|a| a.text.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
+            if question.is_empty() || answers.len() < 2 {
+                self.toast_text("add a question and at least two answers");
+                return;
+            }
+            let content = self.composer.text.trim().to_string();
+            let nonce = format!("{}-{}", now_millis(), self.next_request_id);
+            let local_id = u64::MAX - self.next_request_id;
+            self.next_request_id += 1;
+            let allow_multiselect = self.poll_multiselect;
+            let poll = Poll {
+                question: PollQuestion { text: question.clone() },
+                answers: answers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, text)| PollAnswer {
+                        answer_id: i as i32 + 1,
+                        poll_media: PollMedia { text: Some(text.clone()), emoji: None },
+                    })
+                    .collect(),
+                expiry: Some(crate::widgets::iso_after_secs(86_400)),
+                allow_multiselect,
+                layout_type: 1,
+                results: None,
+            };
+            let message = Message {
+                id: local_id,
+                channel_id,
+                author: self.state.me.clone().unwrap_or_default(),
+                content: content.clone(),
+                timestamp: now_iso(),
+                nonce: Some(serde_json::Value::String(nonce.clone())),
+                pending: true,
+                poll: Some(poll),
+                ..Message::default()
+            };
+            self.state.add_local_message(message);
+            self.request(
+                Pending::Send {
+                    channel_id,
+                    nonce: nonce.clone(),
+                    local_id,
+                    content: content.clone(),
+                    reply_to: None,
+                    files: Vec::new(),
+                },
+                RestRequest::SendPoll {
+                    channel_id,
+                    content,
+                    nonce,
+                    question,
+                    answers,
+                    duration_secs: 86_400,
+                    allow_multiselect,
+                },
+            );
+            let rate = self.state.channel(channel_id).map(|c| c.rate_limit_per_user).unwrap_or(0);
+            if rate > 0 && !self.slowmode_bypass(channel_id) {
+                self.slowmode_until
+                    .insert(channel_id, Instant::now() + std::time::Duration::from_secs(rate as u64));
+            }
+            self.composer.clear();
+            self.poll_question.clear();
+            for answer in &mut self.poll_answers {
+                answer.clear();
+            }
+            self.poll_multiselect = false;
+            self.poll_compose = false;
+            self.poll_focus = 0;
+            self.scroll.insert(channel_id, 0.0);
             self.dirty = true;
             return;
         }

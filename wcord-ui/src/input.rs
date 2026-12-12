@@ -492,6 +492,53 @@ impl WcordApp {
             return;
         }
 
+        // Poll editor fields have their own key routing while focused.
+        if self.screen == Screen::Main && self.poll_compose && self.poll_focus != 0 {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.poll_compose = false;
+                    self.poll_focus = 0;
+                }
+                Key::Named(NamedKey::Tab) => {
+                    self.poll_focus = self.poll_focus % 5 + 1;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if self.poll_focus < 5 {
+                        self.poll_focus += 1;
+                    } else {
+                        self.send_composer();
+                    }
+                }
+                _ => {
+                    let input = if self.poll_focus == 1 {
+                        Some(&mut self.poll_question)
+                    } else {
+                        let idx = (self.poll_focus as usize).saturating_sub(2);
+                        self.poll_answers.get_mut(idx)
+                    };
+                    if let Some(input) = input {
+                        match &key.logical_key {
+                            Key::Named(NamedKey::Backspace) => input.backspace(),
+                            Key::Named(NamedKey::Delete) => input.delete(),
+                            Key::Named(NamedKey::ArrowLeft) => input.left(),
+                            Key::Named(NamedKey::ArrowRight) => input.right(),
+                            Key::Named(NamedKey::Home) => input.home(),
+                            Key::Named(NamedKey::End) => input.end(),
+                            _ => {
+                                if let Some(text) = &key.text {
+                                    if !text.chars().any(|c| c.is_control()) {
+                                        input.insert(text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         // Profile nickname field has its own key routing while focused.
         if self.screen == Screen::Main && self.profile.as_ref().map(|p| p.nick_focus).unwrap_or(false) {
             match &key.logical_key {
@@ -777,6 +824,14 @@ impl WcordApp {
         }
         if self.status_custom_focus {
             self.status_custom_input.insert(text);
+            return;
+        }
+        if self.poll_compose && self.poll_focus != 0 {
+            if self.poll_focus == 1 {
+                self.poll_question.insert(text);
+            } else if let Some(input) = self.poll_answers.get_mut((self.poll_focus as usize).saturating_sub(2)) {
+                input.insert(text);
+            }
             return;
         }
         if let Some(picker) = &mut self.emoji_picker {
@@ -1320,6 +1375,10 @@ impl WcordApp {
             self.pick_files();
             return;
         }
+        if self.hit.composer_poll.w > 0.0 && self.hit.composer_poll.contains(position) {
+            self.toggle_poll_compose();
+            return;
+        }
         if self.hit.composer_emoji.contains(position) {
             self.sticker_picker = None;
             self.emoji_picker = Some(crate::app::EmojiPicker { target: None, anchor: self.hit.composer, ..Default::default() });
@@ -1519,6 +1578,12 @@ impl WcordApp {
             self.open_url(&url);
             return;
         }
+        if let Some((channel_id, message_id, answer_id, _)) =
+            self.hit.poll_answers.iter().find(|(_, _, _, rect)| rect.contains(position)).cloned()
+        {
+            self.vote_poll(channel_id, message_id, answer_id);
+            return;
+        }
         if let Some((target_channel, target_message, _)) =
             self.hit.reply_jumps.iter().find(|(_, _, rect)| rect.contains(position)).cloned()
         {
@@ -1565,6 +1630,23 @@ impl WcordApp {
             self.reply_to = Some(crate::app::ReplyTarget { channel_id: channel, message_id: message, author });
             self.composer_focused = true;
             return;
+        }
+        if self.poll_compose {
+            if self.hit.poll_question_field.contains(position) {
+                self.poll_focus = 1;
+                self.composer_focused = false;
+                return;
+            }
+            if let Some((index, _)) = self.hit.poll_answer_fields.iter().enumerate().find(|(_, rect)| rect.contains(position)) {
+                self.poll_focus = index as u8 + 2;
+                self.composer_focused = false;
+                return;
+            }
+            if self.hit.poll_multi_toggle.w > 0.0 && self.hit.poll_multi_toggle.contains(position) {
+                self.poll_multiselect = !self.poll_multiselect;
+                self.dirty = true;
+                return;
+            }
         }
         if self.hit.profile_nick_field.w > 0.0 && self.hit.profile_nick_field.contains(position) {
             if let Some(view) = &mut self.profile {
@@ -3480,6 +3562,69 @@ mod tests {
             .and_then(|mem| mem.nick.as_deref());
         assert_eq!(nick, Some("Robert"));
         assert!(app.pending.values().any(|p| matches!(p, Pending::Profile { user_id: 2 })));
+    }
+
+    #[test]
+    fn poll_compose_sends_and_voting_moves_the_vote() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Message;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        // Compose a poll through the same path Enter uses.
+        app.toggle_poll_compose();
+        assert!(app.poll_compose && app.poll_focus == 1);
+        app.poll_question.set("Best editor?");
+        app.poll_answers[0].set("wcord");
+        app.poll_answers[1].set("something else");
+        app.send_composer();
+        assert!(!app.poll_compose, "compose closes after sending");
+        let local = app
+            .state
+            .messages(11)
+            .filter(|m| m.poll.is_some())
+            .last()
+            .expect("optimistic poll message");
+        let poll_id = local.id;
+        assert_eq!(local.poll.as_ref().unwrap().answers.len(), 2);
+
+        // The server echo lands with results; voting moves our vote.
+        let echo: Message = serde_json::from_value(serde_json::json!({
+            "id": poll_id.to_string(),
+            "channel_id": "11",
+            "content": "",
+            "author": {"id": "1", "username": "alice"},
+            "timestamp": "2026-12-08T15:52:20.123000+00:00",
+            "poll": {
+                "question": {"text": "Best editor?"},
+                "answers": [
+                    {"answer_id": 1, "poll_media": {"text": "wcord"}},
+                    {"answer_id": 2, "poll_media": {"text": "something else"}}
+                ],
+                "expiry": "2999-01-01T00:00:00.000000+00:00",
+                "allow_multiselect": false,
+                "layout_type": 1,
+                "results": {"is_finalized": false, "answer_counts": [{"id": 1, "count": 3, "me_voted": true}, {"id": 2, "count": 1, "me_voted": false}]}
+            }
+        }))
+        .unwrap();
+        // Simulate the server echo landing on the optimistic message.
+        if let Some(local) = app
+            .state
+            .messages
+            .get_mut(&11)
+            .and_then(|queue| queue.iter_mut().find(|m| m.id == poll_id))
+        {
+            local.poll = echo.poll.clone();
+            local.pending = false;
+        }
+        app.vote_poll(11, poll_id, 2);
+        let poll = app.state.messages(11).find(|m| m.id == poll_id).unwrap().poll.clone().unwrap();
+        let counts = &poll.results.unwrap().answer_counts;
+        let c1 = counts.iter().find(|c| c.id == 1).unwrap();
+        let c2 = counts.iter().find(|c| c.id == 2).unwrap();
+        assert_eq!((c1.count, c1.me_voted), (2, false), "vote moved off answer 1");
+        assert_eq!((c2.count, c2.me_voted), (2, true), "vote landed on answer 2");
     }
 
     #[test]
