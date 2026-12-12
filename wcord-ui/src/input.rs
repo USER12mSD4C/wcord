@@ -797,19 +797,49 @@ impl WcordApp {
                     }
                 }
             },
-            Screen::Settings => match &key.logical_key {
-                Key::Named(NamedKey::Escape) => self.screen = Screen::Main,
-                Key::Named(NamedKey::Tab) => {
-                    self.settings_tab = match self.settings_tab {
-                        SettingsTab::Themes => SettingsTab::Plugins,
-                        SettingsTab::Plugins => SettingsTab::Account,
-                        SettingsTab::Account => SettingsTab::Voice,
-                        SettingsTab::Voice => SettingsTab::Themes,
-                    };
-                    self.settings_scroll = 0.0;
+            Screen::Settings => {
+                if self.settings_search_focus {
+                    match &key.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            if self.settings_search.text.is_empty() {
+                                self.settings_search_focus = false;
+                                self.screen = Screen::Main;
+                            } else {
+                                self.settings_search.clear();
+                            }
+                        }
+                        Key::Named(NamedKey::Enter) => self.settings_search_focus = false,
+                        Key::Named(NamedKey::Backspace) => self.settings_search.backspace(),
+                        Key::Named(NamedKey::Delete) => self.settings_search.delete(),
+                        Key::Named(NamedKey::ArrowLeft) => self.settings_search.left(),
+                        Key::Named(NamedKey::ArrowRight) => self.settings_search.right(),
+                        Key::Named(NamedKey::Home) => self.settings_search.home(),
+                        Key::Named(NamedKey::End) => self.settings_search.end(),
+                        _ => {
+                            if let Some(text) = &key.text {
+                                if !text.chars().any(|c| c.is_control()) {
+                                    self.settings_search.insert(text);
+                                }
+                            }
+                        }
+                    }
+                    self.dirty = true;
+                    return;
                 }
-                _ => {}
-            },
+                match &key.logical_key {
+                    Key::Named(NamedKey::Escape) => self.screen = Screen::Main,
+                    Key::Named(NamedKey::Tab) => {
+                        self.settings_tab = match self.settings_tab {
+                            SettingsTab::Themes => SettingsTab::Plugins,
+                            SettingsTab::Plugins => SettingsTab::Account,
+                            SettingsTab::Account => SettingsTab::Voice,
+                            SettingsTab::Voice => SettingsTab::Themes,
+                        };
+                        self.settings_scroll = 0.0;
+                    }
+                    _ => {}
+                }
+            }
             Screen::Main => match &key.logical_key {
                 Key::Named(NamedKey::Escape) => {
                     if self.status_menu {
@@ -1407,6 +1437,12 @@ impl WcordApp {
             return;
         }
         if self.screen == Screen::Settings {
+            if self.hit.settings_search_field.w > 0.0 && self.hit.settings_search_field.contains(position) {
+                self.settings_search_focus = true;
+                self.dirty = true;
+                return;
+            }
+            self.settings_search_focus = false;
             if self.hit.settings_close.contains(position) {
                 self.screen = Screen::Main;
                 return;
@@ -2913,6 +2949,42 @@ mod tests {
             // carry the low bits into the next millisecond under load.
             assert!(millis <= now + 2 && now.saturating_sub(millis) < 5_000, "timestamp bits sane: {millis} vs {now}");
         }
+    }
+
+    #[test]
+    fn settings_search_filters_tabs_by_label_and_alias() {
+        use crate::app::{Screen, SettingsTab};
+
+        let mut app = chat_app();
+        app.screen = Screen::Settings;
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        assert_eq!(app.hit.settings_tabs.len(), 4, "all tabs shown without a query");
+        assert!(app.hit.settings_search_field.w > 0.0, "search field drawn");
+
+        // Clicking the field focuses it.
+        let field = app.hit.settings_search_field;
+        app.on_click(glam::Vec2::new(field.x + 10.0, field.y + 10.0));
+        assert!(app.settings_search_focus);
+
+        // Alias "pass" finds Account (Password & Security) only.
+        app.settings_search.insert("pass");
+        app.draw(&mut canvas);
+        let shown: Vec<SettingsTab> = app.hit.settings_tabs.iter().map(|(tab, _)| *tab).collect();
+        assert_eq!(shown, vec![SettingsTab::Account], "alias filter: {shown:?}");
+
+        // Label match, case-insensitive.
+        app.settings_search.clear();
+        app.settings_search.insert("VOICE");
+        app.draw(&mut canvas);
+        let shown: Vec<SettingsTab> = app.hit.settings_tabs.iter().map(|(tab, _)| *tab).collect();
+        assert_eq!(shown, vec![SettingsTab::Voice]);
+
+        // No match: no tabs (the page body still shows the active tab).
+        app.settings_search.clear();
+        app.settings_search.insert("zzzz");
+        app.draw(&mut canvas);
+        assert!(app.hit.settings_tabs.is_empty());
     }
 
     #[test]

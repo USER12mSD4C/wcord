@@ -5896,6 +5896,26 @@ impl WcordApp {
             paint.text_top(nav.x + 20.0, nav.y + 18.0, "Settings", 17.0, self.theme.text_bright, false);
         }
 
+        // Nav search: filters the tab list below by label/aliases.
+        let search = Rect::new(nav.x + 20.0, nav.y + 62.0, nav.w - 40.0, 30.0);
+        paint.rounded(search, 6.0, self.theme.background_input);
+        if self.settings_search_focus {
+            paint.bordered(search, 6.0, [0.0; 4], 1.0, self.theme.accent);
+        }
+        icon(paint, Rect::new(search.x + 8.0, search.y + 7.0, 16.0, 16.0), ICON_SEARCH, 13.0, self.theme.text_muted);
+        let query = display_text(&self.settings_search.text);
+        if query.is_empty() {
+            paint.text_top(search.x + 30.0, search.y + 8.0, "Search", 12.0, self.theme.text_muted, false);
+        } else {
+            paint.text_clipped(search.x + 30.0, search.y + 8.0 + 12.0 * ASCENT, &query, 12.0, self.theme.text_normal, false, search.w - 40.0);
+            if self.settings_search_focus {
+                let before: String = query.chars().take(self.settings_search.cursor).collect();
+                let cx = search.x + 30.0 + text_width(&before, 12.0, false);
+                paint.rounded(Rect::new(cx, search.y + 7.0, 2.0, 16.0), 1.0, self.theme.accent);
+            }
+        }
+        self.hit.settings_search_field = search;
+
         let close = Rect::new(panel.right() - 42.0, panel.y + 14.0, 28.0, 28.0);
         if hovered(self.mouse, close) {
             paint.rounded(close, 6.0, self.theme.background_hover);
@@ -5909,13 +5929,18 @@ impl WcordApp {
             (None, SettingsTab::Themes, "Appearance"),
             (Some("Vencord Settings"), SettingsTab::Plugins, "Plugins"),
         ];
-        let mut tab_y = nav.y + 72.0;
-        for (caption, tab, label) in tabs {
+        let visible: Vec<bool> = tabs.iter().map(|(_, tab, label)| self.settings_tab_visible(*tab, label)).collect();
+        let mut tab_y = nav.y + 104.0;
+        for (index, (caption, tab, label)) in tabs.iter().enumerate() {
+            if !visible[index] {
+                continue;
+            }
             if let Some(caption) = caption {
                 tab_y += 10.0;
                 paint.text_top(nav.x + 22.0, tab_y, caption, 10.0, self.theme.text_muted, true);
                 tab_y += 18.0;
             }
+            let (tab, label) = (*tab, *label);
             let rect = Rect::new(nav.x + 10.0, tab_y, nav.w - 20.0, 34.0);
             let active = self.settings_tab == tab;
             if active {

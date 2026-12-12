@@ -629,6 +629,8 @@ pub struct Hitboxes {
     pub settings_close: Rect,
     /// "Edit Profiles" link in the settings nav header.
     pub settings_profile_link: Rect,
+    /// Settings nav search field.
+    pub settings_search_field: Rect,
     /// Update banner pill and its buttons.
     pub update_banner: Rect,
     pub update_install_btn: Rect,
@@ -681,6 +683,9 @@ pub struct WcordApp {
     pub settings_tab: SettingsTab,
     pub settings_entries: Vec<SettingsEntry>,
     pub settings_scroll: f32,
+    /// Settings nav search box: filters the tab list by label/aliases.
+    pub settings_search: crate::widgets::TextInput,
+    pub settings_search_focus: bool,
     /// Whether the account email is shown unmasked in Settings → Account.
     pub email_revealed: bool,
     /// A newer release found by the update check, if any.
@@ -908,6 +913,8 @@ impl WcordApp {
             settings_tab: SettingsTab::Themes,
             settings_entries: Vec::new(),
             settings_scroll: 0.0,
+            settings_search: crate::widgets::TextInput::default(),
+            settings_search_focus: false,
             email_revealed: false,
             update_available: None,
             update_status: String::new(),
@@ -1090,6 +1097,25 @@ impl WcordApp {
                 self.network.check_for_updates();
             }
         }
+    }
+
+    /// Does a settings tab pass the nav search filter? Matches the tab
+    /// label and common aliases ("password" finds Account, etc.).
+    pub fn settings_tab_visible(&self, tab: SettingsTab, label: &str) -> bool {
+        let query = self.settings_search.text.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        if label.to_lowercase().contains(&query) {
+            return true;
+        }
+        let aliases: &[&str] = match tab {
+            SettingsTab::Account => &["password", "security", "mfa", "2fa", "email", "username", "notification", "presence", "status", "update", "version", "logout", "accounts"],
+            SettingsTab::Voice => &["voice", "video", "microphone", "mic", "camera", "audio", "device", "output", "input", "screen", "share"],
+            SettingsTab::Themes => &["appearance", "theme", "themes", "color", "colour", "scale", "zoom", "ui"],
+            SettingsTab::Plugins => &["plugin", "plugins", "vencord"],
+        };
+        aliases.iter().any(|alias| alias.contains(&query))
     }
 
     /// Manually (re-)check for a newer release.
