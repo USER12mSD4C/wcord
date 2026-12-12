@@ -65,6 +65,12 @@ pub struct Config {
     /// Screen-share frame rate (30 or 60).
     #[serde(default = "default_share_fps")]
     pub share_fps: u32,
+    /// Check GitHub Releases for a newer wcord on startup (default on).
+    #[serde(default = "default_true")]
+    pub update_checks: bool,
+    /// Unix seconds of the last successful update-check scheduling.
+    #[serde(default)]
+    pub last_update_check: u64,
     /// GIFs saved locally from the picker. Discord keeps its own favorites in
     /// account settings, which are not exposed through the public API.
     #[serde(default)]
@@ -103,6 +109,8 @@ impl Default for Config {
             notifications: true,
             ui_scale: 1.15,
             share_fps: 30,
+            update_checks: true,
+            last_update_check: 0,
             saved_gifs: Vec::new(),
             guild_order: Vec::new(),
             audio_output: None,
@@ -115,6 +123,10 @@ impl Default for Config {
 
 fn default_share_fps() -> u32 {
     30
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn home_dir() -> PathBuf {
@@ -261,6 +273,16 @@ mod tests {
         assert_eq!(Config::default().share_fps, 30);
         let custom: Config = serde_json::from_str(r#"{"share_fps":60}"#).unwrap();
         assert_eq!(custom.share_fps, 60);
+    }
+
+    #[test]
+    fn update_check_defaults_on_for_old_configs() {
+        let parsed: Config = serde_json::from_str(r#"{"theme":"x"}"#).unwrap();
+        assert!(parsed.update_checks);
+        assert_eq!(parsed.last_update_check, 0);
+        let off: Config = serde_json::from_str(r#"{"update_checks":false,"last_update_check":42}"#).unwrap();
+        assert!(!off.update_checks);
+        assert_eq!(off.last_update_check, 42);
     }
 
     #[test]

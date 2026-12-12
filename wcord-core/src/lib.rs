@@ -15,6 +15,7 @@ pub mod video_rx;
 pub mod video_tx;
 pub mod video;
 pub mod state;
+pub mod update;
 
 pub use config::Config;
 pub use network::{NetMsg, Network, Waker};

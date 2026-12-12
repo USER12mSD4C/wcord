@@ -10,6 +10,11 @@ use yhandi_engine::backend::{opengl::OpenGLBackend, vulkan::VulkanBackend, Rende
 use yhandi_engine::ui::UiCanvas;
 
 fn main() {
+    // `--version` also serves the self-updater's verification step.
+    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
+        println!("wcord {}", wcord_core::update::VERSION);
+        return;
+    }
     init_logging();
 
     let config = Config::load();

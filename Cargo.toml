@@ -3,7 +3,7 @@ members = ["wcord-core", "wcord-plugin-api", "wcord-ui", "wcord", "plugins/examp
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 authors = ["wcord contributors"]

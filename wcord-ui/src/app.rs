@@ -79,6 +79,9 @@ pub enum SettingsEntry {
     EditPhone,
     EditPassword,
     EditMfa,
+    CheckForUpdates,
+    InstallUpdate,
+    ToggleUpdateChecks,
 }
 
 #[derive(Debug, Clone)]
@@ -626,6 +629,10 @@ pub struct Hitboxes {
     pub settings_close: Rect,
     /// "Edit Profiles" link in the settings nav header.
     pub settings_profile_link: Rect,
+    /// Update banner pill and its buttons.
+    pub update_banner: Rect,
+    pub update_install_btn: Rect,
+    pub update_dismiss_btn: Rect,
     pub settings_tabs: Vec<(SettingsTab, Rect)>,
     pub settings_account_remove: Vec<(usize, Rect)>,
     pub settings_rows: Vec<(usize, Rect)>,
@@ -676,6 +683,14 @@ pub struct WcordApp {
     pub settings_scroll: f32,
     /// Whether the account email is shown unmasked in Settings → Account.
     pub email_revealed: bool,
+    /// A newer release found by the update check, if any.
+    pub update_available: Option<wcord_core::update::UpdateInfo>,
+    /// Short user-readable update status for Settings → Account.
+    pub update_status: String,
+    /// The user dismissed the update banner for this run.
+    pub update_dismissed: bool,
+    /// The running check was triggered manually (toast its result).
+    pub update_manual: bool,
 
     pub active_guild: Option<Snowflake>,
     pub active_channel: Option<Snowflake>,
@@ -894,6 +909,10 @@ impl WcordApp {
             settings_entries: Vec::new(),
             settings_scroll: 0.0,
             email_revealed: false,
+            update_available: None,
+            update_status: String::new(),
+            update_dismissed: false,
+            update_manual: false,
             active_guild: None,
             active_channel: None,
             last_channel: HashMap::new(),
@@ -1061,6 +1080,83 @@ impl WcordApp {
         } else {
             self.reset_login_form();
         }
+        //background update check, at most twice a day
+        if self.config.update_checks {
+            let now = now_millis() / 1000;
+            if self.config.last_update_check == 0 || now.saturating_sub(self.config.last_update_check) > 43_200 {
+                self.config.last_update_check = now;
+                self.save_config();
+                self.update_status = "checking for updates…".into();
+                self.network.check_for_updates();
+            }
+        }
+    }
+
+    /// Manually (re-)check for a newer release.
+    pub fn check_for_updates(&mut self, manual: bool) {
+        self.update_manual = manual;
+        self.update_status = "checking for updates…".into();
+        self.config.last_update_check = now_millis() / 1000;
+        self.save_config();
+        self.network.check_for_updates();
+        self.dirty = true;
+    }
+
+    /// Download the available release; on success `apply_update` swaps it
+    /// in and restarts.
+    pub fn install_available_update(&mut self) {
+        let Some(info) = self.update_available.clone() else { return };
+        self.update_status = format!("downloading v{}…", info.version);
+        self.toast_text(format!("downloading wcord v{}…", info.version));
+        self.network.download_update(info);
+        self.dirty = true;
+    }
+
+    /// Swap the verified downloaded binary over the running executable
+    /// and restart in place. On success this never returns (exec).
+    pub fn apply_update(&mut self, downloaded: &std::path::Path) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.toast_text(format!("update failed: {error}"));
+                return;
+            }
+        };
+        self.save_config();
+        let staged = exe
+            .parent()
+            .map(|dir| dir.join(format!(".wcord-new-{}", std::process::id())))
+            .unwrap_or_else(|| exe.with_extension("new"));
+        let swapped = std::fs::copy(downloaded, &staged)
+            .and_then(|_| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+                }
+                std::fs::rename(&staged, &exe)
+            });
+        let _ = std::fs::remove_file(downloaded);
+        let _ = std::fs::remove_file(&staged);
+        match swapped {
+            Ok(_) => {
+                self.update_status = "restarting to finish the update…".into();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    let args: Vec<String> = std::env::args().skip(1).collect();
+                    let error = std::process::Command::new(&exe).args(&args).exec();
+                    self.toast_text(format!("update installed but restart failed ({error}) — relaunch wcord"));
+                }
+                #[cfg(not(unix))]
+                self.toast_text("update installed — restart wcord");
+            }
+            Err(error) => {
+                self.update_status = format!("update failed: {error}");
+                self.toast_text(format!("update failed: {error}"));
+            }
+        }
+        self.dirty = true;
     }
 
     // ------------------------------------------------------------- helpers
@@ -1395,6 +1491,36 @@ impl WcordApp {
                     self.status_line = format!("rate limited, retrying in {retry_after:.1}s");
                 }
                 NetMsg::Log(line) => self.status_line = line,
+                NetMsg::UpdateAvailable(info) => {
+                    self.update_status = format!("v{} available", info.version);
+                    self.update_available = Some(info.clone());
+                    self.update_manual = false;
+                    if !self.update_dismissed {
+                        self.toast_text(format!(
+                            "wcord v{} is out — use the banner to update",
+                            info.version
+                        ));
+                    }
+                }
+                NetMsg::UpdateUpToDate => {
+                    self.update_status = format!("up to date (v{})", wcord_core::update::VERSION);
+                    if self.update_manual {
+                        self.toast_text("wcord is up to date");
+                    }
+                    self.update_manual = false;
+                }
+                NetMsg::UpdateFailed(error) => {
+                    log::warn!("update: {error}");
+                    self.update_status = format!("update check failed: {error}");
+                    if self.update_manual {
+                        self.toast_text(format!("update check failed: {error}"));
+                    }
+                    self.update_manual = false;
+                }
+                NetMsg::UpdateDownloaded(path) => {
+                    self.update_status = "restarting to finish the update…".into();
+                    self.apply_update(&path);
+                }
             }
         }
         self.media.drain();

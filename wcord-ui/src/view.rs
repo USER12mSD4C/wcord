@@ -1053,6 +1053,7 @@ impl WcordApp {
         }
         paint.layer = 1.0;
         self.draw_toast(&mut paint, screen);
+        self.draw_update_banner(&mut paint, screen);
         self.draw_emoji_picker(&mut paint, screen);
         self.draw_soundboard_picker(&mut paint, screen);
         self.draw_rename_dm(&mut paint, screen);
@@ -6257,6 +6258,53 @@ impl WcordApp {
                 row_index += 1;
                 y += 42.0;
                 max_y = max_y.max(logout.bottom());
+
+                // Updates: current version, manual check, install, status.
+                y += 10.0;
+                paint.text_top(content.x + 4.0, y, "Updates", 13.0, self.theme.text_muted, false);
+                y += 22.0;
+                let upd_row = Rect::new(content.x, y, content.w, 38.0);
+                if upd_row.y >= content.y && upd_row.bottom() <= content.bottom() {
+                    if hovered(self.mouse, upd_row) {
+                        paint.rounded(upd_row, 6.0, self.theme.background_hover);
+                    }
+                    paint.text_in(Rect::new(upd_row.x + 8.0, upd_row.y, 220.0, upd_row.h), "wcord version", 13.0, self.theme.text_normal, false, 220.0);
+                    let status_text = if let Some(info) = &self.update_available {
+                        format!("v{} available", info.version)
+                    } else if self.update_status.is_empty() {
+                        format!("v{APP_VERSION}")
+                    } else {
+                        self.update_status.clone()
+                    };
+                    paint.text_in(
+                        Rect::new(upd_row.x + 230.0, upd_row.y, upd_row.w - 430.0, upd_row.h),
+                        &status_text, 12.0, self.theme.text_muted, false, (upd_row.w - 430.0).max(40.0),
+                    );
+                    let check_btn = Rect::new(upd_row.right() - 196.0, upd_row.y + 5.0, 86.0, 28.0);
+                    paint.rounded(check_btn, 6.0, if hovered(self.mouse, check_btn) { self.theme.background_hover } else { self.theme.background_selected });
+                    paint.centered_text(check_btn.x + check_btn.w / 2.0, check_btn.y + 7.0, "Check now", 12.0, self.theme.text_normal, false);
+                    self.hit.settings_rows.push((row_index, check_btn));
+                    self.settings_entries.push(SettingsEntry::CheckForUpdates);
+                    row_index += 1;
+                    if self.update_available.is_some() {
+                        let inst = Rect::new(upd_row.right() - 102.0, upd_row.y + 5.0, 94.0, 28.0);
+                        paint.rounded(inst, 6.0, self.theme.accent);
+                        paint.centered_text(inst.x + inst.w / 2.0, inst.y + 7.0, "Install", 12.0, [1.0; 4], true);
+                        self.hit.settings_rows.push((row_index, inst));
+                        self.settings_entries.push(SettingsEntry::InstallUpdate);
+                        row_index += 1;
+                    }
+                    let auto_btn = Rect::new(upd_row.right() - 102.0, upd_row.y + 5.0, 94.0, 28.0);
+                    if self.update_available.is_none() {
+                        paint.rounded(auto_btn, 6.0, self.theme.background_selected);
+                        paint.centered_text(auto_btn.x + auto_btn.w / 2.0, auto_btn.y + 7.0, if self.config.update_checks { "Auto: on" } else { "Auto: off" }, 11.0, self.theme.text_normal, false);
+                        self.hit.settings_rows.push((row_index, auto_btn));
+                        self.settings_entries.push(SettingsEntry::ToggleUpdateChecks);
+                        row_index += 1;
+                    }
+                }
+                max_y = max_y.max(upd_row.bottom());
+                y += 46.0;
                 paint.text_top(content.x + 4.0, y, &format!("wcord {APP_VERSION} - yhandi + winit + rustls"), 11.0, self.theme.text_muted, false);
                 y += 18.0;
                 paint.text_top(content.x + 4.0, y, &format!("config: {}", self.command_dir().display()), 11.0, with_alpha(self.theme.text_muted, 0.7), false);
@@ -6356,6 +6404,33 @@ impl WcordApp {
         }
         *max_y = (*max_y).max(rect.bottom());
         *y += 48.0;
+    }
+
+    /// Persistent "new version available" pill, top-center. Hidden once
+    /// dismissed for this run (Settings → Account still shows the state).
+    fn draw_update_banner(&mut self, paint: &mut Paint, screen: Rect) {
+        self.hit.update_banner = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.hit.update_install_btn = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.hit.update_dismiss_btn = Rect::new(0.0, 0.0, 0.0, 0.0);
+        if self.update_dismissed {
+            return;
+        }
+        let Some(info) = self.update_available.clone() else { return };
+        let w = 520.0f32.min(screen.w - 32.0);
+        let bar = Rect::new((screen.w - w) / 2.0, screen.y + FRAME_GAP + 8.0, w, 42.0);
+        paint.rounded(bar, 10.0, self.theme.background_secondary);
+        paint.bordered(bar, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.accent, 0.8));
+        let label = format!("wcord v{} is available (you have v{})", info.version, wcord_core::update::VERSION);
+        paint.text_clipped(bar.x + 14.0, bar.y + 13.0 + 14.0 * ASCENT, &label, 14.0, self.theme.text_normal, false, bar.w - 210.0);
+        let install = Rect::new(bar.right() - 176.0, bar.y + 7.0, 92.0, 28.0);
+        paint.rounded(install, 6.0, self.theme.accent);
+        paint.centered_text(install.x + install.w / 2.0, install.y + 7.0, "Update", 12.0, [1.0; 4], true);
+        let dismiss = Rect::new(bar.right() - 76.0, bar.y + 7.0, 68.0, 28.0);
+        paint.rounded(dismiss, 6.0, if hovered(self.mouse, dismiss) { self.theme.background_hover } else { self.theme.background_selected });
+        paint.centered_text(dismiss.x + dismiss.w / 2.0, dismiss.y + 7.0, "Later", 12.0, self.theme.text_normal, false);
+        self.hit.update_banner = bar;
+        self.hit.update_install_btn = install;
+        self.hit.update_dismiss_btn = dismiss;
     }
 
     fn draw_toast(&mut self, paint: &mut Paint, screen: Rect) {

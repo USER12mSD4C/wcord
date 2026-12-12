@@ -167,6 +167,22 @@ WCORD_BACKEND=opengl ./target/release/wcord   # if Vulkan is unavailable
 Environment overrides: `WCORD_BACKEND`, `WCORD_API_BASE`,
 `WCORD_GATEWAY_URL`, `WCORD_INTENTS`.
 
+## Updates
+
+wcord checks GitHub Releases for a newer version on startup (at most twice a
+day; toggle in Settings -> Account -> Updates) and shows a banner when one is
+available. Accepting downloads the release binary, verifies it by running
+`--version`, swaps it over the running executable, and restarts in place.
+
+Maintainers publish a release with:
+
+```bash
+GH_TOKEN=... scripts/release.sh   # builds, then creates the GitHub release
+```
+
+The release must carry the binary asset `wcord-x86_64-linux` built from the
+tagged commit. Set `WCORD_UPDATE_REPO=owner/repo` to check a fork instead.
+
 ## Using wcord-ui from yhandi
 
 `wcord-ui` only depends on yhandi's public API (`UiCanvas`, `UiPrimitive`,

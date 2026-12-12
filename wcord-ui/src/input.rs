@@ -1133,6 +1133,18 @@ impl WcordApp {
             }
             return;
         }
+        // Update banner: Update installs+restarts, Later dismisses.
+        if self.hit.update_banner.w > 0.0 {
+            if self.hit.update_install_btn.contains(position) {
+                self.install_available_update();
+                return;
+            }
+            if self.hit.update_dismiss_btn.contains(position) {
+                self.update_dismissed = true;
+                self.dirty = true;
+                return;
+            }
+        }
         // Presence status menu (opened from our own avatar).
         if self.status_menu {
             if self.hit.status_custom_field.w > 0.0 && self.hit.status_custom_field.contains(position) {
@@ -1987,6 +1999,15 @@ impl WcordApp {
             }
             SettingsEntry::EditMfa => {
                 self.toast_text("Multi-factor setup needs your password — enable it at discord.com/account");
+            }
+            SettingsEntry::CheckForUpdates => self.check_for_updates(true),
+            SettingsEntry::InstallUpdate => self.install_available_update(),
+            SettingsEntry::ToggleUpdateChecks => {
+                self.config.update_checks = !self.config.update_checks;
+                self.save_config();
+                if self.config.update_checks {
+                    self.check_for_updates(true);
+                }
             }
         }
     }
@@ -2892,6 +2913,27 @@ mod tests {
             // carry the low bits into the next millisecond under load.
             assert!(millis <= now + 2 && now.saturating_sub(millis) < 5_000, "timestamp bits sane: {millis} vs {now}");
         }
+    }
+
+    #[test]
+    fn update_banner_shows_and_dismisses() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.update_available = Some(wcord_core::update::UpdateInfo {
+            tag: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            notes: String::new(),
+            url: "https://example.invalid/wcord".into(),
+            asset_name: "wcord-x86_64-linux".into(),
+        });
+        app.draw(&mut canvas);
+        assert!(app.hit.update_banner.w > 0.0, "banner drawn");
+        assert!(app.hit.update_install_btn.w > 0.0, "install button drawn");
+        let dismiss = app.hit.update_dismiss_btn;
+        app.on_click(glam::Vec2::new(dismiss.x + 5.0, dismiss.y + 5.0));
+        assert!(app.update_dismissed, "Later dismisses the banner");
+        app.draw(&mut canvas);
+        assert_eq!(app.hit.update_banner.w, 0.0, "banner hidden after dismiss");
     }
 
     #[test]

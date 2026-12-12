@@ -4657,7 +4657,7 @@ dependencies = [
 
 [[package]]
 name = "wcord"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "env_logger",
  "log",
@@ -4669,7 +4669,7 @@ dependencies = [
 
 [[package]]
 name = "wcord-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -4688,18 +4688,18 @@ dependencies = [
 
 [[package]]
 name = "wcord-plugin-api"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "wcord-plugin-example-highlight"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "wcord-plugin-api",
 ]
 
 [[package]]
 name = "wcord-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "glam",

@@ -24,6 +24,14 @@ pub enum NetMsg {
     Voice(VoiceEvent),
     RateLimited { retry_after: f64 },
     Log(String),
+    /// A newer GitHub release is available.
+    UpdateAvailable(crate::update::UpdateInfo),
+    /// The update check ran: already on the newest release.
+    UpdateUpToDate,
+    /// Update check/download failed (message is user-readable).
+    UpdateFailed(String),
+    /// A verified new binary is downloaded and ready to swap in.
+    UpdateDownloaded(std::path::PathBuf),
 }
 
 pub struct Network {
@@ -38,6 +46,10 @@ pub struct Network {
     qr_rx: Receiver<QrEvent>,
     auth_rx: Receiver<LoginEvent>,
     voice_rx: Receiver<VoiceEvent>,
+    update_tx: Sender<NetMsg>,
+    update_rx: Receiver<NetMsg>,
+    waker: Waker,
+    update_in_flight: Arc<std::sync::atomic::AtomicBool>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -55,6 +67,7 @@ impl Network {
         let (voice_events, voice_rx) = mpsc::channel();
         let (stream_tx, stream_cmds) = mpsc::channel();
         let stream_events = voice_events.clone();
+        let (update_tx, update_rx) = mpsc::channel::<NetMsg>();
 
         let waker_gw = waker.clone();
         let gateway_handle = std::thread::Builder::new()
@@ -106,8 +119,67 @@ impl Network {
             qr_rx,
             auth_rx,
             voice_rx,
+            update_tx,
+            update_rx,
+            waker,
+            update_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handles: vec![gateway_handle, rest_handle, qr_handle, auth_handle, voice_handle, stream_handle],
         }
+    }
+
+    /// Check GitHub Releases for a newer wcord (one-shot thread; result
+    /// arrives as `NetMsg::UpdateAvailable`/`UpdateUpToDate`/`UpdateFailed`).
+    pub fn check_for_updates(&self) {
+        use std::sync::atomic::Ordering;
+        if self.update_in_flight.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let tx = self.update_tx.clone();
+        let waker = self.waker.clone();
+        let flag = self.update_in_flight.clone();
+        std::thread::Builder::new()
+            .name("wcord-update-check".into())
+            .spawn(move || {
+                let msg = match crate::update::check_for_update(crate::update::VERSION, &crate::update::repo()) {
+                    Ok(Some(info)) => NetMsg::UpdateAvailable(info),
+                    Ok(None) => NetMsg::UpdateUpToDate,
+                    Err(error) => NetMsg::UpdateFailed(error),
+                };
+                flag.store(false, Ordering::Relaxed);
+                let _ = tx.send(msg);
+                waker();
+            })
+            .ok();
+    }
+
+    /// Download and verify a release binary (one-shot thread; result
+    /// arrives as `NetMsg::UpdateDownloaded`/`UpdateFailed`).
+    pub fn download_update(&self, info: crate::update::UpdateInfo) {
+        use std::sync::atomic::Ordering;
+        if self.update_in_flight.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let tx = self.update_tx.clone();
+        let waker = self.waker.clone();
+        let flag = self.update_in_flight.clone();
+        std::thread::Builder::new()
+            .name("wcord-update-download".into())
+            .spawn(move || {
+                let dest = std::env::temp_dir().join(format!("wcord-update-{}-{}.bin", std::process::id(), info.version));
+                let msg = match crate::update::download_update(&info, &dest)
+                    .and_then(|path| crate::update::verify_binary(&path, &info.version).map(|()| path))
+                {
+                    Ok(path) => NetMsg::UpdateDownloaded(path),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&dest);
+                        NetMsg::UpdateFailed(error)
+                    }
+                };
+                flag.store(false, Ordering::Relaxed);
+                let _ = tx.send(msg);
+                waker();
+            })
+            .ok();
     }
 
     pub fn start(&self, token: &str, status: &str) {
@@ -309,6 +381,9 @@ impl Network {
         }
         while let Ok(event) = self.voice_rx.try_recv() {
             out.push(NetMsg::Voice(event));
+        }
+        while let Ok(event) = self.update_rx.try_recv() {
+            out.push(event);
         }
         out
     }
