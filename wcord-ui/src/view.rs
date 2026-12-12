@@ -731,6 +731,22 @@ impl WcordApp {
                 .or(embed.video.as_ref());
             let Some(media) = media else { continue };
             if !crate::media::image_attachment(&media.url, None) {
+                // Video embeds get a playable attachment row instead of
+                // being silently dropped.
+                let is_video = embed
+                    .video
+                    .as_ref()
+                    .map(|v| &v.url == &media.url)
+                    .unwrap_or(false);
+                if is_video {
+                    let filename = embed.title.clone().unwrap_or_else(|| "video".into());
+                    attachments.push(AttachmentPlan {
+                        label: format!("[video] {filename}"),
+                        url: media.url.clone(),
+                        filename,
+                        media: MediaKind::Video,
+                    });
+                }
                 continue;
             }
             images.push(ImagePlan {

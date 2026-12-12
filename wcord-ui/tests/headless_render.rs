@@ -424,6 +424,34 @@ fn voice_channel_is_listed_and_mute_toggles() {
 }
 
 #[test]
+fn embed_video_renders_as_playable_attachment() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "21",
+        "channel_id": "11",
+        "content": "watch this",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-08T15:52:20.123000+00:00",
+        "embeds": [{
+            "type": "video", "title": "clip",
+            "video": {"url": "https://example.com/clip.mp4", "width": 640, "height": 360}
+        }]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    assert!(
+        app.hit.attachment_buttons.iter().any(|(url, _, _, _)| url == "https://example.com/clip.mp4"),
+        "embed video becomes a playable attachment: {:?}",
+        app.hit.attachment_buttons
+    );
+    assert!(all_text(&canvas).contains("[video] clip"), "video label drawn");
+}
+
+#[test]
 fn gif_picker_draws_results() {
     let mut app = test_app();
     app.screen = Screen::Main;
