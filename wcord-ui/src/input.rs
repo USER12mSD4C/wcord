@@ -4674,6 +4674,24 @@ mod tests {
     }
 
     #[test]
+    fn last_channel_persists_and_stale_entries_are_ignored() {
+        let mut app = chat_app();
+        app.select_channel(14);
+        assert_eq!(app.config.last_channels, vec![(10, 14)], "selection persisted to config");
+        // Switching back and re-selecting the same channel does not
+        // duplicate or drop the entry.
+        app.select_channel(11);
+        app.select_channel(14);
+        assert_eq!(app.config.last_channels, vec![(10, 14)]);
+        // A stale restored channel (deleted since) falls back cleanly.
+        app.last_channel.insert(10, 999_999);
+        app.active_guild = None;
+        app.select_guild(Some(10));
+        assert_ne!(app.active_channel, Some(999_999));
+        assert!(app.active_channel.is_some(), "falls back to a real channel");
+    }
+
+    #[test]
     fn quick_switcher_can_start_a_dm_with_a_friend() {
         use crate::app::Pending;
         use wcord_core::discord::model::Relationship;

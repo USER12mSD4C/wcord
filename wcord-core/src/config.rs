@@ -103,6 +103,9 @@ pub struct Config {
     /// Manual category order (category ids) in guild sidebars.
     #[serde(default)]
     pub category_order: Vec<u64>,
+    /// Last opened text channel per guild, restored on startup.
+    #[serde(default)]
+    pub last_channels: Vec<(u64, u64)>,
     /// Server folders (groups) shown in the guild rail, like Discord folders.
     #[serde(default)]
     pub server_folders: Vec<ServerFolder>,
@@ -148,6 +151,7 @@ impl Default for Config {
             channel_order: Vec::new(),
             channel_parents: Vec::new(),
             category_order: Vec::new(),
+            last_channels: Vec::new(),
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),
             audio_output: None,
@@ -320,6 +324,15 @@ mod tests {
         let off: Config = serde_json::from_str(r#"{"update_checks":false,"last_update_check":42}"#).unwrap();
         assert!(!off.update_checks);
         assert_eq!(off.last_update_check, 42);
+    }
+
+    #[test]
+    fn last_channels_roundtrip() {
+        let parsed: Config = serde_json::from_str(r#"{"last_channels":[[10,14],[20,30]]}"#).unwrap();
+        assert_eq!(parsed.last_channels, vec![(10, 14), (20, 30)]);
+        let raw = serde_json::to_string(&parsed).unwrap();
+        let reparsed: Config = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reparsed.last_channels, parsed.last_channels);
     }
 
     #[test]
