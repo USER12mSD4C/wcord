@@ -2854,15 +2854,24 @@ impl WcordApp {
         self.max_channel_scroll = (max_y + self.channel_scroll - content_bottom + 12.0).max(0.0);
         self.channel_scroll = self.channel_scroll.clamp(0.0, self.max_channel_scroll);
 
-        // Ghost of the DM/GC being dragged.
-        if self.dragging_dm {
-            if let (Some((dm_id, _)), Some(mouse)) = (self.drag_dm, self.mouse) {
+        // Ghost of the DM/GC, channel, or category being dragged.
+        let ghost_label: Option<String> = if self.dragging_dm {
+            self.drag_dm.map(|(dm_id, _)| {
                 let name = self.state.channel_name(dm_id);
-                let initials: String = name.chars().filter(|c| !c.is_whitespace()).take(2).collect::<String>().to_uppercase();
-                let ghost = Rect::new(mouse.x - 20.0, mouse.y - 20.0, 40.0, 28.0);
-                paint.rounded(ghost, 6.0, self.theme.background_selected);
-                paint.centered_text(ghost.x + ghost.w / 2.0, ghost.y + 8.0, &initials, 11.0, self.theme.text_bright, false);
-            }
+                name.chars().filter(|c| !c.is_whitespace()).take(2).collect::<String>().to_uppercase()
+            })
+        } else if self.dragging_channel {
+            self.drag_channel.map(|(id, _)| self.state.channel_name(id))
+        } else if self.dragging_category {
+            self.drag_category.map(|(id, _)| self.state.channel_name(id))
+        } else {
+            None
+        };
+        if let (Some(label), Some(mouse)) = (ghost_label, self.mouse) {
+            let gw = (text_width(&label, 11.0, false) + 24.0).min(180.0);
+            let ghost = Rect::new(mouse.x - gw / 2.0, mouse.y - 14.0, gw, 28.0);
+            paint.rounded(ghost, 6.0, self.theme.background_selected);
+            paint.text_clipped(ghost.x + 8.0, ghost.y + 8.0 + 11.0 * ASCENT, &label, 11.0, self.theme.text_bright, false, gw - 16.0);
         }
 
         // Bottom user panel, like Discord's: avatar, name, status, settings.
