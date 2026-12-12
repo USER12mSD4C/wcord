@@ -16,3 +16,6 @@ config.json
 core
 .DS_Store
 Thumbs.db
+
+# release script output
+/dist/
