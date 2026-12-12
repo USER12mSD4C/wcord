@@ -253,6 +253,39 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
+        if self.folder_rename.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.folder_rename = None,
+                Key::Named(NamedKey::Enter) => self.save_rename_folder(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some((_, input)) = &mut self.folder_rename { input.backspace(); }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some((_, input)) = &mut self.folder_rename { input.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some((_, input)) = &mut self.folder_rename { input.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some((_, input)) = &mut self.folder_rename { input.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some((_, input)) = &mut self.folder_rename { input.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some((_, input)) = &mut self.folder_rename { input.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some((_, input)) = &mut self.folder_rename { input.insert(text); }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if self.soundboard_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.soundboard_picker = None,
@@ -1170,6 +1203,20 @@ impl WcordApp {
                 self.dirty = true;
             } else if !self.hit.rename_panel.contains(position) {
                 self.rename_dm = None;
+                self.dirty = true;
+            }
+            return;
+        }
+        // Folder rename modal captures clicks while open (shares the
+        // rename_* hitboxes with the group DM modal; only one is open).
+        if self.folder_rename.is_some() {
+            if self.hit.rename_save.contains(position) {
+                self.save_rename_folder();
+            } else if self.hit.rename_cancel.contains(position) {
+                self.folder_rename = None;
+                self.dirty = true;
+            } else if !self.hit.rename_panel.contains(position) {
+                self.folder_rename = None;
                 self.dirty = true;
             }
             return;
@@ -2268,6 +2315,11 @@ impl WcordApp {
                 ContextIcon::Join,
                 ContextAction::ToggleServerFolder(fidx),
             ));
+            entries.push(ContextEntry::new(
+                "Rename folder",
+                ContextIcon::Edit,
+                ContextAction::RenameServerFolder(fidx),
+            ));
             entries.push(
                 ContextEntry::new(
                     "Dissolve folder",
@@ -2334,6 +2386,7 @@ impl WcordApp {
             ContextAction::Pin { channel, message } => self.pin_message(channel, message),
             ContextAction::Unpin { channel, message } => self.unpin_message(channel, message),
             ContextAction::ToggleServerFolder(index) => self.toggle_server_folder(index),
+            ContextAction::RenameServerFolder(index) => self.begin_rename_folder(index),
             ContextAction::DissolveServerFolder(index) => self.dissolve_server_folder(index),
             ContextAction::UserVolume(_) | ContextAction::CancelAction => {}
             ContextAction::KickMember(user) | ContextAction::ConfirmKick(user) => self.kick_member(user),
@@ -3110,9 +3163,17 @@ mod tests {
         app.finish_guild_drag(center);
         assert_eq!(app.config.server_folders.len(), 1, "folder created: {:?}", app.config.server_folders);
         assert_eq!(app.config.server_folders[0].guild_ids, vec![20, 10]);
-        // Toggle + dissolve round-trip.
+        // Toggle + rename + dissolve round-trip.
         app.toggle_server_folder(0);
         assert!(app.folder_is_open(0));
+        app.begin_rename_folder(0);
+        assert!(app.folder_rename.is_some(), "rename modal opened");
+        if let Some((_, input)) = &mut app.folder_rename {
+            input.insert("Cool Servers");
+        }
+        app.save_rename_folder();
+        assert_eq!(app.config.server_folders[0].name, "Cool Servers");
+        assert!(app.folder_rename.is_none(), "modal closed after save");
         app.dissolve_server_folder(0);
         assert!(app.config.server_folders.is_empty());
         assert_eq!(app.folder_index_of(10), None);

@@ -186,6 +186,7 @@ pub enum ContextAction {
     CancelAction,
     ToggleServerFolder(usize),
     DissolveServerFolder(usize),
+    RenameServerFolder(usize),
 }
 
 /// An open right-click menu.
@@ -722,6 +723,8 @@ pub struct WcordApp {
     pub soundboard_picker: Option<SoundboardPicker>,
     /// Group DM rename modal: (channel_id, name input).
     pub rename_dm: Option<(Snowflake, TextInput)>,
+    /// Server-folder rename modal: (index into config.server_folders, name input).
+    pub folder_rename: Option<(usize, TextInput)>,
     /// Forward-message picker: (source channel, message, search input).
     pub forward_picker: Option<(Snowflake, Snowflake, TextInput)>,
     pub gif_picker: Option<GifPicker>,
@@ -946,6 +949,7 @@ impl WcordApp {
             sticker_picker: None,
             soundboard_picker: None,
             rename_dm: None,
+            folder_rename: None,
             forward_picker: None,
             gif_picker: None,
             add_server: None,
@@ -3811,6 +3815,27 @@ impl WcordApp {
     pub fn begin_rename_dm(&mut self, channel_id: Snowflake) {
         let current = self.state.channel(channel_id).and_then(|c| c.name.clone()).unwrap_or_default();
         self.rename_dm = Some((channel_id, TextInput::new(current)));
+        self.dirty = true;
+    }
+
+    /// Open the rename modal for a server folder.
+    pub fn begin_rename_folder(&mut self, index: usize) {
+        let Some(folder) = self.config.server_folders.get(index) else { return };
+        let current = folder.name.clone();
+        self.folder_rename = Some((index, TextInput::new(current)));
+        self.dirty = true;
+    }
+
+    /// Save the folder rename (local config only; empty clears the name).
+    pub fn save_rename_folder(&mut self) {
+        let Some((index, input)) = &self.folder_rename else { return };
+        let index = *index;
+        let name = input.text.trim().to_string();
+        self.folder_rename = None;
+        if let Some(folder) = self.config.server_folders.get_mut(index) {
+            folder.name = name;
+        }
+        self.save_config();
         self.dirty = true;
     }
 
