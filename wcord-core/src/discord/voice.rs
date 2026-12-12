@@ -918,21 +918,40 @@ fn ip_discovery(socket: &UdpSocket, server: SocketAddr, ssrc: u32) -> Result<(St
     packet[0..2].copy_from_slice(&1u16.to_be_bytes());
     packet[2..4].copy_from_slice(&70u16.to_be_bytes());
     packet[4..8].copy_from_slice(&ssrc.to_be_bytes());
-    socket
-        .send_to(&packet, server)
-        .map_err(|e| format!("voice discovery send: {e}"))?;
-    let mut reply = [0u8; 74];
-    let (len, _) = socket
-        .recv_from(&mut reply)
-        .map_err(|e| format!("voice discovery receive: {e}"))?;
-    if len < 74 {
-        return Err("voice discovery reply too short".into());
+    // Retry until a 30 s deadline (the socket's 5 s read timeout is just a
+    // chunk size): a single lost/slow reply shouldn't kill the session.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        socket
+            .send_to(&packet, server)
+            .map_err(|e| format!("voice discovery send: {e}"))?;
+        let mut reply = [0u8; 74];
+        match socket.recv_from(&mut reply) {
+            Ok((len, _)) if len >= 74 => {
+                let address = String::from_utf8_lossy(&reply[8..72])
+                    .trim_end_matches('\0')
+                    .to_string();
+                let port = u16::from_le_bytes([reply[72], reply[73]]);
+                return Ok((address, port));
+            }
+            Ok(_) => {
+                if Instant::now() >= deadline {
+                    return Err("voice discovery reply too short".into());
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(format!("voice discovery receive: {e}"));
+                }
+            }
+            Err(e) => return Err(format!("voice discovery receive: {e}")),
+        }
     }
-    let address = String::from_utf8_lossy(&reply[8..72])
-        .trim_end_matches('\0')
-        .to_string();
-    let port = u16::from_le_bytes([reply[72], reply[73]]);
-    Ok((address, port))
 }
 
 /// Decrypt one RTP packet (AES-256-GCM, `rtpsize` nonce layout): the 12-byte

@@ -1602,9 +1602,20 @@ impl WcordApp {
         }
         if self.gif_picker.is_some() {
             if let Some((saved, _)) = self.hit.gif_tabs.iter().find(|(_, rect)| rect.contains(position)) {
+                let retry = !*saved
+                    && self
+                        .gif_picker
+                        .as_ref()
+                        .map(|p| p.results.is_empty() && !p.loading)
+                        .unwrap_or(false);
                 if let Some(picker) = &mut self.gif_picker {
                     picker.saved = *saved;
                     picker.scroll = 0.0;
+                }
+                // Clicking Trending with nothing loaded re-runs the fetch
+                // (e.g. after a failed first load).
+                if retry {
+                    self.search_gifs();
                 }
                 self.dirty = true;
                 return;

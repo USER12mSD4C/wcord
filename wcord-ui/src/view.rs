@@ -1546,7 +1546,13 @@ impl WcordApp {
         if !picker.saved && picker.loading {
             paint.text_in(Rect::new(grid.x, grid.y, grid.w, 28.0), "loading GIFs...", 12.0, self.theme.text_muted, false, grid.w);
         } else if shown.is_empty() {
-            let text = if picker.saved { "no saved GIFs - hover a GIF and click the star" } else { "no GIFs found" };
+            let text = if picker.saved {
+                "no saved GIFs - hover a GIF and click the star"
+            } else if picker.results.is_empty() && picker.query.text.is_empty() {
+                "no GIFs loaded - click Trending to retry"
+            } else {
+                "no GIFs found"
+            };
             paint.text_in(Rect::new(grid.x, grid.y, grid.w, 28.0), text, 12.0, self.theme.text_muted, false, grid.w);
         }
         for (index, gif) in shown.iter().enumerate() {
