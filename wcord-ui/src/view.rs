@@ -1548,8 +1548,8 @@ impl WcordApp {
             if hovered(self.mouse, rect) {
                 paint.rounded(rect, 6.0, self.theme.background_hover);
             }
-            let id = crate::media::url_id(&gif.src);
-            self.media.request(id, gif.src.clone(), 200);
+            let id = crate::media::url_id(gif.media_url());
+            self.media.request(id, gif.media_url().to_string(), 200);
             if let Some(image) = self.media.get(id) {
                 let (w, h, rgba) = (image.width, image.height, image.rgba.clone());
                 let scale = (rect.w / w as f32).min(rect.h / h as f32);
@@ -1565,7 +1565,7 @@ impl WcordApp {
             }
             // Star toggles the local saved list.
             let star = Rect::new(rect.right() - 22.0, rect.y + 4.0, 18.0, 18.0);
-            let is_saved = self.config.saved_gifs.iter().any(|saved| saved.src == gif.src);
+            let is_saved = self.config.saved_gifs.iter().any(|saved| saved.media_url() == gif.media_url());
             paint.rounded(star, 9.0, with_alpha(self.theme.background_primary, 0.75));
             if is_saved {
                 icon(paint, star, ICON_STAR, 12.0, self.theme.warning);
@@ -1573,7 +1573,7 @@ impl WcordApp {
                 icon(paint, star, ICON_STAR, 12.0, self.theme.text_muted);
             }
             self.hit.gif_stars.push((gif.clone(), star));
-            self.hit.gif_cells.push((gif.src.clone(), rect));
+            self.hit.gif_cells.push((gif.media_url().to_string(), rect));
         }
         paint.clip = old_clip;
     }

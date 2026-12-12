@@ -4884,7 +4884,7 @@ pub fn is_openable_url(url: &str) -> bool {
 }
 
 pub fn toggle_gif(list: &mut Vec<GifResult>, gif: GifResult) -> bool {
-    if let Some(index) = list.iter().position(|saved| saved.src == gif.src) {
+    if let Some(index) = list.iter().position(|saved| saved.media_url() == gif.media_url()) {
         list.remove(index);
         false
     } else {

@@ -789,10 +789,27 @@ pub struct GifResult {
     /// Animated GIF URL; also what is sent as the message content.
     #[serde(default)]
     pub src: String,
+    /// Tenor page URL when the payload carries one (ignored for display;
+    /// used only as a fallback when `src` is absent). A serde alias would
+    /// error on payloads containing both keys, so this stays separate.
+    #[serde(default, rename = "url")]
+    pub page_url: String,
     #[serde(default)]
     pub width: u32,
     #[serde(default)]
     pub height: u32,
+}
+
+impl GifResult {
+    /// Direct media URL to display/send, falling back to the page URL
+    /// field when the payload carried no `src`.
+    pub fn media_url(&self) -> &str {
+        if self.src.is_empty() {
+            &self.page_url
+        } else {
+            &self.src
+        }
+    }
 }
 
 /// A custom guild emoji.
@@ -1022,6 +1039,20 @@ pub struct GatewayPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gif_result_src_falls_back_to_url_key() {
+        // Normal shape: src is the direct media URL, url is the page.
+        let gif: GifResult = serde_json::from_str(
+            r#"{"id":"1","title":"cat","src":"https://media.tenor.com/x/cat.gif","url":"https://tenor.com/view/cat","width":480,"height":270}"#,
+        )
+        .unwrap();
+        assert_eq!(gif.media_url(), "https://media.tenor.com/x/cat.gif");
+        assert_eq!((gif.width, gif.height), (480, 270));
+        // Fallback shape: only url carries the direct link.
+        let gif: GifResult = serde_json::from_str(r#"{"id":"2","url":"https://media.tenor.com/y/dog.gif"}"#).unwrap();
+        assert_eq!(gif.media_url(), "https://media.tenor.com/y/dog.gif");
+    }
 
     #[test]
     fn snowflake_is_parsed_from_string() {
