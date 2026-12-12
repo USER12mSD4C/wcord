@@ -1147,6 +1147,23 @@ impl WcordApp {
                 self.dirty = true;
                 return;
             }
+            if self.hit.status_profile_row.w > 0.0 && self.hit.status_profile_row.contains(position) {
+                self.status_menu = false;
+                self.status_custom_focus = false;
+                if let Some(me) = self.state.me.as_ref() {
+                    let me_id = me.id;
+                    self.open_profile(me_id);
+                }
+                return;
+            }
+            if self.hit.status_switch_row.w > 0.0 && self.hit.status_switch_row.contains(position) {
+                self.status_menu = false;
+                self.status_custom_focus = false;
+                self.screen = Screen::Settings;
+                self.settings_tab = SettingsTab::Account;
+                self.dirty = true;
+                return;
+            }
             if let Some((status, _)) = self.hit.status_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
                 self.set_status(&status);
                 return;
@@ -1380,6 +1397,13 @@ impl WcordApp {
         if self.screen == Screen::Settings {
             if self.hit.settings_close.contains(position) {
                 self.screen = Screen::Main;
+                return;
+            }
+            if self.hit.settings_profile_link.w > 0.0 && self.hit.settings_profile_link.contains(position) {
+                self.screen = Screen::Main;
+                if let Some(me_id) = self.state.me.as_ref().map(|me| me.id) {
+                    self.open_profile(me_id);
+                }
                 return;
             }
             if let Some((tab, _)) = self.hit.settings_tabs.iter().find(|(_, rect)| rect.contains(position)) {
@@ -2823,6 +2847,13 @@ mod tests {
         assert!(!app.email_revealed);
         app.on_click(glam::Vec2::new(reveal_rect.x + 2.0, reveal_rect.y + 4.0));
         assert!(app.email_revealed, "reveal click unmasked the email");
+
+        // The nav "Edit Profiles" link returns to Main with the own profile open.
+        let link = app.hit.settings_profile_link;
+        assert!(link.w > 0.0, "edit profiles link drawn");
+        app.on_click(glam::Vec2::new(link.x + 10.0, link.y + 6.0));
+        assert_eq!(app.screen, crate::app::Screen::Main);
+        assert_eq!(app.profile.as_ref().map(|p| p.user_id), Some(1));
     }
 
     #[test]
@@ -3413,6 +3444,27 @@ mod tests {
         app.on_click(glam::Vec2::new(dnd_row.x + 10.0, dnd_row.y + 10.0));
         assert_eq!(app.config.status, "dnd");
         assert!(!app.status_menu, "picking closes the menu");
+
+        // Switch Accounts row opens Settings -> Account.
+        app.on_click(glam::Vec2::new(avatar.x + avatar.w / 2.0, avatar.y + avatar.h / 2.0));
+        assert!(app.status_menu, "menu reopens");
+        app.draw(&mut canvas);
+        let switch_row = app.hit.status_switch_row;
+        assert!(switch_row.w > 0.0, "switch accounts row drawn");
+        app.on_click(glam::Vec2::new(switch_row.x + 10.0, switch_row.y + 10.0));
+        assert_eq!(app.screen, crate::app::Screen::Settings);
+        assert_eq!(app.settings_tab, crate::app::SettingsTab::Account);
+        assert!(!app.status_menu);
+
+        // Edit Profile row opens the own-profile popout (user 9 = me).
+        app.screen = crate::app::Screen::Main;
+        app.on_click(glam::Vec2::new(avatar.x + avatar.w / 2.0, avatar.y + avatar.h / 2.0));
+        app.draw(&mut canvas);
+        let profile_row = app.hit.status_profile_row;
+        assert!(profile_row.w > 0.0, "edit profile row drawn");
+        app.on_click(glam::Vec2::new(profile_row.x + 10.0, profile_row.y + 10.0));
+        assert!(!app.status_menu);
+        assert_eq!(app.profile.as_ref().map(|p| p.user_id), Some(9), "own profile opened");
     }
 
     #[test]

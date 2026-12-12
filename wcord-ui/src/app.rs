@@ -519,6 +519,9 @@ pub struct Hitboxes {
     /// "Set custom status" row and its editor field.
     pub status_custom_row: Rect,
     pub status_custom_field: Rect,
+    /// "Edit Profile" / "Switch Accounts" rows in the status menu.
+    pub status_profile_row: Rect,
+    pub status_switch_row: Rect,
     pub pins_button: Rect,
     pub pins_panel: Rect,
     pub pins_close: Rect,
@@ -621,6 +624,8 @@ pub struct Hitboxes {
     pub rail_area: Rect,
     pub settings_panel: Rect,
     pub settings_close: Rect,
+    /// "Edit Profiles" link in the settings nav header.
+    pub settings_profile_link: Rect,
     pub settings_tabs: Vec<(SettingsTab, Rect)>,
     pub settings_account_remove: Vec<(usize, Rect)>,
     pub settings_rows: Vec<(usize, Rect)>,

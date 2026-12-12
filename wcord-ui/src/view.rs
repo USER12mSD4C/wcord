@@ -2760,7 +2760,7 @@ impl WcordApp {
                 ("invisible", "Invisible"),
             ];
             let mw = 220.0f32.min(panel.w);
-            let mh = labels.len() as f32 * 34.0 + 8.0 + 34.0 + if self.status_custom_focus { 40.0 } else { 0.0 };
+            let mh = labels.len() as f32 * 34.0 + 8.0 + 34.0 + 68.0 + if self.status_custom_focus { 40.0 } else { 0.0 };
             let menu = Rect::new(panel.x, (panel.y - mh - 8.0).max(8.0), mw, mh);
             paint.rounded(menu, 8.0, self.theme.background_secondary);
             paint.bordered(menu, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
@@ -2810,13 +2810,29 @@ impl WcordApp {
                 if shown.is_empty() {
                     paint.text_top(field.x + 10.0, field.y + 8.0, "What's happening?", 12.0, self.theme.text_muted, false);
                 } else {
-                    paint.text_clipped(field.x + 10.0, field.y + 8.0, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+                    paint.text_clipped(field.x + 10.0, field.y + 8.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
                     let before: String = shown.chars().take(self.status_custom_input.cursor).collect();
                     let cx = field.x + 10.0 + text_width(&before, 12.0, false);
                     paint.rounded(Rect::new(cx, field.y + 7.0, 2.0, 16.0), 1.0, self.theme.accent);
                 }
                 self.hit.status_custom_field = field;
             }
+            // Edit Profile / Switch Accounts rows (Discord's profile panel).
+            let extra_y = crow.bottom() + if self.status_custom_focus { 40.0 } else { 0.0 };
+            let profile_row = Rect::new(menu.x + 4.0, extra_y, menu.w - 8.0, 34.0);
+            if hovered(self.mouse, profile_row) {
+                paint.rounded(profile_row, 5.0, self.theme.background_hover);
+            }
+            icon(paint, Rect::new(profile_row.x + 8.0, profile_row.y + 8.0, 18.0, 18.0), ICON_EDIT, 15.0, self.theme.text_muted);
+            paint.text_in(Rect::new(profile_row.x + 34.0, profile_row.y, profile_row.w - 40.0, profile_row.h), "Edit Profile", 13.0, self.theme.text_normal, false, profile_row.w - 40.0);
+            self.hit.status_profile_row = profile_row;
+            let switch_row = Rect::new(menu.x + 4.0, extra_y + 34.0, menu.w - 8.0, 34.0);
+            if hovered(self.mouse, switch_row) {
+                paint.rounded(switch_row, 5.0, self.theme.background_hover);
+            }
+            icon(paint, Rect::new(switch_row.x + 8.0, switch_row.y + 8.0, 18.0, 18.0), ICON_PEOPLE, 15.0, self.theme.text_muted);
+            paint.text_in(Rect::new(switch_row.x + 34.0, switch_row.y, switch_row.w - 40.0, switch_row.h), "Switch Accounts", 13.0, self.theme.text_normal, false, switch_row.w - 40.0);
+            self.hit.status_switch_row = switch_row;
         }
 
         paint.clip = old_clip;
@@ -5871,7 +5887,10 @@ impl WcordApp {
             paint.circle(avatar_c, 17.0, avatar_color(me.id));
             paint.centered_text(avatar_c.x, avatar_c.y - 6.0, &me.initials(), 12.0, [1.0; 4], true);
             paint.text_top(nav.x + 60.0, nav.y + 20.0, me.display_name(), 14.0, self.theme.text_bright, true);
-            paint.text_top(nav.x + 60.0, nav.y + 39.0, "Edit Profiles", 11.0, self.theme.text_muted, false);
+            let link = Rect::new(nav.x + 60.0, nav.y + 37.0, 110.0, 16.0);
+            let link_color = if hovered(self.mouse, link) { self.theme.text_bright } else { self.theme.text_muted };
+            paint.text_top(link.x, link.y + 2.0, "Edit Profiles", 11.0, link_color, false);
+            self.hit.settings_profile_link = link;
         } else {
             paint.text_top(nav.x + 20.0, nav.y + 18.0, "Settings", 17.0, self.theme.text_bright, false);
         }
