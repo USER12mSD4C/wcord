@@ -13,6 +13,7 @@ config.json
 *token*.txt
 .gh-token
 gh-token*
+scripts/.token
 
 # Build/test artifacts
 *.log
