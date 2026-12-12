@@ -5865,7 +5865,16 @@ impl WcordApp {
         let nav_w = (screen.w * 0.17).clamp(200.0, 260.0);
         let nav = Rect::new(panel.x, panel.y, nav_w, panel.h);
         paint.rounded(nav, 10.0, self.theme.background_secondary);
-        paint.text_top(nav.x + 20.0, nav.y + 18.0, "Settings", 17.0, self.theme.text_bright, false);
+        // User header like Discord's settings nav: avatar, name, Edit Profiles.
+        if let Some(me) = self.state.me.clone() {
+            let avatar_c = Vec2::new(nav.x + 34.0, nav.y + 34.0);
+            paint.circle(avatar_c, 17.0, avatar_color(me.id));
+            paint.centered_text(avatar_c.x, avatar_c.y - 6.0, &me.initials(), 12.0, [1.0; 4], true);
+            paint.text_top(nav.x + 60.0, nav.y + 20.0, me.display_name(), 14.0, self.theme.text_bright, true);
+            paint.text_top(nav.x + 60.0, nav.y + 39.0, "Edit Profiles", 11.0, self.theme.text_muted, false);
+        } else {
+            paint.text_top(nav.x + 20.0, nav.y + 18.0, "Settings", 17.0, self.theme.text_bright, false);
+        }
 
         let close = Rect::new(panel.right() - 42.0, panel.y + 14.0, 28.0, 28.0);
         if hovered(self.mouse, close) {
@@ -5875,17 +5884,22 @@ impl WcordApp {
         self.hit.settings_close = close;
 
         let tabs = [
-            (SettingsTab::Account, "Account"),
-            (SettingsTab::Voice, "Voice"),
-            (SettingsTab::Themes, "Appearance"),
-            (SettingsTab::Plugins, "Plugins"),
+            (Some("User Settings"), SettingsTab::Account, "Account"),
+            (None, SettingsTab::Voice, "Voice & Video"),
+            (None, SettingsTab::Themes, "Appearance"),
+            (Some("Vencord Settings"), SettingsTab::Plugins, "Plugins"),
         ];
-        let mut tab_y = nav.y + 58.0;
-        for (tab, label) in tabs {
+        let mut tab_y = nav.y + 72.0;
+        for (caption, tab, label) in tabs {
+            if let Some(caption) = caption {
+                tab_y += 10.0;
+                paint.text_top(nav.x + 22.0, tab_y, caption, 10.0, self.theme.text_muted, true);
+                tab_y += 18.0;
+            }
             let rect = Rect::new(nav.x + 10.0, tab_y, nav.w - 20.0, 34.0);
             let active = self.settings_tab == tab;
             if active {
-                paint.rounded(rect, 6.0, with_alpha(self.theme.accent, 0.28));
+                paint.rounded(rect, 6.0, self.theme.background_selected);
             } else if hovered(self.mouse, rect) {
                 paint.rounded(rect, 6.0, self.theme.background_hover);
             }
@@ -6068,10 +6082,49 @@ impl WcordApp {
             SettingsTab::Account => {
                 let me = self.state.me.clone();
                 if let Some(me) = me {
-                    paint.text_top(content.x + 4.0, y, &format!("{} ({})", me.display_name(), me.tag()), 15.0, self.theme.text_bright, false);
+                    // Identity rows, matching Discord's Account page. Values
+                    // come from the own-user payload (email/phone/mfa_enabled).
+                    self.settings_kv_row(paint, content, &mut y, &mut max_y, &mut row_index,
+                        "Username", &me.username, Some(("Edit", SettingsEntry::EditUsername)));
+                    let (email_shown, has_email) = match &me.email {
+                        Some(email) if self.email_revealed => (email.clone(), true),
+                        Some(email) => {
+                            let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
+                            (if domain.is_empty() { "********".into() } else { format!("********@{domain}") }, true)
+                        }
+                        None => ("No email available".into(), false),
+                    };
+                    let email_rect = self.settings_kv_row(paint, content, &mut y, &mut max_y, &mut row_index,
+                        "Email", &email_shown, Some(("Edit", SettingsEntry::EditEmail)));
+                    if has_email && email_rect.w > 0.0 {
+                        let reveal = if self.email_revealed { "Hide" } else { "Reveal" };
+                        let vw = text_width(&email_shown, 13.0, false).min(email_rect.w);
+                        let rw = text_width(reveal, 12.0, false);
+                        let rx = email_rect.right() - vw - rw - 10.0;
+                        if rx > email_rect.x {
+                            paint.text_in(Rect::new(rx, email_rect.y, rw, email_rect.h), reveal, 12.0, self.theme.accent, false, rw);
+                            self.hit.settings_rows.push((row_index, Rect::new(rx - 2.0, email_rect.y, rw + 4.0, email_rect.h)));
+                            self.settings_entries.push(SettingsEntry::ToggleEmailReveal);
+                            row_index += 1;
+                        }
+                    }
+                    let phone_shown = me.phone.clone().filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| "You haven't added a phone number yet.".into());
+                    self.settings_kv_row(paint, content, &mut y, &mut max_y, &mut row_index,
+                        "Phone Number", &phone_shown, Some(("Add", SettingsEntry::EditPhone)));
+
+                    y += 6.0;
+                    paint.rect(Rect::new(content.x, y, content.w, 1.0), with_alpha(self.theme.border, 0.8));
                     y += 22.0;
+                    paint.text_top(content.x + 4.0, y, "Password & Security", 18.0, self.theme.text_bright, false);
+                    y += 34.0;
+                    self.settings_kv_row(paint, content, &mut y, &mut max_y, &mut row_index,
+                        "Password", "", Some(("Edit", SettingsEntry::EditPassword)));
+                    let (mfa_value, mfa_button) = if me.mfa_enabled { ("Enabled", "Edit") } else { ("Not enabled", "Set up") };
+                    self.settings_kv_row(paint, content, &mut y, &mut max_y, &mut row_index,
+                        "Multi-Factor Authentication", mfa_value, Some((mfa_button, SettingsEntry::EditMfa)));
                     paint.text_top(content.x + 4.0, y, &format!("id {}", me.id), 11.0, self.theme.text_muted, false);
-                    y += 24.0;
+                    y += 22.0;
                 }
                 paint.text_top(content.x + 4.0, y, "Accounts", 13.0, self.theme.text_muted, false);
                 y += 22.0;
@@ -6212,6 +6265,46 @@ impl WcordApp {
         max_y = max_y.max(y);
         self.max_settings_scroll = (max_y + self.settings_scroll - content.bottom() + 8.0).max(0.0);
         self.settings_scroll = self.settings_scroll.clamp(0.0, self.max_settings_scroll);
+    }
+
+    /// Discord Account-style row: label left, value right, optional button.
+    /// Returns the drawn value rect so callers can add a sub-target (Reveal).
+    fn settings_kv_row(
+        &mut self,
+        paint: &mut Paint,
+        content: Rect,
+        y: &mut f32,
+        max_y: &mut f32,
+        row_index: &mut usize,
+        label: &str,
+        value: &str,
+        button: Option<(&str, SettingsEntry)>,
+    ) -> Rect {
+        let rect = Rect::new(content.x, *y, content.w, 36.0);
+        let mut value_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+        if rect.y >= content.y && rect.bottom() <= content.bottom() {
+            paint.text_in(Rect::new(rect.x + 4.0, rect.y, 170.0, rect.h), label, 14.0, self.theme.text_normal, false, 170.0);
+            let btn_w = if button.is_some() { 84.0 } else { 0.0 };
+            value_rect = Rect::new(rect.x + 180.0, rect.y, (rect.right() - btn_w - 12.0) - (rect.x + 180.0), rect.h);
+            if value_rect.w > 0.0 && !value.is_empty() {
+                let vw = text_width(value, 13.0, false).min(value_rect.w);
+                paint.text_in(
+                    Rect::new(value_rect.right() - vw, rect.y + 1.0, vw, rect.h - 2.0),
+                    value, 13.0, self.theme.text_muted, false, vw,
+                );
+            }
+            if let Some((btn_label, entry)) = button {
+                let btn = Rect::new(rect.right() - 76.0, rect.y + 2.0, 76.0, 32.0);
+                paint.rounded(btn, 6.0, if hovered(self.mouse, btn) { self.theme.background_hover } else { self.theme.background_selected });
+                paint.centered_text(btn.x + btn.w / 2.0, btn.y + 8.0, btn_label, 12.0, self.theme.text_normal, false);
+                self.hit.settings_rows.push((*row_index, btn));
+                self.settings_entries.push(entry);
+                *row_index += 1;
+            }
+        }
+        *max_y = (*max_y).max(rect.bottom());
+        *y += 46.0;
+        value_rect
     }
 
     fn settings_row(

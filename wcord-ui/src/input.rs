@@ -33,7 +33,7 @@ impl WcordApp {
                     self.modifiers = modifiers.state();
                 }
                 WindowEvent::CursorMoved { position, .. } => {
-                    log::debug!("cursor moved to {position:?} (scale {})", self.scale);
+                    log::trace!("cursor moved to {position:?} (scale {})", self.scale);
                     self.mouse = Some(Vec2::new(position.x as f32 / self.scale, position.y as f32 / self.scale));
                     if self.mouse_down {
                         if let (Some((_, start)), Some(now)) = (self.drag_guild, self.mouse) {
@@ -60,7 +60,7 @@ impl WcordApp {
                 }
                 WindowEvent::MouseInput { state, button, .. } => match button {
                     MouseButton::Left => {
-                        log::debug!("left mouse {state:?} at {:?} (mouse_down {})", self.mouse, self.mouse_down);
+                        log::trace!("left mouse {state:?} at {:?} (mouse_down {})", self.mouse, self.mouse_down);
                         let pressed = *state == ElementState::Pressed;
                         if pressed && !self.mouse_down {
                             if let Some(position) = self.mouse {
@@ -1950,6 +1950,20 @@ impl WcordApp {
             SettingsEntry::Logout => {
                 self.logout();
             }
+            SettingsEntry::ToggleEmailReveal => {
+                self.email_revealed = !self.email_revealed;
+            }
+            // Discord requires the current password for these changes, and a
+            // QR/password login does not retain it — say so instead of faking it.
+            SettingsEntry::EditUsername | SettingsEntry::EditEmail | SettingsEntry::EditPassword => {
+                self.toast_text("This change needs your current password — manage it at discord.com/account");
+            }
+            SettingsEntry::EditPhone => {
+                self.toast_text("Phone numbers are managed at discord.com/account");
+            }
+            SettingsEntry::EditMfa => {
+                self.toast_text("Multi-factor setup needs your password — enable it at discord.com/account");
+            }
         }
     }
 
@@ -2760,6 +2774,55 @@ mod tests {
                 "settings tab is missing a device row"
             );
         }
+    }
+
+    #[test]
+    fn the_account_settings_tab_lists_identity_rows_and_reveals_email() {
+        use crate::app::{Screen, SettingsEntry, SettingsTab};
+        use wcord_core::discord::model::User;
+
+        let mut app = chat_app();
+        app.screen = Screen::Settings;
+        app.settings_tab = SettingsTab::Account;
+        app.state.me = Some(User {
+            id: 1,
+            username: "alice".into(),
+            email: Some("alice@gmail.com".into()),
+            mfa_enabled: true,
+            ..User::default()
+        });
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        for expected in [
+            SettingsEntry::EditUsername,
+            SettingsEntry::EditEmail,
+            SettingsEntry::ToggleEmailReveal,
+            SettingsEntry::EditPhone,
+            SettingsEntry::EditPassword,
+            SettingsEntry::EditMfa,
+        ] {
+            assert!(
+                app.settings_entries.iter().any(|entry| std::mem::discriminant(entry) == std::mem::discriminant(&expected)),
+                "account tab is missing {expected:?}: {:?}",
+                app.settings_entries
+            );
+        }
+        // Clicking Reveal unmasks the email (and registers a second click target).
+        let reveal_index = app
+            .settings_entries
+            .iter()
+            .position(|entry| matches!(entry, SettingsEntry::ToggleEmailReveal))
+            .expect("reveal entry");
+        let (_, reveal_rect) = app
+            .hit
+            .settings_rows
+            .iter()
+            .find(|(index, _)| *index == reveal_index)
+            .cloned()
+            .expect("reveal row");
+        assert!(!app.email_revealed);
+        app.on_click(glam::Vec2::new(reveal_rect.x + 2.0, reveal_rect.y + 4.0));
+        assert!(app.email_revealed, "reveal click unmasked the email");
     }
 
     #[test]

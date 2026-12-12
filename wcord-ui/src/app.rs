@@ -73,6 +73,12 @@ pub enum SettingsEntry {
     CycleCamera,
     RefreshDevices,
     Logout,
+    ToggleEmailReveal,
+    EditUsername,
+    EditEmail,
+    EditPhone,
+    EditPassword,
+    EditMfa,
 }
 
 #[derive(Debug, Clone)]
@@ -663,6 +669,8 @@ pub struct WcordApp {
     pub settings_tab: SettingsTab,
     pub settings_entries: Vec<SettingsEntry>,
     pub settings_scroll: f32,
+    /// Whether the account email is shown unmasked in Settings → Account.
+    pub email_revealed: bool,
 
     pub active_guild: Option<Snowflake>,
     pub active_channel: Option<Snowflake>,
@@ -880,6 +888,7 @@ impl WcordApp {
             settings_tab: SettingsTab::Themes,
             settings_entries: Vec::new(),
             settings_scroll: 0.0,
+            email_revealed: false,
             active_guild: None,
             active_channel: None,
             last_channel: HashMap::new(),
