@@ -2255,6 +2255,9 @@ impl WcordApp {
                             count += step;
                             if self.folder_is_open(fidx) {
                                 count += self.config.server_folders[fidx].guild_ids.len() as f32 * (40.0 + 8.0);
+                                if !self.config.server_folders[fidx].name.is_empty() {
+                                    count += 16.0;
+                                }
                             }
                         }
                     }
@@ -2342,6 +2345,19 @@ impl WcordApp {
                     self.hit.folder_buttons.push((fidx, rect));
                 }
                 if self.folder_is_open(fidx) {
+                    if !folder.name.is_empty() {
+                        let name_w = text_width(&folder.name, 9.0, true).min(rail.w - 8.0);
+                        paint.text_clipped(
+                            rect.x + rect.w / 2.0 - name_w / 2.0,
+                            y + 11.0 * ASCENT,
+                            &folder.name,
+                            9.0,
+                            self.theme.text_muted,
+                            true,
+                            rail.w - 8.0,
+                        );
+                        y += 16.0;
+                    }
                     for member in &folder.guild_ids {
                         let mrect = Rect::new(x + 6.0, y, 40.0, 40.0);
                         y += 48.0;
@@ -2802,6 +2818,17 @@ impl WcordApp {
         }
         self.max_channel_scroll = (max_y + self.channel_scroll - content_bottom + 12.0).max(0.0);
         self.channel_scroll = self.channel_scroll.clamp(0.0, self.max_channel_scroll);
+
+        // Ghost of the DM/GC being dragged.
+        if self.dragging_dm {
+            if let (Some((dm_id, _)), Some(mouse)) = (self.drag_dm, self.mouse) {
+                let name = self.state.channel_name(dm_id);
+                let initials: String = name.chars().filter(|c| !c.is_whitespace()).take(2).collect::<String>().to_uppercase();
+                let ghost = Rect::new(mouse.x - 20.0, mouse.y - 20.0, 40.0, 28.0);
+                paint.rounded(ghost, 6.0, self.theme.background_selected);
+                paint.centered_text(ghost.x + ghost.w / 2.0, ghost.y + 8.0, &initials, 11.0, self.theme.text_bright, false);
+            }
+        }
 
         // Bottom user panel, like Discord's: avatar, name, status, settings.
         let panel = Rect::new(
