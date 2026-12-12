@@ -2302,6 +2302,13 @@ impl WcordApp {
             if selected {
                 paint.rounded(Rect::new(rail.x, dm_rect.y + 12.0, 4.0, 24.0), 2.0, self.theme.text_bright);
             }
+            // Total mention badge across all DMs/GCs, like Discord's rail.
+            let dm_mentions: u32 = self.state.dm_channels().iter().map(|id| self.state.mentions(*id)).sum();
+            if dm_mentions > 0 {
+                let badge = Rect::new(dm_rect.right() - 14.0, dm_rect.y - 2.0, 18.0, 16.0);
+                paint.rounded(badge, 8.0, self.theme.danger);
+                paint.centered_text(badge.x + badge.w / 2.0, badge.y + 3.0, &dm_mentions.min(99).to_string(), 10.0, [1.0; 4], false);
+            }
             self.hit.guild_buttons.push((None, dm_rect));
         }
         y += step;
