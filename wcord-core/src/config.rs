@@ -106,6 +106,11 @@ pub struct Config {
     /// Last opened text channel per guild, restored on startup.
     #[serde(default)]
     pub last_channels: Vec<(u64, u64)>,
+    /// Test-only config file location. Never serialized; production code
+    /// leaves this `None`. Without it, tests calling `save_config` would
+    /// clobber the user's real `~/.config/wcord/config.json`.
+    #[serde(skip)]
+    pub path_override: Option<PathBuf>,
     /// Server folders (groups) shown in the guild rail, like Discord folders.
     #[serde(default)]
     pub server_folders: Vec<ServerFolder>,
@@ -152,6 +157,7 @@ impl Default for Config {
             channel_parents: Vec::new(),
             category_order: Vec::new(),
             last_channels: Vec::new(),
+            path_override: None,
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),
             audio_output: None,
@@ -227,11 +233,21 @@ impl Config {
         config
     }
 
+    /// The file this config persists to (override for tests).
+    pub fn file_path(&self) -> PathBuf {
+        self.path_override.clone().unwrap_or_else(Self::path)
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
-        let dir = config_dir();
-        std::fs::create_dir_all(&dir)?;
-        let path = Self::path();
-        let tmp = path.with_extension("json.tmp");
+        let path = self.file_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Unique temp name: parallel saves (e.g. tests) must not collide
+        // on one shared .json.tmp like they used to.
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
 
         // Ephemeral sessions are never written; remap the active index.
         let active_token = self.active_account.and_then(|i| self.accounts.get(i)).map(|a| a.token.clone());

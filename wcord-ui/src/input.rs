@@ -2840,7 +2840,7 @@ mod tests {
             "http://127.0.0.1:1".into(),
             None,
         );
-        let mut app = WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker);
+        let mut app = WcordApp::new(network, test_config(), TextMeasurer::new(7.5, 9.6), waker);
         app.screen = Screen::Main;
         let guild: Guild = serde_json::from_value(serde_json::json!({
             "id": "10",
@@ -2872,6 +2872,19 @@ mod tests {
         assert_eq!(app.active_channel, Some(12));
     }
 
+    /// Config isolated to a unique temp file, so save_config() calls in
+    /// tests can never clobber the user's real config (or race each other).
+    fn test_config() -> wcord_core::Config {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut config = wcord_core::Config::default();
+        config.path_override = Some(
+            std::env::temp_dir().join(format!("wcord-test-config-{}-{n}.json", std::process::id())),
+        );
+        config
+    }
+
     /// A main-screen app with one guild, one text channel and one message.
     fn chat_app() -> crate::app::WcordApp {
         use crate::app::{Screen, WcordApp};
@@ -2883,7 +2896,7 @@ mod tests {
 
         let waker: wcord_core::Waker = Arc::new(|| {});
         let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
-        let mut app = WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker);
+        let mut app = WcordApp::new(network, test_config(), TextMeasurer::new(7.5, 9.6), waker);
         app.screen = Screen::Main;
         let guild: Guild = serde_json::from_value(serde_json::json!({
             "id": "10",
@@ -3447,7 +3460,7 @@ mod tests {
 
         let waker: wcord_core::Waker = Arc::new(|| {});
         let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
-        let mut app = WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker);
+        let mut app = WcordApp::new(network, test_config(), TextMeasurer::new(7.5, 9.6), waker);
         app.screen = Screen::Main;
         let guild: Guild = serde_json::from_value(serde_json::json!({
             "id": "10",
@@ -3489,7 +3502,7 @@ mod tests {
 
         let waker: wcord_core::Waker = Arc::new(|| {});
         let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
-        let mut app = WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker);
+        let mut app = WcordApp::new(network, test_config(), TextMeasurer::new(7.5, 9.6), waker);
         app.screen = Screen::Main;
         let guild: Guild = serde_json::from_value(serde_json::json!({
             "id": "10",
@@ -4689,6 +4702,24 @@ mod tests {
         app.select_guild(Some(10));
         assert_ne!(app.active_channel, Some(999_999));
         assert!(app.active_channel.is_some(), "falls back to a real channel");
+
+        // DMs persist under guild key 0 and restore on entering DM view.
+        use wcord_core::discord::model::Channel;
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1,
+            "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        app.select_channel(30);
+        assert!(
+            app.config.last_channels.contains(&(0, 30)),
+            "DM selection persisted under guild 0: {:?}",
+            app.config.last_channels
+        );
+        app.active_guild = Some(10);
+        app.select_guild(None);
+        assert_eq!(app.active_channel, Some(30), "last DM restored");
     }
 
     #[test]

@@ -13,6 +13,18 @@ use wcord_core::{Config, Network};
 use wcord_ui::app::{invite_code, reorder_guilds, toggle_gif, GifPicker, LoginField, Pending, Screen, WcordApp};
 use yhandi_engine::ui::{TextMeasurer, UiCanvas};
 
+/// Config isolated to a unique temp file (never the user's real config).
+fn test_config() -> Config {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut config = Config::default();
+    config.path_override = Some(
+        std::env::temp_dir().join(format!("wcord-test-config-{}-{n}.json", std::process::id())),
+    );
+    config
+}
+
 fn test_app() -> WcordApp {
     let waker: wcord_core::Waker = Arc::new(|| {});
     let network = Network::spawn(
@@ -21,7 +33,7 @@ fn test_app() -> WcordApp {
         "http://127.0.0.1:1".into(),
         None,
     );
-    WcordApp::new(network, Config::default(), TextMeasurer::new(7.5, 9.6), waker)
+    WcordApp::new(network, test_config(), TextMeasurer::new(7.5, 9.6), waker)
 }
 
 fn test_canvas() -> UiCanvas {

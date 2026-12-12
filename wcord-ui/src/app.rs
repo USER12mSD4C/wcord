@@ -2120,20 +2120,21 @@ impl WcordApp {
         }
         let mut persist_last_channel = false;
         if let Some(channel) = self.state.channel(channel_id) {
+            let guild_key = channel.guild_id.unwrap_or(0);
             if let Some(guild_id) = channel.guild_id {
                 self.active_guild = Some(guild_id);
-                // Voice channels are views, not readable history: do not
-                // restore into them on the next visit.
-                if channel.is_text_like() {
-                    let changed = self.last_channel.get(&guild_id).copied() != Some(channel_id);
-                    self.last_channel.insert(guild_id, channel_id);
-                    if changed {
-                        self.config
-                            .last_channels
-                            .retain(|(guild, _)| *guild != guild_id);
-                        self.config.last_channels.push((guild_id, channel_id));
-                        persist_last_channel = true;
-                    }
+            }
+            // Voice channels are views, not readable history: do not
+            // restore into them on the next visit. DMs key under guild 0.
+            if channel.is_text_like() {
+                let changed = self.last_channel.get(&guild_key).copied() != Some(channel_id);
+                self.last_channel.insert(guild_key, channel_id);
+                if changed {
+                    self.config
+                        .last_channels
+                        .retain(|(guild, _)| *guild != guild_key);
+                    self.config.last_channels.push((guild_key, channel_id));
+                    persist_last_channel = true;
                 }
             }
             // Threads are not readable until the account joins them, and
@@ -2220,7 +2221,12 @@ impl WcordApp {
                 }
             }
             None => {
-                if let Some(id) = self.state.dm_channels().first().copied() {
+                let restored = self
+                    .last_channel
+                    .get(&0)
+                    .copied()
+                    .filter(|id| self.state.channel(*id).map(|c| c.is_dm()).unwrap_or(false));
+                if let Some(id) = restored.or_else(|| self.state.dm_channels().first().copied()) {
                     self.select_channel(id);
                 } else {
                     self.active_channel = None;
