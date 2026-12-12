@@ -1588,7 +1588,15 @@ impl WcordApp {
             return;
         }
         if self.screen_picker.is_some() {
-            if self.hit.screen_picker_portal.contains(position) {
+            if self.hit.share_fps30.w > 0.0 && self.hit.share_fps30.contains(position) {
+                self.config.share_fps = 30;
+                self.save_config();
+                self.dirty = true;
+            } else if self.hit.share_fps60.w > 0.0 && self.hit.share_fps60.contains(position) {
+                self.config.share_fps = 60;
+                self.save_config();
+                self.dirty = true;
+            } else if self.hit.screen_picker_portal.contains(position) {
                 self.start_portal_screen_share();
             } else if let Some((index, _)) = self.hit.screen_picker_rows.iter().find(|(_, rect)| rect.contains(position)) {
                 let index = *index;
@@ -3882,6 +3890,22 @@ mod tests {
         app.on_click(glam::Vec2::new(dm_row.x + 10.0, dm_row.y + 10.0));
         assert!(app.forward_picker.is_none(), "picker closes after sending");
         assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "forward request queued");
+    }
+
+    #[test]
+    fn screen_picker_fps_buttons_set_share_fps() {
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.screen_picker = Some(Vec::new());
+        app.draw(&mut canvas);
+        assert!(app.hit.share_fps60.w > 0.0, "fps buttons drawn");
+        let btn = app.hit.share_fps60;
+        app.on_click(glam::Vec2::new(btn.x + 10.0, btn.y + 10.0));
+        assert_eq!(app.config.share_fps, 60);
+        assert!(app.screen_picker.is_some(), "picker stays open");
+        let btn30 = app.hit.share_fps30;
+        app.on_click(glam::Vec2::new(btn30.x + 10.0, btn30.y + 10.0));
+        assert_eq!(app.config.share_fps, 30);
     }
 
     #[test]

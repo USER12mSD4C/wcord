@@ -247,6 +247,11 @@ impl Network {
         let _ = self.voice_tx.send(VoiceCommand::StopScreenShare);
     }
 
+    /// Deafen locally: incoming audio is not played while true.
+    pub fn set_deafened(&self, deafened: bool) {
+        let _ = self.voice_tx.send(VoiceCommand::SetDeafened { deafened });
+    }
+
     /// Set one user's playback volume multiplier (1.0 = unchanged).
     pub fn set_user_volume(&self, user_id: Snowflake, volume: f32) {
         let _ = self.voice_tx.send(VoiceCommand::SetUserVolume { user_id, volume });

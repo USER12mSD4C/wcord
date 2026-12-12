@@ -3719,7 +3719,7 @@ impl WcordApp {
     fn draw_screen_picker(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(sources) = self.screen_picker.clone() else { return };
         paint.rect(screen, [0.0, 0.0, 0.0, 0.6]);
-        let panel_h = 56.0 + (sources.len() as f32 + 1.0) * 30.0;
+        let panel_h = 92.0 + (sources.len() as f32 + 1.0) * 30.0;
         let panel = Rect::new(
             screen.x + (screen.w - 480.0) / 2.0,
             screen.y + ((screen.h - panel_h) / 2.0).max(12.0),
@@ -3758,6 +3758,27 @@ impl WcordApp {
         );
         self.hit.screen_picker_portal = portal_row;
         y += 30.0;
+        // Frame rate selector (applies to both capture paths).
+        paint.text_top(panel.x + 20.0, y + 5.0, "Frame rate", 11.0, self.theme.text_muted, false);
+        for (fps, label, xoff) in [(30u32, "30 FPS", 0.0f32), (60u32, "60 FPS", 74.0f32)] {
+            let btn = Rect::new(panel.x + 90.0 + xoff, y, 66.0, 24.0);
+            let selected = self.config.share_fps == fps;
+            paint.rounded(
+                btn,
+                6.0,
+                if selected {
+                    self.theme.accent
+                } else if hovered(self.mouse, btn) {
+                    self.theme.background_hover
+                } else {
+                    self.theme.background_selected
+                },
+            );
+            paint.centered_text(btn.x + btn.w / 2.0, btn.y + 7.0, label, 11.0, if selected { [1.0; 4] } else { self.theme.text_normal }, true);
+        }
+        self.hit.share_fps30 = Rect::new(panel.x + 90.0, y, 66.0, 24.0);
+        self.hit.share_fps60 = Rect::new(panel.x + 164.0, y, 66.0, 24.0);
+        y += 36.0;
         for (index, source) in sources.iter().enumerate() {
             let row = Rect::new(panel.x + 10.0, y, panel.w - 20.0, 26.0);
             if hovered(self.mouse, row) {

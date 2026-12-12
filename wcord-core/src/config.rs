@@ -62,6 +62,9 @@ pub struct Config {
     /// Global UI zoom (1.0 = system scale). Everything, including text, is
     /// scaled by this.
     pub ui_scale: f32,
+    /// Screen-share frame rate (30 or 60).
+    #[serde(default = "default_share_fps")]
+    pub share_fps: u32,
     /// GIFs saved locally from the picker. Discord keeps its own favorites in
     /// account settings, which are not exposed through the public API.
     #[serde(default)]
@@ -99,6 +102,7 @@ impl Default for Config {
             vencord_dir: None,
             notifications: true,
             ui_scale: 1.15,
+            share_fps: 30,
             saved_gifs: Vec::new(),
             guild_order: Vec::new(),
             audio_output: None,
@@ -107,6 +111,10 @@ impl Default for Config {
             collapsed_categories: Vec::new(),
         }
     }
+}
+
+fn default_share_fps() -> u32 {
+    30
 }
 
 pub fn home_dir() -> PathBuf {
@@ -244,6 +252,15 @@ mod tests {
         let raw = serde_json::to_string(&config).unwrap();
         let parsed: Config = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.max_messages_per_channel, 42);
+    }
+
+    #[test]
+    fn share_fps_defaults_to_30_for_old_configs() {
+        let parsed: Config = serde_json::from_str(r#"{"theme":"x"}"#).unwrap();
+        assert_eq!(parsed.share_fps, 30);
+        assert_eq!(Config::default().share_fps, 30);
+        let custom: Config = serde_json::from_str(r#"{"share_fps":60}"#).unwrap();
+        assert_eq!(custom.share_fps, 60);
     }
 
     #[test]

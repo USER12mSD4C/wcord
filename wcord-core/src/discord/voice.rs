@@ -77,6 +77,8 @@ pub enum VoiceCommand {
     StopScreenShare,
     /// Mute or unmute the microphone.
     SetMute { muted: bool },
+    /// Deafen locally: incoming audio is not played while true.
+    SetDeafened { deafened: bool },
     /// Per-user playback volume multiplier (1.0 = unchanged, 0..=2).
     SetUserVolume { user_id: Snowflake, volume: f32 },
     /// Leave the current connection.
@@ -238,6 +240,7 @@ fn voice_session(
     let mut receiving = false;
     let mut server_addr: Option<SocketAddr> = None;
     let muted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut deafened = false;
     let mut _microphone: Option<MicSender> = None;
     // DAVE (E2EE) state: the MLS session, the negotiated protocol version
     // and the external sender package needed to (re)create it.
@@ -313,6 +316,9 @@ fn voice_session(
                 }
                 Ok(VoiceCommand::SetUserVolume { user_id, volume }) => {
                     user_volumes.insert(user_id, volume.clamp(0.0, 2.0));
+                }
+                Ok(VoiceCommand::SetDeafened { deafened: now_deafened }) => {
+                    deafened = now_deafened;
                 }
                 Ok(VoiceCommand::StartScreenShare { x, y, width, height, fps }) => {
                     if screen_share.is_none() {
@@ -843,12 +849,14 @@ fn voice_session(
                 receiving = true;
                 emit(VoiceEvent::Receiving { ssrc });
             }
-            if let Some(sink) = sink.as_mut() {
-                let gain = sender
-                    .and_then(|user| user_volumes.get(&user))
-                    .copied()
-                    .unwrap_or(1.0);
-                sink.play(&opus, gain);
+            if !deafened {
+                if let Some(sink) = sink.as_mut() {
+                    let gain = sender
+                        .and_then(|user| user_volumes.get(&user))
+                        .copied()
+                        .unwrap_or(1.0);
+                    sink.play(&opus, gain);
+                }
             }
         }
     }

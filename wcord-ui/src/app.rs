@@ -498,6 +498,8 @@ pub struct Hitboxes {
     pub stream_watch: Vec<(String, Rect)>,
     pub screen_picker_rows: Vec<(usize, Rect)>,
     pub screen_picker_close: Rect,
+    pub share_fps30: Rect,
+    pub share_fps60: Rect,
     pub screen_picker_panel: Rect,
     pub screen_picker_portal: Rect,
     /// Right-click menu entries, by index.
@@ -4019,7 +4021,7 @@ impl WcordApp {
         self.screen_picker = None;
         self.camera_on = false;
         self.screen_sharing = true;
-        self.network.start_screen_share_portal(30);
+        self.network.start_screen_share_portal(self.config.share_fps);
         self.status_line = "choose a screen in the system dialog".into();
         self.dirty = true;
     }
@@ -4038,7 +4040,7 @@ impl WcordApp {
             ),
             None => (0, 0, self.viewport.0.max(320.0) as u32, self.viewport.1.max(240.0) as u32),
         };
-        self.network.start_screen_share(x, y, width, height, 30);
+        self.network.start_screen_share(x, y, width, height, self.config.share_fps);
         self.status_line = "sharing screen".into();
         self.dirty = true;
     }
@@ -4058,6 +4060,7 @@ impl WcordApp {
         }
         // Deafened means we send nothing either.
         self.network.voice_set_mute(self.self_mute || self.self_deaf);
+        self.network.set_deafened(self.self_deaf);
         self.dirty = true;
     }
 
@@ -4092,6 +4095,7 @@ impl WcordApp {
         for (user_id, volume) in &self.user_volumes {
             self.network.set_user_volume(*user_id, *volume);
         }
+        self.network.set_deafened(self.self_deaf);
     }
 
     /// Apply one event from the voice worker.
