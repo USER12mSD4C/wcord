@@ -107,6 +107,8 @@ pub enum VoiceEvent {
     VideoWaiting { dropped: u64 },
     Disconnected,
     Error(String),
+    /// A non-fatal share/camera failure: the voice call itself stays up.
+    ShareError(String),
 }
 
 enum SessionEnd {
@@ -279,21 +281,25 @@ fn voice_session(
             match receiver.try_recv() {
                 Ok(Ok(cast)) => {
                     let (width, height) = (cast.width, cast.height);
-                    debug!(
+                    log::info!(
                         "voice: portal picked node {} at {width}x{height}",
                         cast.node_id
                     );
-                    match pipewire_encoder(cast, portal_fps) {
+                    match pipewire_encoder(cast, portal_fps, event_tx.clone()) {
                         Ok(encoder) => pending_encoder = Some((encoder, width, height, portal_fps, "screen")),
                         Err(error) => {
-                            debug!("voice: screen share: {error}");
-                            emit(VoiceEvent::Error(format!("screen share: {error}")));
+                            log::warn!("voice: screen share: {error}");
+                            emit(VoiceEvent::ShareError(format!("screen share: {error}")));
                         }
                     }
                 }
                 Ok(Err(error)) => {
-                    debug!("voice: portal: {error}");
-                    emit(VoiceEvent::Error(format!("screen share: {error}")));
+                    // A user cancel lands here too; that is not a failure,
+                    // so it gets a log line but no error toast.
+                    log::info!("voice: portal: {error}");
+                    if !error.contains("cancelled") {
+                        emit(VoiceEvent::ShareError(format!("screen share: {error}")));
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => portal_request = Some(receiver),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
@@ -328,11 +334,11 @@ fn voice_session(
                                 Ok(encoder) => pending_encoder = Some((encoder, width, height, fps, "screen")),
                                 Err(error) => {
                                     debug!("voice: screen share: {error}");
-                                    emit(VoiceEvent::Error(format!("screen share: {error}")));
+                                    emit(VoiceEvent::ShareError(format!("screen share: {error}")));
                                 }
                             }
                         } else {
-                            emit(VoiceEvent::Error("screen share: voice connection is not ready".into()));
+                            emit(VoiceEvent::ShareError("screen share: voice connection is not ready".into()));
                         }
                     }
                 }
@@ -355,11 +361,11 @@ fn voice_session(
                             Ok(encoder) => pending_encoder = Some((encoder, 1280, 720, fps, "video")),
                             Err(error) => {
                                 debug!("voice: camera: {error}");
-                                emit(VoiceEvent::Error(format!("camera: {error}")));
+                                emit(VoiceEvent::ShareError(format!("camera: {error}")));
                             }
                         }
                     } else {
-                        emit(VoiceEvent::Error("camera: voice connection is not ready".into()));
+                        emit(VoiceEvent::ShareError("camera: voice connection is not ready".into()));
                     }
                 }
                 Ok(VoiceCommand::StopScreenShare) => screen_share = None,
@@ -413,7 +419,7 @@ fn voice_session(
                         ));
                     }
                 } else {
-                    emit(VoiceEvent::Error("screen share: voice connection is not ready".into()));
+                    emit(VoiceEvent::ShareError("screen share: voice connection is not ready".into()));
                 }
             }
         }
@@ -1257,7 +1263,11 @@ impl Drop for VideoSender {
 /// A PipeWire thread pulls I420 frames from the stream and hands them to a
 /// writer thread feeding ffmpeg's stdin; the returned encoder yields NALs.
 /// Dropping the encoder kills ffmpeg, which cascades the threads to a stop.
-fn pipewire_encoder(cast: crate::portal::ScreenCastStream, fps: u32) -> Result<H264Encoder, String> {
+fn pipewire_encoder(
+    cast: crate::portal::ScreenCastStream,
+    fps: u32,
+    events: Sender<VoiceEvent>,
+) -> Result<H264Encoder, String> {
     let node_id = cast.node_id;
     let width = cast.width.max(2) & !1;
     let height = cast.height.max(2) & !1;
@@ -1268,6 +1278,12 @@ fn pipewire_encoder(cast: crate::portal::ScreenCastStream, fps: u32) -> Result<H
         Some(node_id),
         VideoFormat { width, height, fps },
     )?;
+    // Capture streams start paused; without activation the portal node
+    // never delivers frames and the share silently sends nothing.
+    if !stream.set_active(true) {
+        return Err("pipewire: could not activate the capture stream".into());
+    }
+    log::info!("voice: screen share capture started (node {node_id}, {width}x{height}@{fps})");
     let (encoder, mut stdin) = H264Encoder::spawn_raw(width, height, fps)?;
     let (frames, incoming) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
     std::thread::Builder::new()
@@ -1275,18 +1291,32 @@ fn pipewire_encoder(cast: crate::portal::ScreenCastStream, fps: u32) -> Result<H
         .spawn(move || {
             let mut last_error: Option<String> = None;
             let mut logged_first_frame = false;
+            let started = std::time::Instant::now();
+            let mut reported_dead = false;
             loop {
                 stream.iterate(20);
-                // Surface negotiation errors once instead of spamming.
+                // Surface negotiation errors once instead of spamming, and
+                // tell the UI instead of failing silently forever.
                 if let Some(error) = stream.error() {
                     if last_error.as_deref() != Some(error.as_str()) {
-                        log::debug!("pipewire capture: {error}");
+                        log::warn!("pipewire capture: {error}");
+                        if !reported_dead {
+                            reported_dead = true;
+                            let _ = events.send(VoiceEvent::ShareError(format!("screen share: {error}")));
+                        }
                         last_error = Some(error);
                     }
                 }
+                if !reported_dead && !logged_first_frame && started.elapsed() > std::time::Duration::from_secs(5) {
+                    reported_dead = true;
+                    log::warn!("pipewire capture: no frames after 5s (state {})", stream.state());
+                    let _ = events.send(VoiceEvent::ShareError(
+                        "screen share: no frames received from the screen (format negotiation failed?)".into(),
+                    ));
+                }
                 while let Some(frame) = stream.next_frame() {
                     if !logged_first_frame {
-                        log::debug!("pipewire capture: first frame {} bytes", frame.len());
+                        log::info!("pipewire capture: first frame {} bytes", frame.len());
                         logged_first_frame = true;
                     }
                     match frames.try_send(frame) {
@@ -1331,6 +1361,7 @@ fn mic_loop(
         // OPUS_APPLICATION_VOIP keeps latency low and tunes for speech.
         let encoder = opus_encoder_create(48_000, 2, 2_048, &mut error);
         if encoder.is_null() || error != 0 {
+            log::warn!("voice: opus encoder create failed (error {error}) - microphone will not send");
             return;
         }
         let spec = PaSampleSpec { format: 3 /* S16LE */, rate: 48_000, channels: 2 };
@@ -1339,6 +1370,7 @@ fn mic_loop(
         map.map[1] = 2;
         // A NULL device fails on some PipeWire servers; resolve the default.
         let device = device.or_else(crate::devices::default_input);
+        let device_name = device.clone();
         let device = device.and_then(|name| std::ffi::CString::new(name).ok());
         let device = device.as_ref().map(|name| name.as_ptr()).unwrap_or(std::ptr::null());
         let stream = pa_simple_new(
@@ -1353,18 +1385,26 @@ fn mic_loop(
             &mut error,
         );
         if stream.is_null() {
+            log::warn!(
+                "voice: microphone open failed (error {error}, device {device_name:?}) - others will not hear you"
+            );
             opus_encoder_destroy(encoder);
             return;
         }
+        log::info!("voice: microphone capturing (device {device_name:?})");
         let mut pcm = [0i16; FRAME_SAMPLES * 2];
         let mut encoded = [0u8; 4000];
         let mut sequence: u16 = 0;
         let mut timestamp: u32 = 0;
         let mut counter: u32 = 0;
+        let mut sent_packets: u64 = 0;
+        let mut dave_drops: u64 = 0;
+        let mut send_reported = false;
         while !stop.load(Ordering::Relaxed) {
             let mut error = 0i32;
             let bytes = std::mem::size_of_val(&pcm);
             if pa_simple_read(stream, pcm.as_mut_ptr() as *mut u8, bytes, &mut error) < 0 {
+                log::warn!("voice: microphone read failed (error {error}) - capture stopped");
                 break;
             }
             if muted.load(Ordering::Relaxed) {
@@ -1380,14 +1420,39 @@ fn mic_loop(
                     Some(session) => match session.encrypt_opus(&encoded[..len as usize]) {
                         Ok(encrypted) => encrypted.into_owned(),
                         // Keys are not ready yet: do not send plaintext.
-                        Err(_) => continue,
+                        // Counted so a never-ready DAVE session is visible
+                        // in the log instead of silently swallowing all audio.
+                        Err(error) => {
+                            dave_drops += 1;
+                            if dave_drops == 1 {
+                                log::warn!("voice: DAVE not ready, dropping mic audio: {error}");
+                            } else if dave_drops % 500 == 0 {
+                                log::warn!("voice: DAVE still not ready ({dave_drops} mic packets dropped)");
+                            }
+                            continue;
+                        }
                     },
                     None => encoded[..len as usize].to_vec(),
                 }
             };
             let header = rtp_header(sequence, timestamp, ssrc);
             let packet = encrypt_packet(&key, counter, &header, &payload);
-            let _ = socket.send_to(&packet, server);
+            match socket.send_to(&packet, server) {
+                Ok(_) => {
+                    sent_packets += 1;
+                    if sent_packets == 1 {
+                        log::info!("voice: microphone sending to {server}");
+                    } else if sent_packets % 500 == 0 {
+                        log::debug!("voice: microphone sent {sent_packets} packets");
+                    }
+                }
+                Err(error) => {
+                    if !send_reported {
+                        send_reported = true;
+                        log::warn!("voice: microphone send failed: {error}");
+                    }
+                }
+            }
             sequence = sequence.wrapping_add(1);
             timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
             counter = counter.wrapping_add(1);

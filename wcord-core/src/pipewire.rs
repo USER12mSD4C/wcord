@@ -157,6 +157,18 @@ const SPA_FORMAT_VIDEO_FRAMERATE: u32 = 131076;
 const SPA_MEDIA_TYPE_VIDEO: u32 = 2;
 const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
 const SPA_VIDEO_FORMAT_I420: u32 = 2;
+const SPA_VIDEO_FORMAT_RGBX: u32 = 7;
+const SPA_VIDEO_FORMAT_BGRX: u32 = 8;
+const SPA_VIDEO_FORMAT_XRGB: u32 = 9;
+const SPA_VIDEO_FORMAT_XBGR: u32 = 10;
+const SPA_VIDEO_FORMAT_RGBA: u32 = 11;
+const SPA_VIDEO_FORMAT_BGRA: u32 = 12;
+const SPA_VIDEO_FORMAT_ARGB: u32 = 13;
+const SPA_VIDEO_FORMAT_ABGR: u32 = 14;
+const SPA_VIDEO_FORMAT_RGB: u32 = 15;
+const SPA_VIDEO_FORMAT_BGR: u32 = 16;
+const SPA_TYPE_CHOICE: u32 = 19;
+const SPA_CHOICE_ENUM: u32 = 3;
 
 const PW_DIRECTION_INPUT: i32 = 0;
 const PW_DIRECTION_OUTPUT: i32 = 1;
@@ -266,6 +278,52 @@ impl PodBuilder {
         self.pod_end(start);
     }
 
+    /// A choice property: `SPA_TYPE_CHOICE` (Enum) wrapping Id values.
+    /// The first value is the default; the node picks one it supports.
+    fn prop_choice_ids(&mut self, key: u32, values: &[u32]) {
+        self.prop_begin(key);
+        let start = self.pod_begin(SPA_TYPE_CHOICE);
+        self.data.extend_from_slice(&SPA_CHOICE_ENUM.to_ne_bytes());
+        self.data.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        // Child pod header describing each value element.
+        self.data.extend_from_slice(&4u32.to_ne_bytes());
+        self.data.extend_from_slice(&SPA_TYPE_ID.to_ne_bytes());
+        for value in values {
+            self.data.extend_from_slice(&value.to_ne_bytes());
+        }
+        self.pod_end(start);
+    }
+
+    /// Enum-format pod offering several raw layouts. Portal screen nodes
+    /// commonly offer only BGRx/BGRA (not I420), so a capture must accept
+    /// what the node has and convert; see `planes_to_i420`.
+    fn video_format_choice(format: VideoFormat) -> Vec<u8> {
+        let mut builder = Self::default();
+        let object = builder.object_begin(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT);
+        builder.prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+        builder.prop_id(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+        builder.prop_choice_ids(
+            SPA_FORMAT_VIDEO_FORMAT,
+            &[
+                SPA_VIDEO_FORMAT_BGRX,
+                SPA_VIDEO_FORMAT_BGRA,
+                SPA_VIDEO_FORMAT_RGBX,
+                SPA_VIDEO_FORMAT_RGBA,
+                SPA_VIDEO_FORMAT_XBGR,
+                SPA_VIDEO_FORMAT_XRGB,
+                SPA_VIDEO_FORMAT_ABGR,
+                SPA_VIDEO_FORMAT_ARGB,
+                SPA_VIDEO_FORMAT_I420,
+                SPA_VIDEO_FORMAT_BGR,
+                SPA_VIDEO_FORMAT_RGB,
+            ],
+        );
+        builder.prop_rectangle(SPA_FORMAT_VIDEO_SIZE, format.width, format.height);
+        builder.prop_fraction(SPA_FORMAT_VIDEO_FRAMERATE, format.fps, 1);
+        builder.pod_end(object);
+        builder.data
+    }
+
     /// A `SPA_TYPE_OBJECT_Format` enum-format pod for raw I420 video.
     fn video_format(format: VideoFormat) -> Vec<u8> {
         let mut builder = Self::default();
@@ -285,17 +343,165 @@ impl PodBuilder {
         let object = builder.object_begin(SPA_TYPE_OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS);
         builder.prop_int(SPA_PARAM_BUFFERS_BUFFERS, 4);
         builder.prop_int(SPA_PARAM_BUFFERS_BLOCKS, 1);
-        builder.prop_int(SPA_PARAM_BUFFERS_SIZE, format.frame_size() as i32);
+        // Portal nodes may deliver packed 32-bit pixels (4 bytes/px), larger
+        // than packed I420: ask for enough room for either layout.
+        let want = format.frame_size().max(format.width as usize * format.height as usize * 4);
+        builder.prop_int(SPA_PARAM_BUFFERS_SIZE, want as i32);
         builder.prop_int(SPA_PARAM_BUFFERS_STRIDE, format.width as i32);
         builder.pod_end(object);
         builder.data
     }
 }
 
+/// Byte offsets (R, G, B) and bytes-per-pixel for packed RGB layouts.
+/// Names follow GStreamer memory order (BGRx = [B, G, R, x] in memory).
+fn packed_rgb_offsets(format: u32) -> Option<(usize, usize, usize, usize)> {
+    Some(match format {
+        SPA_VIDEO_FORMAT_RGBX | SPA_VIDEO_FORMAT_RGBA => (0, 1, 2, 4),
+        SPA_VIDEO_FORMAT_BGRX | SPA_VIDEO_FORMAT_BGRA => (2, 1, 0, 4),
+        SPA_VIDEO_FORMAT_XRGB | SPA_VIDEO_FORMAT_ARGB => (1, 2, 3, 4),
+        SPA_VIDEO_FORMAT_XBGR | SPA_VIDEO_FORMAT_ABGR => (3, 2, 1, 4),
+        SPA_VIDEO_FORMAT_RGB => (0, 1, 2, 3),
+        SPA_VIDEO_FORMAT_BGR => (2, 1, 0, 3),
+        _ => return None,
+    })
+}
+
+fn copy_plane_rows(dst: &mut [u8], src: &[u8], stride: usize, row_bytes: usize, rows: usize) -> bool {
+    if stride == 0 || rows == 0 {
+        return false;
+    }
+    if src.len() < stride * (rows - 1) + row_bytes || dst.len() < row_bytes * rows {
+        return false;
+    }
+    for row in 0..rows {
+        dst[row * row_bytes..(row + 1) * row_bytes]
+            .copy_from_slice(&src[row * stride..row * stride + row_bytes]);
+    }
+    true
+}
+
+/// Convert one captured buffer (any negotiated layout, possibly strided or
+/// multi-plane dma-buf) into packed I420 of exactly `width*height*3/2`
+/// bytes, which is what the H264 encoder's stdin expects.
+fn planes_to_i420(
+    format: u32,
+    width: u32,
+    height: u32,
+    planes: &[(i32, &[u8])],
+) -> Option<Vec<u8>> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || planes.is_empty() {
+        return None;
+    }
+    let mut out = vec![0u8; w * h * 3 / 2];
+    let (y_dst, rest) = out.split_at_mut(w * h);
+    let (u_dst, v_dst) = rest.split_at_mut(w * h / 4);
+    if format == SPA_VIDEO_FORMAT_I420 {
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let stride_of = |index: usize, fallback: usize| {
+            let stride = planes.get(index).map(|(stride, _)| *stride).unwrap_or(0);
+            if stride > 0 { stride as usize } else { fallback }
+        };
+        let ok = if planes.len() >= 3 {
+            copy_plane_rows(y_dst, planes[0].1, stride_of(0, w), w, h)
+                && copy_plane_rows(u_dst, planes[1].1, stride_of(1, cw), cw, ch)
+                && copy_plane_rows(v_dst, planes[2].1, stride_of(2, cw), cw, ch)
+        } else {
+            let data = planes[0].1;
+            let ys = stride_of(0, w);
+            let cs = if ys >= 2 { ys / 2 } else { cw };
+            let u_off = ys * h;
+            let v_off = u_off + cs * ch;
+            if data.len() < v_off + cs * ch {
+                false
+            } else {
+                copy_plane_rows(y_dst, data, ys, w, h)
+                    && copy_plane_rows(u_dst, &data[u_off..], cs, cw, ch)
+                    && copy_plane_rows(v_dst, &data[v_off..], cs, cw, ch)
+            }
+        };
+        return ok.then_some(out);
+    }
+    let (ro, go, bo, bpp) = packed_rgb_offsets(format)?;
+    let (stride, data) = planes[0];
+    let stride = if stride > 0 { stride as usize } else { w * bpp };
+    let pixel = |x: usize, y: usize| -> Option<(i32, i32, i32)> {
+        let base = y * stride + x * bpp;
+        let need = base + bpp.max(ro + 1).max(go + 1).max(bo + 1);
+        if need > data.len() {
+            return None;
+        }
+        Some((data[base + ro] as i32, data[base + go] as i32, data[base + bo] as i32))
+    };
+    let clamp = |v: i32| v.clamp(0, 255) as u8;
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b) = pixel(x, y)?;
+            y_dst[y * w + x] = clamp(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+        }
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let (mut r, mut g, mut b, mut n) = (0i32, 0i32, 0i32, 0i32);
+            for dy in 0..2usize {
+                for dx in 0..2usize {
+                    if let Some((pr, pg, pb)) = pixel((cx * 2 + dx).min(w - 1), (cy * 2 + dy).min(h - 1)) {
+                        r += pr;
+                        g += pg;
+                        b += pb;
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                return None;
+            }
+            let (r, g, b) = (r / n, g / n, b / n);
+            u_dst[cy * cw + cx] = clamp(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            v_dst[cy * cw + cx] = clamp(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+        }
+    }
+    Some(out)
+}
+
+/// Parse a negotiated EnumFormat pod into `(video_format, width, height)`.
+/// Bounds-checked; returns `None` for anything unexpected.
+fn parse_format_pod(bytes: &[u8]) -> Option<(u32, u32, u32)> {
+    let rd = |off: usize| -> Option<u32> {
+        bytes.get(off..off + 4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
+    };
+    let total = rd(0)? as usize + 8;
+    if total < 16 || total > bytes.len() || rd(4)? != SPA_TYPE_OBJECT {
+        return None;
+    }
+    let (mut format, mut width, mut height) = (None, None, None);
+    let mut off = 16usize;
+    while off + 16 <= total {
+        let key = rd(off)?;
+        let voff = off + 8;
+        let vsize = rd(voff)? as usize;
+        let vtype = rd(voff + 4)?;
+        let vbody = voff + 8;
+        if key == SPA_FORMAT_VIDEO_FORMAT && vtype == SPA_TYPE_ID {
+            format = rd(vbody);
+        } else if key == SPA_FORMAT_VIDEO_SIZE && vtype == SPA_TYPE_RECTANGLE {
+            width = rd(vbody).map(|v| v as i32 as u32);
+            height = rd(vbody + 4).map(|v| v as i32 as u32);
+        }
+        let next = voff + 8 + vsize;
+        off = (next + 7) & !7;
+    }
+    Some((format?, width?, height?))
+}
+
 enum StreamRole {
     Capture {
         frames: VecDeque<Vec<u8>>,
         max_queued: usize,
+        format: VideoFormat,
     },
     Source {
         format: VideoFormat,
@@ -311,6 +517,27 @@ struct StreamContext {
     state: i32,
     error: Option<String>,
     frames_received: u64,
+    /// `(format, width, height)` from the negotiated EnumFormat param.
+    negotiated: Option<(u32, u32, u32)>,
+}
+
+extern "C" fn on_param_changed(data: *mut c_void, id: u32, pod: *const SpaPod) {
+    if pod.is_null() || id != SPA_PARAM_ENUM_FORMAT {
+        return;
+    }
+    let context = unsafe { &mut *(data as *mut StreamContext) };
+    let header = unsafe { &*pod };
+    let len = header.size as usize + 8;
+    if len == 8 || len > 4096 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pod as *const u8, len) };
+    if let Some(parsed) = parse_format_pod(bytes) {
+        if context.negotiated != Some(parsed) {
+            log::debug!("pipewire: negotiated format {} at {}x{}", parsed.0, parsed.1, parsed.2);
+            context.negotiated = Some(parsed);
+        }
+    }
 }
 
 extern "C" fn on_state_changed(data: *mut c_void, _old: i32, state: i32, error: *const i8) {
@@ -332,8 +559,9 @@ extern "C" fn on_process(data: *mut c_void) {
     if stream.is_null() {
         return;
     }
+    let negotiated = context.negotiated;
     match &mut context.role {
-        StreamRole::Capture { frames, max_queued } => loop {
+        StreamRole::Capture { frames, max_queued, format } => loop {
             let buffer = unsafe { pw_stream_dequeue_buffer(stream) };
             if buffer.is_null() {
                 break;
@@ -341,22 +569,32 @@ extern "C" fn on_process(data: *mut c_void) {
             unsafe {
                 let spa_buffer = &*(*buffer).buffer;
                 if spa_buffer.n_datas > 0 && !spa_buffer.datas.is_null() {
-                    let plane = &*spa_buffer.datas;
-                    if !plane.data.is_null() && !plane.chunk.is_null() {
+                    let n_datas = (spa_buffer.n_datas as usize).min(4);
+                    let mut planes: Vec<(i32, &[u8])> = Vec::with_capacity(n_datas);
+                    for index in 0..n_datas {
+                        let plane = &*spa_buffer.datas.add(index);
+                        if plane.data.is_null() || plane.chunk.is_null() {
+                            continue;
+                        }
                         let chunk = &*plane.chunk;
                         let offset = chunk.offset as usize;
                         let size = chunk.size as usize;
-                        if size > 0 && offset + size <= plane.maxsize as usize {
-                            let bytes = std::slice::from_raw_parts(
-                                (plane.data as *const u8).add(offset),
-                                size,
-                            );
-                            frames.push_back(bytes.to_vec());
-                            if frames.len() > *max_queued {
-                                frames.pop_front();
-                            }
-                            context.frames_received += 1;
+                        if size == 0 || offset + size > plane.maxsize as usize {
+                            continue;
                         }
+                        let bytes = std::slice::from_raw_parts(
+                            (plane.data as *const u8).add(offset),
+                            size,
+                        );
+                        planes.push((chunk.stride, bytes));
+                    }
+                    let (fmt, pw, ph) = negotiated.unwrap_or((SPA_VIDEO_FORMAT_I420, format.width, format.height));
+                    if let Some(packed) = planes_to_i420(fmt, pw, ph, &planes) {
+                        frames.push_back(packed);
+                        if frames.len() > *max_queued {
+                            frames.pop_front();
+                        }
+                        context.frames_received += 1;
                     }
                 }
                 pw_stream_queue_buffer(stream, buffer);
@@ -408,7 +646,7 @@ static EVENTS: PwStreamEvents = PwStreamEvents {
     state_changed: Some(on_state_changed),
     control_info: None,
     io_changed: None,
-    param_changed: None,
+    param_changed: Some(on_param_changed),
     add_buffer: None,
     remove_buffer: None,
     process: Some(on_process),
@@ -502,7 +740,7 @@ impl Pipewire {
     ) -> Result<VideoStream, String> {
         let loop_ = unsafe { pw_main_loop_get_loop(self.inner.main_loop) };
         let role = match direction {
-            StreamDirection::Capture => StreamRole::Capture { frames: VecDeque::new(), max_queued: 4 },
+            StreamDirection::Capture => StreamRole::Capture { frames: VecDeque::new(), max_queued: 4, format },
             StreamDirection::Source => StreamRole::Source { format, produced: 0, limit: 120 },
         };
         let context = Box::new(StreamContext {
@@ -511,6 +749,7 @@ impl Pipewire {
             state: 0,
             error: None,
             frames_received: 0,
+            negotiated: None,
         });
         let context_ptr = Box::into_raw(context);
         let events = &EVENTS as *const PwStreamEvents;
@@ -525,7 +764,11 @@ impl Pipewire {
                 return Err("pipewire: stream".into());
             }
             (*context_ptr).stream = stream;
-            let format_bytes = PodBuilder::video_format(format);
+            let format_bytes = match direction {
+                // Capture must accept the node's layout (often BGRx-only).
+                StreamDirection::Capture => PodBuilder::video_format_choice(format),
+                StreamDirection::Source => PodBuilder::video_format(format),
+            };
             let buffers_bytes = PodBuilder::video_buffers(format);
             let pods: [*const SpaPod; 2] =
                 [format_bytes.as_ptr() as *const SpaPod, buffers_bytes.as_ptr() as *const SpaPod];
@@ -658,6 +901,72 @@ mod tests {
         // Width and height appear in the rectangle property.
         let needle: Vec<u8> = [1280u32, 720u32].iter().flat_map(|v| v.to_ne_bytes()).collect();
         assert!(bytes.windows(needle.len()).any(|window| window == needle));
+    }
+
+    #[test]
+    fn choice_format_pod_is_well_formed_and_parses_back() {
+        // The plain pod parses to its format/size.
+        let plain = PodBuilder::video_format(VideoFormat { width: 640, height: 360, fps: 30 });
+        assert_eq!(parse_format_pod(&plain), Some((SPA_VIDEO_FORMAT_I420, 640, 360)));
+        // Garbage is rejected, not panicked on.
+        assert_eq!(parse_format_pod(&[]), None);
+        assert_eq!(parse_format_pod(&[7u8; 64]), None);
+        // The choice pod is a well-formed object pod.
+        let choice = PodBuilder::video_format_choice(VideoFormat { width: 1920, height: 1080, fps: 60 });
+        assert_eq!(choice.len() % 8, 0);
+        let pod = unsafe { &*(choice.as_ptr() as *const SpaPod) };
+        assert_eq!(pod.type_, SPA_TYPE_OBJECT);
+        assert_eq!(pod.size as usize, choice.len() - 8);
+    }
+
+    #[test]
+    fn strided_i420_becomes_packed() {
+        // 4x2 I420 with Y stride 8 (padded), chroma stride 4.
+        let mut y = vec![0xEEu8; 16];
+        for row in 0..2 {
+            y[row * 8..row * 8 + 4].copy_from_slice(&[10, 20, 30, 40]);
+        }
+        let mut u = vec![0xEEu8; 4];
+        u[..2].copy_from_slice(&[100, 110]);
+        let mut v = vec![0xEEu8; 4];
+        v[..2].copy_from_slice(&[200, 210]);
+        let packed = planes_to_i420(SPA_VIDEO_FORMAT_I420, 4, 2, &[(8, &y), (4, &u), (4, &v)]).unwrap();
+        assert_eq!(packed.len(), 4 * 2 * 3 / 2);
+        assert_eq!(&packed[0..4], &[10, 20, 30, 40]);
+        assert_eq!(&packed[4..8], &[10, 20, 30, 40]);
+        assert_eq!(&packed[8..10], &[100, 110]);
+        assert_eq!(&packed[10..12], &[200, 210]);
+        // Single-plane strided I420.
+        let mut single = vec![0xEEu8; 8 * 2 + 4 * 1 + 4 * 1];
+        single[..16].copy_from_slice(&y);
+        single[16..20].copy_from_slice(&u);
+        single[20..24].copy_from_slice(&v);
+        let packed1 = planes_to_i420(SPA_VIDEO_FORMAT_I420, 4, 2, &[(8, &single)]).unwrap();
+        assert_eq!(packed1, packed);
+        // Truncated planes are rejected.
+        assert!(planes_to_i420(SPA_VIDEO_FORMAT_I420, 4, 2, &[(8, &y[..4])]).is_none());
+        assert!(planes_to_i420(999, 4, 2, &[(0, &y)]).is_none());
+    }
+
+    #[test]
+    fn bgrx_pixels_convert_to_i420() {
+        // 2x2 solid red in BGRx memory order [B,G,R,x] = [0,0,255,255].
+        let px = [0u8, 0, 255, 255];
+        let frame: Vec<u8> = px.iter().copied().cycle().take(4 * 4).collect();
+        let packed = planes_to_i420(SPA_VIDEO_FORMAT_BGRX, 2, 2, &[(8, &frame)]).unwrap();
+        assert_eq!(packed.len(), 6);
+        // BT.601 limited: pure red -> Y=82? R=255: Y=((66*255+128)>>8)+16 = 82.
+        assert!(packed[..4].iter().all(|v| *v == 82), "Y plane: {:?}", &packed[..4]);
+        // U for red ~90, V ~240.
+        assert!(packed[4] > 80 && packed[4] < 100, "U={}", packed[4]);
+        assert!(packed[5] > 230, "V={}", packed[5]);
+        // Strided BGRA with padding converts identically.
+        let mut padded = vec![0xEEu8; 32];
+        for row in 0..2 {
+            padded[row * 16..row * 16 + 8].copy_from_slice(&frame[row * 8..row * 8 + 8]);
+        }
+        let bgra = planes_to_i420(SPA_VIDEO_FORMAT_BGRA, 2, 2, &[(16, &padded)]).unwrap();
+        assert_eq!(bgra, packed);
     }
 
     #[test]

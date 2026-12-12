@@ -386,8 +386,8 @@ fn identify_payload(session: &Session, intents: Option<u64>) -> Value {
         "token": session.token,
         "properties": {
             "os": std::env::consts::OS,
-            "browser": "wcord",
-            "device": "wcord"
+            "browser": "Chrome",
+            "device": ""
         },
         "compress": false,
         "presence": {

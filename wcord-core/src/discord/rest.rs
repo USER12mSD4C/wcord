@@ -12,7 +12,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 pub const API_BASE: &str = "https://discord.com/api/v10";
-pub const USER_AGENT: &str = "wcord/0.1 (native Discord client)";
+/// Browser UA matching the login flow. A bespoke `wcord/0.1` UA on user
+/// token requests was an automation fingerprint: Discord's anti-spam
+/// deleted messages sent with it as spam.
+pub const USER_AGENT: &str = crate::discord::qr_login::AUTH_USER_AGENT;
 
 #[derive(Debug, Clone)]
 pub enum RestRequest {
@@ -837,6 +840,7 @@ fn execute(
     let key = request.rate_key();
     let url = request.path(api_base);
     let body = request.body();
+    let super_properties = crate::discord::qr_login::super_properties();
 
     let mut attempt = 0;
     loop {
@@ -846,6 +850,7 @@ fn execute(
             .request(request.method(), &url)
             .set("Authorization", token)
             .set("User-Agent", USER_AGENT)
+            .set("X-Super-Properties", &super_properties)
             .set("X-Discord-Locale", "en-US");
 
         let result = match &body {

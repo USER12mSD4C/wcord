@@ -2857,6 +2857,42 @@ mod tests {
     }
 
     #[test]
+    fn share_error_toasts_without_disconnecting_the_call() {
+        use wcord_core::discord::voice::VoiceEvent;
+
+        let mut app = chat_app();
+        app.voice_connected = true;
+        app.voice_channel = Some(12);
+        app.screen_sharing = true;
+        app.handle_voice(VoiceEvent::ShareError("screen share: no frames received".into()));
+        assert!(app.voice_connected, "call stays connected after a share error");
+        assert_eq!(app.voice_channel, Some(12), "voice channel kept");
+        assert!(!app.screen_sharing, "share state cleared");
+        assert!(app.toast.is_some(), "user sees the failure");
+        // A fatal error still disconnects, by contrast.
+        app.handle_voice(VoiceEvent::Error("websocket closed".into()));
+        assert!(!app.voice_connected);
+        assert_eq!(app.voice_channel, None);
+    }
+
+    #[test]
+    fn message_nonces_are_numeric_snowflakes_and_unique() {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        for counter in 0..2000u64 {
+            let nonce = crate::app::make_nonce(counter);
+            assert!(nonce.chars().all(|c| c.is_ascii_digit()), "nonce must be numeric: {nonce}");
+            assert!(nonce.len() <= 25, "nonce within Discord limit: {nonce}");
+            assert!(seen.insert(nonce.clone()), "duplicate nonce {nonce}");
+            // Snowflake shape: high bits are the millisecond timestamp.
+            let value: u64 = nonce.parse().unwrap();
+            let millis = value >> 22;
+            let now = crate::app::now_millis();
+            assert!(millis <= now && now - millis < 5_000, "timestamp bits sane: {millis} vs {now}");
+        }
+    }
+
+    #[test]
     fn drafts_stay_with_their_channel() {
         let mut app = chat_app();
         app.select_channel(11);

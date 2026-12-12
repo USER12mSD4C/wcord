@@ -136,9 +136,26 @@ impl H264Encoder {
         let mut child = command
             .stdin(stdin)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("ffmpeg: {error}"))?;
+        // Drain stderr into the log: encoder failures used to vanish into
+        // /dev/null, leaving a black share with no diagnostic.
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::Builder::new()
+                .name("wcord-ffmpeg-log".into())
+                .spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines() {
+                        match line {
+                            Ok(line) if !line.trim().is_empty() => log::debug!("ffmpeg: {line}"),
+                            _ => break,
+                        }
+                    }
+                })
+                .ok();
+        }
         let stdout = child.stdout.take().ok_or("ffmpeg: no stdout")?;
         Ok(Self { child, stdout, splitter: AnnexBSplitter::default(), pending: VecDeque::new() })
     }

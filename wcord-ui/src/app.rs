@@ -2321,7 +2321,7 @@ impl WcordApp {
                 return;
             }
             let content = self.composer.text.trim().to_string();
-            let nonce = format!("{}-{}", now_millis(), self.next_request_id);
+            let nonce = make_nonce(self.next_request_id);
             let local_id = u64::MAX - self.next_request_id;
             self.next_request_id += 1;
             let allow_multiselect = self.poll_multiselect;
@@ -2414,7 +2414,7 @@ impl WcordApp {
             return;
         }
         let reply_to = self.reply_to.as_ref().map(|r| r.message_id);
-        let nonce = format!("{}-{}", now_millis(), self.next_request_id);
+        let nonce = make_nonce(self.next_request_id);
         let local_id = u64::MAX - self.next_request_id;
         self.next_request_id += 1;
 
@@ -2441,6 +2441,11 @@ impl WcordApp {
             ..Message::default()
         };
         self.state.add_local_message(message);
+        log::debug!(
+            "send message: channel {channel_id} nonce {nonce} chars {} files {}",
+            content.chars().count(),
+            files.len()
+        );
         let request = if files.is_empty() {
             RestRequest::SendMessage { channel_id, content: content.clone(), nonce: nonce.clone(), reply_to }
         } else {
@@ -2472,7 +2477,7 @@ impl WcordApp {
         if content.trim().is_empty() {
             return;
         }
-        let nonce = format!("{}-{}", now_millis(), self.next_request_id);
+        let nonce = make_nonce(self.next_request_id);
         self.request(
             Pending::Send { channel_id, nonce: nonce.clone(), local_id: u64::MAX - self.next_request_id, content: content.clone(), reply_to: None, files: Vec::new() },
             RestRequest::SendMessage { channel_id, content, nonce, reply_to: None },
@@ -4162,6 +4167,14 @@ impl WcordApp {
                 self.voice_started = false;
                 self.status_line = "voice disconnected".into();
             }
+            VoiceEvent::ShareError(error) => {
+                // Share/camera failed but the voice call itself is still up:
+                // clear only the share state, never disconnect the call.
+                self.screen_sharing = false;
+                self.camera_on = false;
+                self.clear_local_preview();
+                self.toast_text(format!("voice: {error}"));
+            }
             VoiceEvent::Error(error) => {
                 self.voice_connected = false;
                 self.screen_sharing = false;
@@ -4511,6 +4524,40 @@ pub fn invite_code(input: &str) -> String {
     let trimmed = input.trim().trim_end_matches('/');
     let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
     last.split(['?', '#']).next().unwrap_or(last).trim().to_string()
+}
+
+/// A Discord-style message nonce: a snowflake-shaped numeric string
+/// (millisecond timestamp in the high bits, mixed counter/time in the low
+/// 22 bits), like the official client's nonce generator produces.
+///
+/// The previous `"<millis>-<counter>"` form was a glaring automation
+/// fingerprint — sequential, non-numeric — and Discord's anti-spam deleted
+/// messages sent with it. Numeric snowflakes also make server-side nonce
+/// de-duplication work when a send is retried after a 5xx.
+pub fn make_nonce(counter: u64) -> String {
+    let millis = now_millis();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    // splitmix64 finalizer over counter^nanos: random-looking low bits.
+    let mut z = counter.wrapping_add(nanos).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let candidate = (millis << 22) | (z & 0x3F_FFFF);
+    // Monotonic issuance: never reuse a value within the process, even for
+    // many sends inside one millisecond (random low bits would collide).
+    static LAST_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
+    let mut last = LAST_NONCE.load(Ordering::Relaxed);
+    loop {
+        let next = candidate.max(last + 1);
+        match LAST_NONCE.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next.to_string(),
+            Err(actual) => last = actual,
+        }
+    }
 }
 
 pub fn now_millis() -> u64 {
