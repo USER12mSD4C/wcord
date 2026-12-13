@@ -356,7 +356,13 @@ impl WcordApp {
         // Bot modal dialog captures keys while open.
         if self.modal.is_some() {
             match &key.logical_key {
-                Key::Named(NamedKey::Escape) => self.modal = None,
+                Key::Named(NamedKey::Escape) => {
+                    if self.modal_select_open.is_some() {
+                        self.modal_select_open = None;
+                    } else {
+                        self.modal = None;
+                    }
+                }
                 Key::Named(NamedKey::Tab) => self.modal_cycle_focus(1),
                 Key::Named(NamedKey::Enter) => {
                     let paragraph = self
@@ -1524,13 +1530,25 @@ impl WcordApp {
             } else if self.hit.modal_cancel.contains(position) {
                 self.modal = None;
                 self.dirty = true;
+            } else if let Some((index, value, _)) =
+                self.hit.modal_option_rows.iter().find(|(_, _, rect)| rect.contains(position)).cloned()
+            {
+                self.choose_modal_option(index, &value);
             } else if let Some((index, _)) =
                 self.hit.modal_fields.iter().find(|(_, rect)| rect.contains(position)).cloned()
             {
-                if let Some(modal) = &mut self.modal {
+                let is_select = self
+                    .modal
+                    .as_ref()
+                    .and_then(|modal| modal.fields.get(index))
+                    .map(|field| field.raw_type == 3)
+                    .unwrap_or(false);
+                if is_select {
+                    self.toggle_modal_select(index);
+                } else if let Some(modal) = &mut self.modal {
                     modal.focus = index;
+                    self.dirty = true;
                 }
-                self.dirty = true;
             } else if !self.hit.modal_panel.contains(position) {
                 self.modal = None;
                 self.dirty = true;
@@ -6671,5 +6689,83 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::Component)),
             "type-5 submit queued"
         );
+    }
+
+    #[test]
+    fn bot_modal_string_selects_validate_and_submit() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::ModalOpen;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let open: ModalOpen = serde_json::from_value(serde_json::json!({
+            "id": "910", "application_id": "9", "channel_id": "11", "guild_id": "10",
+            "data": {
+                "custom_id": "fruit",
+                "title": "Pick fruit",
+                "components": [
+                    {"type": 18, "label": "Fruits", "component":
+                        {"type": 3, "custom_id": "fruit", "required": true,
+                         "options": [
+                             {"label": "Apple", "value": "apple"},
+                             {"label": "Pear", "value": "pear"}
+                         ]}}
+                ]
+            }
+        }))
+        .unwrap();
+        app.open_modal(open);
+        // Required select blocks an empty submit.
+        app.submit_modal();
+        assert!(app.modal.is_some(), "empty required select blocks submit");
+
+        app.toggle_modal_select(0);
+        assert_eq!(app.modal_select_open, Some(0));
+        app.choose_modal_option(0, "pear");
+        assert_eq!(app.modal_select_open, None, "single pick closes the dropdown");
+        assert_eq!(app.modal.as_ref().unwrap().fields[0].selected, vec!["pear"]);
+        app.submit_modal();
+        assert!(app.modal.is_none(), "submit with a pick closes the modal");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Component)));
+    }
+
+    #[test]
+    fn bot_modal_multi_select_toggles_and_enforces_minimum() {
+        use wcord_core::discord::model::ModalOpen;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let open: ModalOpen = serde_json::from_value(serde_json::json!({
+            "id": "911", "application_id": "9", "channel_id": "11",
+            "data": {
+                "custom_id": "toppings",
+                "title": "Toppings",
+                "components": [
+                    {"type": 1, "components": [
+                        {"type": 3, "custom_id": "tops", "required": true,
+                         "min_values": 2, "max_values": 2,
+                         "options": [
+                             {"label": "Cheese", "value": "cheese"},
+                             {"label": "Bacon", "value": "bacon"},
+                             {"label": "Onion", "value": "onion"}
+                         ]}
+                    ]}
+                ]
+            }
+        }))
+        .unwrap();
+        app.open_modal(open);
+        app.toggle_modal_select(0);
+        app.choose_modal_option(0, "cheese");
+        assert_eq!(app.modal_select_open, Some(0), "multi-select stays open");
+        app.choose_modal_option(0, "bacon");
+        // Toggling cheese back off leaves one pick: below the minimum.
+        app.choose_modal_option(0, "cheese");
+        assert_eq!(app.modal.as_ref().unwrap().fields[0].selected, vec!["bacon"]);
+        app.submit_modal();
+        assert!(app.modal.is_some(), "below-minimum multi-select blocks submit");
+        app.choose_modal_option(0, "onion");
+        app.submit_modal();
+        assert!(app.modal.is_none(), "minimum met: submit closes");
     }
 }

@@ -1293,6 +1293,9 @@ impl WcordApp {
                 ModalItem::Field(index) => {
                     let field = &modal.fields[*index];
                     content_h += 20.0 + if field.style == 2 { 76.0 } else { 36.0 } + 12.0;
+                    if self.modal_select_open == Some(*index) {
+                        content_h += field.options.len() as f32 * 28.0 + 12.0;
+                    }
                 }
             }
         }
@@ -1314,6 +1317,7 @@ impl WcordApp {
         let old_clip = paint.clip;
         paint.clip = Some(panel.inset(4.0));
         let mut y = panel.y + 46.0;
+        let mut open_rect: Option<Rect> = None;
         for item in &modal.items {
             match item {
                 ModalItem::Text(text) => {
@@ -1337,6 +1341,9 @@ impl WcordApp {
                     y += 20.0;
                     let field_h = if field.style == 2 { 76.0 } else { 36.0 };
                     let rect = Rect::new(panel.x + 16.0, y, inner_w, field_h);
+                    if self.modal_select_open == Some(*index) {
+                        open_rect = Some(rect);
+                    }
                     if field.supported {
                         let focused = modal.focus == *index;
                         paint.rounded(rect, 6.0, self.theme.background_input);
@@ -1348,7 +1355,26 @@ impl WcordApp {
                             if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.9) },
                         );
                         let shown = display_text(&field.input.text);
-                        if shown.is_empty() {
+                        if field.raw_type == 3 {
+                            let labels: Vec<String> = field
+                                .selected
+                                .iter()
+                                .map(|value| {
+                                    field
+                                        .options
+                                        .iter()
+                                        .find(|(_, option_value, _)| option_value == value)
+                                        .map(|(label, _, _)| label.clone())
+                                        .unwrap_or_else(|| value.clone())
+                                })
+                                .collect();
+                            if labels.is_empty() {
+                                paint.text_top(rect.x + 10.0, rect.y + 9.0, &field.placeholder, 12.0, self.theme.text_muted, false);
+                            } else {
+                                paint.text_clipped(rect.x + 10.0, rect.y + 9.0, &labels.join(", "), 12.0, self.theme.text_normal, false, rect.w - 36.0);
+                            }
+                            paint.text_top(rect.right() - 20.0, rect.y + 6.0, "⌄", 16.0, self.theme.text_muted, false);
+                        } else if shown.is_empty() {
                             paint.text_top(rect.x + 10.0, rect.y + 9.0, &field.placeholder, 12.0, self.theme.text_muted, false);
                         } else if field.style == 2 {
                             for (line_no, line) in wrap_text(&shown, rect.w - 20.0, 12.0, false).iter().take(4).enumerate() {
@@ -1373,6 +1399,34 @@ impl WcordApp {
                         paint.text_clipped(rect.x + 10.0, rect.y + 9.0, &note, 12.0, self.theme.text_muted, false, rect.w - 20.0);
                     }
                     y += field_h + 12.0;
+                }
+            }
+        }
+        // Open select dropdown, overlaying the fields below it.
+        self.hit.modal_option_rows.clear();
+        if let (Some(open_idx), Some(frect)) = (self.modal_select_open, open_rect) {
+            if let Some(field) = modal.fields.get(open_idx) {
+                let drop_h = field.options.len() as f32 * 28.0 + 8.0;
+                let drop_rect = Rect::new(frect.x, frect.bottom() + 4.0, frect.w, drop_h);
+                paint.rounded(drop_rect, 6.0, self.theme.background_primary);
+                paint.bordered(drop_rect, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                let mut oy = drop_rect.y + 4.0;
+                for (label, value, description) in &field.options {
+                    let row = Rect::new(drop_rect.x + 4.0, oy, drop_rect.w - 8.0, 28.0);
+                    let picked = field.selected.contains(value);
+                    if picked {
+                        paint.rounded(row, 4.0, with_alpha(self.theme.accent, 0.30));
+                    } else if hovered(self.mouse, row) {
+                        paint.rounded(row, 4.0, self.theme.background_hover);
+                    }
+                    let text = if description.is_empty() {
+                        label.clone()
+                    } else {
+                        format!("{label} — {description}")
+                    };
+                    paint.text_clipped(row.x + 10.0, row.y + 8.0, &text, 12.0, self.theme.text_normal, false, row.w - 20.0);
+                    self.hit.modal_option_rows.push((open_idx, value.clone(), row));
+                    oy += 28.0;
                 }
             }
         }

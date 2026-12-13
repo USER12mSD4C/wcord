@@ -348,6 +348,12 @@ pub struct ModalFieldState {
     /// Non-text components submit this prefilled value instead.
     pub default_value: String,
     pub supported: bool,
+    /// String-select options (label, value, description); empty for text.
+    pub options: Vec<(String, String, String)>,
+    /// Currently chosen select values.
+    pub selected: Vec<String>,
+    pub min_values: u32,
+    pub max_values: u32,
 }
 
 /// User profile shown in the right-hand panel.
@@ -756,6 +762,7 @@ pub struct Hitboxes {
     pub modal_submit: Rect,
     pub modal_cancel: Rect,
     pub modal_fields: Vec<(usize, Rect)>,
+    pub modal_option_rows: Vec<(usize, String, Rect)>,
     /// Forward picker modal controls.
     pub forward_panel: Rect,
     pub forward_input: Rect,
@@ -907,6 +914,8 @@ pub struct WcordApp {
     pub viewer: Option<ViewerImage>,
     /// Bot modal dialog currently open, if any.
     pub modal: Option<ModalForm>,
+    /// Field index whose select dropdown is open in the modal, if any.
+    pub modal_select_open: Option<usize>,
     pub emoji_picker: Option<EmojiPicker>,
     pub sticker_picker: Option<StickerPicker>,
     pub soundboard_picker: Option<SoundboardPicker>,
@@ -1208,6 +1217,7 @@ impl WcordApp {
             drag_hover: false,
             viewer: None,
             modal: None,
+            modal_select_open: None,
             emoji_picker: None,
             sticker_picker: None,
             soundboard_picker: None,
@@ -3614,6 +3624,15 @@ impl WcordApp {
                 }))
                 .unwrap_or_default();
             let index = fields.len();
+            let selected: Vec<String> = field
+                .values
+                .iter()
+                .map(|value| match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .filter(|value| !value.is_empty())
+                .collect();
             fields.push(ModalFieldState {
                 custom_id: field.custom_id.clone(),
                 label,
@@ -3627,8 +3646,22 @@ impl WcordApp {
                 row_group,
                 row_is_label,
                 row_label,
-                supported: field.raw_type == 4,
+                supported: matches!(field.raw_type, 3 | 4),
                 default_value,
+                options: field
+                    .options
+                    .iter()
+                    .map(|option| {
+                        (
+                            option.label.clone(),
+                            option.value.clone(),
+                            option.description.clone().unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+                selected,
+                min_values: field.min_values.unwrap_or(1).max(1),
+                max_values: field.max_values.unwrap_or(1).max(1),
             });
             items.push(ModalItem::Field(index));
         };
@@ -3658,6 +3691,7 @@ impl WcordApp {
             return;
         }
         let focus = fields.iter().position(|field| field.supported).unwrap_or(0);
+        self.modal_select_open = None;
         self.modal = Some(ModalForm {
             interaction_id: open.id,
             application_id: open.application_id,
@@ -3672,11 +3706,52 @@ impl WcordApp {
         self.dirty = true;
     }
 
-    /// Focused modal field's text input, if any.
+    /// Focused modal field's text input, if any (selects have none).
     pub fn modal_focused_input(&mut self) -> Option<&mut TextInput> {
         let modal = self.modal.as_mut()?;
         let index = modal.focus;
-        modal.fields.get_mut(index).filter(|field| field.supported).map(|field| &mut field.input)
+        modal
+            .fields
+            .get_mut(index)
+            .filter(|field| field.supported && field.raw_type == 4)
+            .map(|field| &mut field.input)
+    }
+
+    /// Open/close the dropdown for a select field (also focuses it).
+    pub fn toggle_modal_select(&mut self, index: usize) {
+        self.modal_select_open = if self.modal_select_open == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        if let Some(modal) = &mut self.modal {
+            modal.focus = index;
+        }
+        self.dirty = true;
+    }
+
+    /// Choose (or, for multi-selects, toggle) an option value.
+    pub fn choose_modal_option(&mut self, index: usize, value: &str) {
+        let over_max = self.modal.as_ref().and_then(|modal| modal.fields.get(index)).map(|field| {
+            field.max_values > 1
+                && !field.selected.iter().any(|v| v == value)
+                && (field.selected.len() as u32) >= field.max_values
+        }).unwrap_or(false);
+        if over_max {
+            self.toast_text("too many selections");
+            return;
+        }
+        let Some(modal) = &mut self.modal else { return };
+        let Some(field) = modal.fields.get_mut(index) else { return };
+        if field.max_values <= 1 {
+            field.selected = vec![value.to_string()];
+            self.modal_select_open = None;
+        } else if let Some(position) = field.selected.iter().position(|v| v == value) {
+            field.selected.remove(position);
+        } else {
+            field.selected.push(value.to_string());
+        }
+        self.dirty = true;
     }
 
     /// Cycle modal focus across supported fields.
@@ -3704,6 +3779,22 @@ impl WcordApp {
         let Some(modal) = &self.modal else { return };
         for field in &modal.fields {
             if !field.supported {
+                continue;
+            }
+            if field.raw_type == 3 {
+                let count = field.selected.len() as u32;
+                if field.required && count == 0 {
+                    self.toast_text(format!("{} is required", field.label));
+                    return;
+                }
+                if count < field.min_values {
+                    self.toast_text(format!("pick at least {} options for {}", field.min_values, field.label));
+                    return;
+                }
+                if count > field.max_values {
+                    self.toast_text(format!("pick at most {} options for {}", field.max_values, field.label));
+                    return;
+                }
                 continue;
             }
             let value = &field.input.text;
@@ -3734,16 +3825,24 @@ impl WcordApp {
         let mut rows: Vec<serde_json::Value> = Vec::new();
         let mut current_group: Option<usize> = None;
         for field in &modal.fields {
-            let value = if field.supported {
-                field.input.text.clone()
+            let field_json = if field.raw_type == 3 {
+                serde_json::json!({
+                    "type": 3,
+                    "custom_id": field.custom_id,
+                    "values": field.selected,
+                })
             } else {
-                field.default_value.clone()
+                let value = if field.supported {
+                    field.input.text.clone()
+                } else {
+                    field.default_value.clone()
+                };
+                serde_json::json!({
+                    "type": field.raw_type,
+                    "custom_id": field.custom_id,
+                    "value": value,
+                })
             };
-            let field_json = serde_json::json!({
-                "type": field.raw_type,
-                "custom_id": field.custom_id,
-                "value": value,
-            });
             if current_group != Some(field.row_group) {
                 current_group = Some(field.row_group);
                 if field.row_is_label {
@@ -3773,6 +3872,7 @@ impl WcordApp {
             }
         }
         let modal = self.modal.take().expect("checked above");
+        self.modal_select_open = None;
         let nonce = make_nonce(self.next_request_id);
         self.next_request_id += 1;
         let payload = wcord_core::discord::rest::modal_submit_body(

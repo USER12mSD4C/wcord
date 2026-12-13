@@ -1038,6 +1038,12 @@ pub struct ModalField {
     pub max_length: Option<u32>,
     #[serde(default)]
     pub values: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub options: Vec<SelectOption>,
+    #[serde(default)]
+    pub min_values: Option<u32>,
+    #[serde(default)]
+    pub max_values: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
