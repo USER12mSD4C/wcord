@@ -414,6 +414,7 @@ pub enum Pending {
     Pins { channel_id: Snowflake },
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
+    ArchivedThreads { channel_id: Snowflake, more: bool },
     Server,
     Sticker,
     SlashIndex { scope: AppCommandScope },
@@ -639,6 +640,9 @@ pub struct Hitboxes {
     pub threads_button: Rect,
     pub threads_panel: Rect,
     pub threads_close: Rect,
+    /// Archived/active toggle and load-more button in the threads panel.
+    pub threads_toggle: Rect,
+    pub threads_more: Rect,
     pub threads_rows: Vec<(Snowflake, Rect)>,
     pub server_settings_panel: Rect,
     pub server_settings_close: Rect,
@@ -977,6 +981,13 @@ pub struct WcordApp {
     pub threads_loading: bool,
     pub threads_scroll: f32,
     pub max_threads_scroll: f32,
+    /// Archived view of the threads browser (paginated public archived).
+    pub threads_show_archived: bool,
+    pub archived_threads: Vec<Channel>,
+    pub archived_loading: bool,
+    pub archived_has_more: bool,
+    /// Pagination cursor: last page's final archive_timestamp.
+    pub archived_before: Option<String>,
     pub login_error: Option<String>,
     pub login_mode: LoginMode,
     pub login_email: TextInput,
@@ -1211,6 +1222,11 @@ impl WcordApp {
             threads_loading: false,
             threads_scroll: 0.0,
             max_threads_scroll: 0.0,
+            threads_show_archived: false,
+            archived_threads: Vec::new(),
+            archived_loading: false,
+            archived_has_more: false,
+            archived_before: None,
             login_error: None,
             login_mode: LoginMode::default(),
             login_email: TextInput::default(),
@@ -2264,6 +2280,10 @@ impl WcordApp {
                     self.threads_loading = false;
                 }
             }
+            RestOutcome::ArchivedThreads { channel_id, threads, has_more } => {
+                let more = matches!(pending, Pending::ArchivedThreads { more: true, .. });
+                self.apply_archived_threads(channel_id, threads, has_more, more);
+            }
             RestOutcome::ApplicationCommands { scope, commands, app_names } => {
                 self.slash_loading.remove(&scope);
                 self.slash_app_names.extend(app_names);
@@ -2401,6 +2421,9 @@ impl WcordApp {
                         self.composer.set(text.clone());
                         self.update_slashes();
                     }
+                }
+                if matches!(pending, Pending::ArchivedThreads { .. }) {
+                    self.archived_loading = false;
                 }
                 if matches!(pending, Pending::Gifs) {
                     if let Some(picker) = &mut self.gif_picker {
@@ -3451,7 +3474,14 @@ impl WcordApp {
     pub fn open_threads(&mut self) {
         let Some(channel_id) = self.active_channel else { return };
         self.threads_open = true;
+        if self.threads_channel != Some(channel_id) {
+            self.archived_threads.clear();
+            self.archived_before = None;
+            self.archived_has_more = false;
+            self.archived_loading = false;
+        }
         self.threads_channel = Some(channel_id);
+        self.threads_show_archived = false;
         self.threads_loading = true;
         self.active_threads.clear();
         self.threads_scroll = 0.0;
@@ -3461,6 +3491,68 @@ impl WcordApp {
     pub fn close_threads(&mut self) {
         self.threads_open = false;
         self.threads_channel = None;
+    }
+
+    /// Flip the threads browser between active and archived views,
+    /// fetching the first archived page on first entry.
+    pub fn toggle_threads_archived(&mut self) {
+        self.threads_show_archived = !self.threads_show_archived;
+        self.threads_scroll = 0.0;
+        if self.threads_show_archived && self.archived_threads.is_empty() && !self.archived_loading {
+            self.fetch_archived_threads(false);
+        }
+        self.dirty = true;
+    }
+
+    pub fn fetch_archived_threads(&mut self, more: bool) {
+        let Some(channel_id) = self.threads_channel else { return };
+        self.archived_loading = true;
+        let before = if more { self.archived_before.clone() } else { None };
+        self.request(
+            Pending::ArchivedThreads { channel_id, more },
+            RestRequest::FetchArchivedThreads { channel_id, before },
+        );
+    }
+
+    pub fn load_more_archived_threads(&mut self) {
+        if self.archived_has_more && !self.archived_loading {
+            self.fetch_archived_threads(true);
+        }
+    }
+
+    /// Merge one archived page into the browser list (replacing the first
+    /// page, appending later ones without duplicates) and remember the
+    /// next pagination cursor.
+    pub fn apply_archived_threads(
+        &mut self,
+        channel_id: Snowflake,
+        page: Vec<Channel>,
+        has_more: bool,
+        more: bool,
+    ) {
+        if self.threads_channel != Some(channel_id) {
+            return;
+        }
+        for thread in &page {
+            self.state.insert_channel(thread.clone());
+        }
+        if more {
+            for thread in page {
+                if !self.archived_threads.iter().any(|existing| existing.id == thread.id) {
+                    self.archived_threads.push(thread);
+                }
+            }
+        } else {
+            self.archived_threads = page;
+        }
+        self.archived_has_more = has_more;
+        self.archived_before = self
+            .archived_threads
+            .last()
+            .and_then(|thread| thread.thread_metadata.as_ref())
+            .and_then(|meta| meta.archive_timestamp.clone());
+        self.archived_loading = false;
+        self.dirty = true;
     }
 
     /// Re-read the audio and camera device lists.

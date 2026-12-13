@@ -298,7 +298,8 @@ primitives and text.
 - Discord's own saved GIFs live in account settings that the public API does
   not expose; the Saved tab is local to wcord. Trending GIFs come from
   Discord's proxy and can be sparse depending on region/account.
-- Threads show only active (non-archived) threads, capped at 12 per channel.
+- The sidebar lists at most 50 threads per channel; the threads browser
+  adds a paginated archived-threads view on top of the active list.
   Slash commands work from the command index (with a `/` completion popup
   covering commands, subcommands, static choices and live server-driven
   autocomplete choices).

@@ -194,7 +194,9 @@ impl ClientState {
             })
             .collect();
         threads.sort_by_key(|c| std::cmp::Reverse(c.last_message_id.unwrap_or(c.id)));
-        for thread in threads.into_iter().take(12) {
+        // Sidebar guard against channels with hundreds of threads; the
+        // threads browser (active + paginated archived) lists them all.
+        for thread in threads.into_iter().take(50) {
             rows.push(SidebarRow::Channel { id: thread.id });
         }
     }
@@ -1500,6 +1502,33 @@ mod tests {
         assert!(state.channel(22).unwrap().is_thread());
         // Threads must not leak into the parent's channel list.
         assert_eq!(state.guilds.get(&10).unwrap().channels.len(), 1);
+    }
+
+    #[test]
+    fn sidebar_lists_up_to_fifty_threads_per_channel() {
+        let mut state = ClientState::new(100);
+        let threads: Vec<serde_json::Value> = (0..55u64)
+            .map(|i| {
+                json!({
+                    "id": (1000 + i).to_string(), "type": 11, "name": format!("t{i}"),
+                    "guild_id": "10", "parent_id": "12",
+                    "last_message_id": (2000 + i).to_string()
+                })
+            })
+            .collect();
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10", "name": "G",
+            "channels": [{"id": "12", "type": 0, "name": "chat"}],
+            "threads": threads
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let thread_rows = state
+            .guild_sidebar(10)
+            .iter()
+            .filter(|row| matches!(row, SidebarRow::Channel { id } if *id != 12))
+            .count();
+        assert_eq!(thread_rows, 50, "sidebar caps threads per channel at 50");
     }
 
     #[test]

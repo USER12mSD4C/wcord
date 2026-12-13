@@ -307,6 +307,9 @@ pub struct ThreadMetadata {
     pub locked: bool,
     #[serde(default)]
     pub auto_archive_duration: u32,
+    /// When the thread was archived; the archived-list pagination cursor.
+    #[serde(default)]
+    pub archive_timestamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

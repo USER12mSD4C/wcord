@@ -3404,7 +3404,16 @@ impl WcordApp {
         paint.clip = Some(panel);
         paint.rounded(panel, 8.0, self.theme.background_secondary);
         paint.bordered(panel, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
-        paint.text_top(panel.x + 14.0, panel.y + 12.0, "Active threads", 14.0, self.theme.text_bright, false);
+        let title = if self.threads_show_archived { "Archived threads" } else { "Active threads" };
+        paint.text_top(panel.x + 14.0, panel.y + 12.0, title, 14.0, self.theme.text_bright, false);
+        let toggle = Rect::new(panel.right() - 118.0, panel.y + 8.0, 78.0, 24.0);
+        if hovered(self.mouse, toggle) {
+            paint.rounded(toggle, 5.0, self.theme.background_hover);
+        }
+        let toggle_label = if self.threads_show_archived { "Active" } else { "Archived" };
+        paint.centered_text(toggle.x + toggle.w / 2.0, toggle.y + 5.0, toggle_label, 11.0, self.theme.text_muted, false);
+        self.hit.threads_toggle = toggle;
+        self.hit.threads_more = Rect::default();
         let close = Rect::new(panel.right() - 32.0, panel.y + 8.0, 24.0, 24.0);
         if hovered(self.mouse, close) {
             paint.rounded(close, 5.0, self.theme.background_hover);
@@ -3414,13 +3423,28 @@ impl WcordApp {
         let list = Rect::new(panel.x, panel.y + 42.0, panel.w, panel.h - 46.0);
         paint.clip = Some(list);
         self.hit.threads_rows.clear();
-        if self.threads_loading {
+        let shown_threads: Vec<wcord_core::discord::model::Channel> = if self.threads_show_archived {
+            self.archived_threads.clone()
+        } else {
+            self.active_threads.clone()
+        };
+        let loading = if self.threads_show_archived {
+            self.archived_loading
+        } else {
+            self.threads_loading
+        };
+        if loading && shown_threads.is_empty() {
             paint.text_top(list.x + 14.0, list.y + 8.0, "Loading...", 12.0, self.theme.text_muted, false);
-        } else if self.active_threads.is_empty() {
-            paint.text_top(list.x + 14.0, list.y + 8.0, "No active threads here.", 12.0, self.theme.text_muted, false);
+        } else if shown_threads.is_empty() {
+            let empty = if self.threads_show_archived {
+                "No archived threads here."
+            } else {
+                "No active threads here."
+            };
+            paint.text_top(list.x + 14.0, list.y + 8.0, empty, 12.0, self.theme.text_muted, false);
         }
         let mut y = list.y + 4.0 - self.threads_scroll;
-        for thread in self.active_threads.clone() {
+        for thread in shown_threads {
             let row = Rect::new(list.x + 6.0, y, list.w - 12.0, 52.0);
             y += 56.0;
             if row.bottom() < list.y || row.y > list.bottom() {
@@ -3437,6 +3461,25 @@ impl WcordApp {
             paint.text_top(row.x + 10.0, row.y + 28.0, &meta, 10.0, self.theme.text_muted, false);
             icon(paint, Rect::new(row.right() - 28.0, row.y + 14.0, 20.0, 20.0), ICON_FORUM, 14.0, self.theme.text_muted);
             self.hit.threads_rows.push((thread.id, row));
+        }
+        if self.threads_show_archived && self.archived_has_more {
+            let btn = Rect::new(list.x + 6.0, y + 2.0, list.w - 12.0, 30.0);
+            if btn.bottom() <= list.bottom() {
+                let bg = if hovered(self.mouse, btn) {
+                    self.theme.background_hover
+                } else {
+                    self.theme.background_tertiary
+                };
+                paint.rounded(btn, 6.0, bg);
+                let label = if self.archived_loading {
+                    "Loading more..."
+                } else {
+                    "Load more archived threads"
+                };
+                paint.centered_text(btn.x + btn.w / 2.0, btn.y + 8.0, label, 12.0, self.theme.text_normal, false);
+                self.hit.threads_more = btn;
+            }
+            y += 36.0;
         }
         self.max_threads_scroll = (y + self.threads_scroll - list.bottom()).max(0.0);
         paint.clip = old_clip;

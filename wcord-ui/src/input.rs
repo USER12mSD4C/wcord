@@ -1639,6 +1639,14 @@ impl WcordApp {
                 self.close_threads();
                 return;
             }
+            if self.hit.threads_toggle.w > 0.0 && self.hit.threads_toggle.contains(position) {
+                self.toggle_threads_archived();
+                return;
+            }
+            if self.hit.threads_more.w > 0.0 && self.hit.threads_more.contains(position) {
+                self.load_more_archived_threads();
+                return;
+            }
             if let Some((thread, _)) =
                 self.hit.threads_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
             {
@@ -6031,5 +6039,73 @@ mod tests {
         assert_eq!(id, 30);
         app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
         assert_eq!(app.active_channel, Some(30), "the thread opens");
+    }
+
+    #[test]
+    fn archived_threads_browse_and_paginate() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::Channel;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.open_threads();
+        app.draw(&mut canvas);
+        // Toggle into the archived view: first page is queued.
+        let toggle = app.hit.threads_toggle;
+        assert!(toggle.w > 0.0, "archived toggle drawn");
+        app.on_click(glam::Vec2::new(toggle.x + 4.0, toggle.y + 4.0));
+        assert!(app.threads_show_archived);
+        assert!(app.archived_loading);
+        assert!(
+            app.pending
+                .values()
+                .any(|p| matches!(p, Pending::ArchivedThreads { more: false, .. })),
+            "first archived page queued"
+        );
+
+        let archived = |id: &str, ts: &str| -> Channel {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "type": 11, "name": format!("old {id}"),
+                "guild_id": "10", "parent_id": "11",
+                "thread_metadata": {"archived": true, "locked": false,
+                    "auto_archive_duration": 60, "archive_timestamp": ts}
+            }))
+            .unwrap()
+        };
+        // First page arrives (via the same merge the REST outcome uses).
+        app.apply_archived_threads(11, vec![archived("40", "2026-01-02T00:00:00+00:00")], true, false);
+        assert!(!app.archived_loading);
+        assert_eq!(
+            app.archived_before.as_deref(),
+            Some("2026-01-02T00:00:00+00:00"),
+            "cursor is the page's last archive timestamp"
+        );
+        assert!(app.state.channel(40).is_some(), "archived thread registered for opening");
+
+        app.draw(&mut canvas);
+        assert_eq!(app.hit.threads_rows.first().map(|(id, _)| *id), Some(40));
+        assert!(app.hit.threads_more.w > 0.0, "load-more offered while has_more");
+
+        // Load more queues the next page and appends without duplicates.
+        let more_rect = app.hit.threads_more;
+        app.on_click(glam::Vec2::new(more_rect.x + 4.0, more_rect.y + 4.0));
+        assert!(
+            app.pending
+                .values()
+                .any(|p| matches!(p, Pending::ArchivedThreads { more: true, .. })),
+            "next archived page queued"
+        );
+        app.apply_archived_threads(
+            11,
+            vec![
+                archived("40", "2026-01-02T00:00:00+00:00"),
+                archived("41", "2026-01-01T00:00:00+00:00"),
+            ],
+            false,
+            true,
+        );
+        let ids: Vec<u64> = app.archived_threads.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![40, 41], "pages appended, duplicates dropped");
+        assert!(!app.archived_has_more);
     }
 }

@@ -23,6 +23,9 @@ pub enum RestRequest {
     FetchMessages { channel_id: Snowflake, before: Option<Snowflake>, limit: u16 },
     FetchPins { channel_id: Snowflake },
     FetchActiveThreads { channel_id: Snowflake },
+    /// One page of public archived threads (`before` is the previous
+    /// page's last `archive_timestamp`).
+    FetchArchivedThreads { channel_id: Snowflake, before: Option<String> },
     PinMessage { channel_id: Snowflake, message_id: Snowflake },
     UnpinMessage { channel_id: Snowflake, message_id: Snowflake },
     SendMessage { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake> },
@@ -140,6 +143,8 @@ pub enum RestOutcome {
     Pins { channel_id: Snowflake, messages: Vec<Message> },
     /// Active threads visible from a channel.
     Threads { channel_id: Snowflake, threads: Vec<Channel> },
+    /// One page of public archived threads.
+    ArchivedThreads { channel_id: Snowflake, threads: Vec<Channel>, has_more: bool },
     Gifs(Vec<GifResult>),
     Relationships(Vec<Relationship>),
     Profile(Box<UserProfile>),
@@ -234,7 +239,8 @@ impl RestRequest {
             RestRequest::GetMe => "GET",
             RestRequest::FetchMessages { .. }
             | RestRequest::FetchPins { .. }
-            | RestRequest::FetchActiveThreads { .. } => "GET",
+            | RestRequest::FetchActiveThreads { .. }
+            | RestRequest::FetchArchivedThreads { .. } => "GET",
             RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } | RestRequest::SendPoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::ForwardMessage { .. } => "POST",
             RestRequest::VotePoll { .. } => "PUT",
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } | RestRequest::EditChannel { .. } => "PATCH",
@@ -298,6 +304,13 @@ impl RestRequest {
             RestRequest::FetchPins { channel_id } => format!("{api_base}/channels/{channel_id}/pins"),
             RestRequest::FetchActiveThreads { channel_id } => {
                 format!("{api_base}/channels/{channel_id}/threads/active")
+            }
+            RestRequest::FetchArchivedThreads { channel_id, before } => {
+                let mut path = format!("{api_base}/channels/{channel_id}/threads/archived/public?limit=50");
+                if let Some(before) = before {
+                    path.push_str(&format!("&before={}", percent_encode(before)));
+                }
+                path
             }
             RestRequest::PinMessage { channel_id, message_id }
             | RestRequest::UnpinMessage { channel_id, message_id } => {
@@ -423,6 +436,9 @@ impl RestRequest {
             RestRequest::FetchPins { channel_id } => format!("GET /channels/{channel_id}/pins"),
             RestRequest::FetchActiveThreads { channel_id } => {
                 format!("GET /channels/{channel_id}/threads")
+            }
+            RestRequest::FetchArchivedThreads { channel_id, .. } => {
+                format!("GET /channels/{channel_id}/threads/archived")
             }
             RestRequest::PinMessage { channel_id, .. } | RestRequest::UnpinMessage { channel_id, .. } => {
                 format!("{} /channels/{channel_id}/pins", self.method())
@@ -1004,6 +1020,14 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad threads payload: {e}"), retry_after: None },
             }
         }
+        RestRequest::FetchArchivedThreads { channel_id, .. } => {
+            let has_more = value.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
+            let threads = value.get("threads").cloned().unwrap_or(Value::Array(Vec::new()));
+            match serde_json::from_value::<Vec<Channel>>(threads) {
+                Ok(threads) => RestOutcome::ArchivedThreads { channel_id: *channel_id, threads, has_more },
+                Err(e) => RestOutcome::Error { status: None, message: format!("bad archived threads payload: {e}"), retry_after: None },
+            }
+        }
         RestRequest::CreateDm { .. } => serde_json::from_value::<Channel>(value)
             .map(RestOutcome::DmCreated)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad channel payload: {e}"), retry_after: None }),
@@ -1402,6 +1426,42 @@ mod tests {
             panic!("expected JSON body");
         };
         assert!(body.get("parent_id").is_none(), "unset parent is not sent");
+    }
+
+    #[test]
+    fn archived_threads_request_and_outcome() {
+        let first = RestRequest::FetchArchivedThreads { channel_id: 7, before: None };
+        assert_eq!(first.method(), "GET");
+        assert_eq!(first.path("https://x/api"), "https://x/api/channels/7/threads/archived/public?limit=50");
+
+        let next = RestRequest::FetchArchivedThreads {
+            channel_id: 7,
+            before: Some("2026-01-02T03:04:05+00:00".into()),
+        };
+        let path = next.path("https://x/api");
+        assert!(path.contains("&before=2026-01-02T03%3A04%3A05%2B00%3A00"), "cursor percent-encoded: {path}");
+
+        let outcome = outcome_from_json(
+            &next,
+            json!({
+                "threads": [{
+                    "id": "30", "type": 11, "name": "old", "guild_id": "10", "parent_id": "7",
+                    "thread_metadata": {"archived": true, "locked": false, "auto_archive_duration": 60,
+                        "archive_timestamp": "2026-01-02T03:04:05+00:00"}
+                }],
+                "has_more": true
+            }),
+        );
+        let RestOutcome::ArchivedThreads { channel_id, threads, has_more } = outcome else {
+            panic!("expected archived threads outcome");
+        };
+        assert_eq!(channel_id, 7);
+        assert!(has_more);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(
+            threads[0].thread_metadata.as_ref().and_then(|m| m.archive_timestamp.as_deref()),
+            Some("2026-01-02T03:04:05+00:00")
+        );
     }
 
     #[test]
