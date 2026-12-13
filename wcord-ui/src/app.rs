@@ -187,6 +187,8 @@ pub enum ContextAction {
     ToggleServerFolder(usize),
     DissolveServerFolder(usize),
     RenameServerFolder(usize),
+    AddGuildToFolder { guild: Snowflake, folder: usize },
+    RemoveGuildFromFolder(Snowflake),
 }
 
 /// An open right-click menu.
@@ -4109,7 +4111,7 @@ impl WcordApp {
     }
 
     /// Drop folders that fell below two members, and de-duplicate membership.
-    fn prune_server_folders(&mut self) {
+    pub fn prune_server_folders(&mut self) {
         let mut seen = std::collections::HashSet::new();
         for folder in &mut self.config.server_folders {
             folder.guild_ids.retain(|id| seen.insert(*id));
@@ -4126,7 +4128,7 @@ impl WcordApp {
 
     /// Move `guild_id` into folder `index` (creating membership), out of any
     /// folder it was in before.
-    fn move_guild_to_folder(&mut self, guild_id: Snowflake, index: usize) {
+    pub fn move_guild_to_folder(&mut self, guild_id: Snowflake, index: usize) {
         if let Some(old) = self.folder_index_of(guild_id) {
             self.config.server_folders[old].guild_ids.retain(|id| *id != guild_id);
         }

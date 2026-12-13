@@ -2386,6 +2386,35 @@ impl WcordApp {
                 ContextIcon::Copy,
                 ContextAction::CopyText(guild.to_string()),
             ));
+            // Folder membership from the menu (dragging is the other way).
+            if self.folder_index_of(guild).is_some() {
+                entries.push(
+                    ContextEntry::new(
+                        "Remove from folder",
+                        ContextIcon::Close,
+                        ContextAction::RemoveGuildFromFolder(guild),
+                    )
+                    .danger(),
+                );
+            } else {
+                for (fidx, folder) in self.config.server_folders.iter().enumerate() {
+                    let label = if !folder.name.is_empty() {
+                        folder.name.clone()
+                    } else {
+                        folder
+                            .guild_ids
+                            .first()
+                            .and_then(|id| self.state.guilds.get(id))
+                            .map(|g| g.name.clone())
+                            .unwrap_or_else(|| "folder".into())
+                    };
+                    entries.push(ContextEntry::new(
+                        format!("Add to folder: {label}"),
+                        ContextIcon::Join,
+                        ContextAction::AddGuildToFolder { guild, folder: fidx },
+                    ));
+                }
+            }
         }
         if !entries.is_empty() {
             let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
@@ -2431,6 +2460,19 @@ impl WcordApp {
             ContextAction::Unpin { channel, message } => self.unpin_message(channel, message),
             ContextAction::ToggleServerFolder(index) => self.toggle_server_folder(index),
             ContextAction::RenameServerFolder(index) => self.begin_rename_folder(index),
+            ContextAction::AddGuildToFolder { guild, folder } => {
+                self.move_guild_to_folder(guild, folder);
+                self.save_config();
+            }
+            ContextAction::RemoveGuildFromFolder(guild) => {
+                if let Some(old) = self.folder_index_of(guild) {
+                    self.config.server_folders[old]
+                        .guild_ids
+                        .retain(|id| *id != guild);
+                }
+                self.prune_server_folders();
+                self.save_config();
+            }
             ContextAction::DissolveServerFolder(index) => self.dissolve_server_folder(index),
             ContextAction::UserVolume(_) | ContextAction::CancelAction => {}
             ContextAction::KickMember(user) | ContextAction::ConfirmKick(user) => self.kick_member(user),
@@ -3407,6 +3449,49 @@ mod tests {
         app.on_click(press);
         app.finish_folder_drag(press);
         assert!(app.folder_is_open(0), "click-release toggles the folder open");
+    }
+
+    #[test]
+    fn guild_menu_adds_and_removes_from_folder() {
+        use crate::app::ContextAction;
+        use wcord_core::config::ServerFolder;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.config.server_folders = vec![ServerFolder { name: "F".into(), guild_ids: vec![10, 99] }];
+        app.config.open_server_folders = vec!["10".into()];
+        app.draw(&mut canvas);
+        let (_, rect) = app
+            .hit
+            .guild_buttons
+            .iter()
+            .find(|(id, _)| *id == Some(10))
+            .cloned()
+            .expect("guild button");
+        let point = glam::Vec2::new(rect.x + 10.0, rect.y + 10.0);
+        app.on_right_click(point);
+        let menu = app.context_menu.clone().expect("guild context menu");
+        assert!(
+            menu.entries.iter().any(|e| e.label == "Remove from folder"),
+            "member guild offers removal: {:?}",
+            menu.entries.iter().map(|e| &e.label).collect::<Vec<_>>()
+        );
+        let action = menu
+            .entries
+            .iter()
+            .find(|e| e.label == "Remove from folder")
+            .unwrap()
+            .action
+            .clone();
+        app.run_context_action(action);
+        assert!(app.config.server_folders.is_empty(), "single-member folder pruned away");
+        assert_eq!(app.folder_index_of(10), None);
+
+        // Re-add via the menu action for a fresh folder.
+        app.config.server_folders = vec![ServerFolder { name: "G".into(), guild_ids: vec![77, 78] }];
+        app.run_context_action(ContextAction::AddGuildToFolder { guild: 10, folder: 0 });
+        assert_eq!(app.folder_index_of(10), Some(0));
+        assert!(app.config.server_folders[0].guild_ids.contains(&10));
     }
 
     #[test]
