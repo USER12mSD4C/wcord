@@ -106,6 +106,9 @@ pub struct Config {
     /// Last opened text channel per guild, restored on startup.
     #[serde(default)]
     pub last_channels: Vec<(u64, u64)>,
+    /// Last active guild, preferred by startup auto-selection.
+    #[serde(default)]
+    pub last_guild: Option<u64>,
     /// Test-only config file location. Never serialized; production code
     /// leaves this `None`. Without it, tests calling `save_config` would
     /// clobber the user's real `~/.config/wcord/config.json`.
@@ -157,6 +160,7 @@ impl Default for Config {
             channel_parents: Vec::new(),
             category_order: Vec::new(),
             last_channels: Vec::new(),
+            last_guild: None,
             path_override: None,
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),

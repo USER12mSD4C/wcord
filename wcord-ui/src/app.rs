@@ -2057,10 +2057,22 @@ impl WcordApp {
         self.dirty = true;
     }
 
-    fn auto_select(&mut self) {
-        // Prefer the first guild that has a text channel. Guilds arrive
-        // after READY (as GUILD_CREATE), so this also runs again then.
-        for guild_id in self.state.guild_order.clone() {
+    pub fn auto_select(&mut self) {
+        // Prefer the last active guild, then the first guild that has a
+        // text channel. Guilds arrive after READY (as GUILD_CREATE), so
+        // this also runs again then.
+        let mut candidates: Vec<Snowflake> = Vec::new();
+        if let Some(last) = self.config.last_guild {
+            if self.state.guild_order.contains(&last) {
+                candidates.push(last);
+            }
+        }
+        for id in &self.state.guild_order {
+            if !candidates.contains(id) {
+                candidates.push(*id);
+            }
+        }
+        for guild_id in candidates {
             if let Some(id) = self
                 .state
                 .guild_sidebar(guild_id)
@@ -2125,6 +2137,10 @@ impl WcordApp {
             let guild_key = channel.guild_id.unwrap_or(0);
             if let Some(guild_id) = channel.guild_id {
                 self.active_guild = Some(guild_id);
+                if self.config.last_guild != Some(guild_id) {
+                    self.config.last_guild = Some(guild_id);
+                    persist_last_channel = true;
+                }
             }
             // Voice channels are views, not readable history: do not
             // restore into them on the next visit. DMs key under guild 0.

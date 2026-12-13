@@ -4808,6 +4808,32 @@ mod tests {
     }
 
     #[test]
+    fn last_guild_is_persisted_and_preferred_on_startup() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        app.select_channel(14);
+        assert_eq!(app.config.last_guild, Some(10), "active guild persisted on selection");
+
+        let guild2: Guild = serde_json::from_value(serde_json::json!({
+            "id": "20", "name": "Other",
+            "channels": [{"id": "24", "type": 0, "name": "general", "guild_id": "20", "position": 0}],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild2)));
+        app.config.last_guild = Some(20);
+        app.active_guild = None;
+        app.active_channel = None;
+        app.auto_selected = false;
+        app.auto_select();
+        assert_eq!(app.active_guild, Some(20), "startup prefers the last guild over rail order");
+        assert_eq!(app.active_channel, Some(24));
+    }
+
+    #[test]
     fn quick_switcher_can_start_a_dm_with_a_friend() {
         use crate::app::Pending;
         use wcord_core::discord::model::Relationship;
