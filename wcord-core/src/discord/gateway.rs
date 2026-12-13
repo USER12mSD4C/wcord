@@ -107,6 +107,9 @@ pub enum GatewayEvent {
     ReactionRemoveAll { channel_id: Snowflake, message_id: Snowflake },
     ReactionRemoveEmoji { channel_id: Snowflake, message_id: Snowflake, emoji: ReactionEmoji },
     TypingStart { channel_id: Snowflake, user_id: Snowflake },
+    /// Answer to one of our type-4 autocomplete interactions, correlated
+    /// by the nonce we sent with it.
+    AutocompleteResult { nonce: Option<String>, choices: Vec<CommandOptionChoice> },
     PresenceUpdate { guild_id: Option<Snowflake>, presence: Presence },
     SoundboardSoundsUpdate { guild_id: Snowflake, sounds: Vec<SoundboardSound> },
     GuildRoleCreate { guild_id: Snowflake, role: Role },
@@ -830,6 +833,16 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
             }
             return;
         }
+        "APPLICATION_COMMAND_AUTOCOMPLETE_RESULT" => {
+            let choices = d
+                .get("choices")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<CommandOptionChoice>>(v).ok())
+                .unwrap_or_default();
+            let nonce = d.get("nonce").and_then(|v| v.as_str()).map(str::to_string);
+            emit(GatewayEvent::AutocompleteResult { nonce, choices });
+            return;
+        }
         "TYPING_START" => {
             let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
             let user_id = d.get("user_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
@@ -995,6 +1008,34 @@ mod tests {
         assert!(matches!(events[1], GatewayEvent::MessageCreate(_)));
         assert!(matches!(events[2], GatewayEvent::MessageUpdate(_)));
         assert!(matches!(events[3], GatewayEvent::MessageDelete { .. }));
+    }
+
+    #[test]
+    fn dispatches_autocomplete_results_with_nonce_and_choices() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        dispatch(
+            "APPLICATION_COMMAND_AUTOCOMPLETE_RESULT",
+            json!({
+                "nonce": "12345",
+                "choices": [
+                    {"name": "Apple", "value": "apple"},
+                    {"name": "Level 3", "value": 3},
+                ]
+            }),
+            &emit,
+        );
+        let events = events.into_inner();
+        assert_eq!(events.len(), 1);
+        let GatewayEvent::AutocompleteResult { nonce, choices } = &events[0] else {
+            panic!("expected autocomplete result, got {:?}", events[0]);
+        };
+        assert_eq!(nonce.as_deref(), Some("12345"));
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].name, "Apple");
+        assert_eq!(choices[0].value, json!("apple"));
+        assert_eq!(choices[1].value, json!(3));
     }
 
     #[test]

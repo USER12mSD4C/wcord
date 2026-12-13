@@ -419,6 +419,31 @@ pub enum Pending {
     SlashIndex { scope: AppCommandScope },
     SlashRun { name: String, text: String },
     Component,
+    Autocomplete,
+}
+
+/// The leaf slash-command option currently being typed in the composer.
+#[derive(Debug, Clone)]
+pub struct SlashFocus {
+    pub command: ApplicationCommand,
+    pub option: CommandOption,
+    /// Text typed into the focused option so far.
+    pub value: String,
+    /// Whitespace token index of the focused option's text.
+    pub token_index: usize,
+    /// Completed argument tokens before the focused one.
+    pub before: Vec<String>,
+}
+
+/// A debounced autocomplete (type-4) request waiting to be sent.
+#[derive(Debug, Clone)]
+pub struct AutocompleteRequest {
+    pub key: String,
+    pub command: ApplicationCommand,
+    pub options: serde_json::Value,
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub due: Instant,
 }
 
 /// A clicked-or-clickable message component (button or select bar).
@@ -906,6 +931,16 @@ pub struct WcordApp {
     pub slash_commands: HashMap<AppCommandScope, Vec<ApplicationCommand>>,
     pub slash_app_names: HashMap<Snowflake, String>,
     pub slash_loading: HashSet<AppCommandScope>,
+    /// Latest autocomplete (type-4) nonce sent; results echo it back.
+    pub autocomplete_nonce: String,
+    /// Choices from the latest autocomplete result: (name, value text).
+    pub autocomplete_choices: Vec<(String, String)>,
+    /// command|option key the current choices belong to.
+    pub autocomplete_focus_key: String,
+    /// Dedupe key of the last autocomplete actually sent.
+    pub autocomplete_last_key: String,
+    /// Debounced autocomplete request waiting for typing to pause.
+    pub autocomplete_pending: Option<AutocompleteRequest>,
     /// Open bot-message select menu, if any.
     pub open_select: Option<SelectMenuState>,
     /// Last drawn canvas size, used to size the screen capture.
@@ -1143,6 +1178,11 @@ impl WcordApp {
             slash_commands: HashMap::new(),
             slash_app_names: HashMap::new(),
             slash_loading: HashSet::new(),
+            autocomplete_nonce: String::new(),
+            autocomplete_choices: Vec::new(),
+            autocomplete_focus_key: String::new(),
+            autocomplete_last_key: String::new(),
+            autocomplete_pending: None,
             open_select: None,
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
@@ -1975,6 +2015,27 @@ impl WcordApp {
                 self.request(Pending::Relationships, RestRequest::FetchRelationships);
                 self.maybe_autojoin_voice();
             }
+            GatewayEvent::AutocompleteResult { nonce, choices } => {
+                // Only the newest request's answer is wanted; stale
+                // results (superseded by later keystrokes) are dropped.
+                if nonce.as_deref() == Some(self.autocomplete_nonce.as_str())
+                    && !self.autocomplete_nonce.is_empty()
+                {
+                    self.autocomplete_choices = choices
+                        .iter()
+                        .map(|choice| {
+                            let value = match &choice.value {
+                                serde_json::Value::String(s) => s.clone(),
+                                serde_json::Value::Bool(b) => b.to_string(),
+                                serde_json::Value::Number(n) => n.to_string(),
+                                _ => String::new(),
+                            };
+                            (choice.name.clone(), value)
+                        })
+                        .collect();
+                    self.update_slashes();
+                }
+            }
             GatewayEvent::VoiceState(voice) => {
                 let me = self.state.me.as_ref().map(|me| me.id);
                 log::debug!("voice state event: user {} channel {:?}", voice.user_id, voice.channel_id);
@@ -2346,15 +2407,19 @@ impl WcordApp {
                         picker.loading = false;
                     }
                 }
-                let text = match status {
-                    Some(status) => format!("request failed ({status}): {message}"),
-                    None => format!("request failed: {message}"),
-                };
-                let text = match retry_after {
-                    Some(seconds) if seconds > 1.0 => format!("{text} (retry in {seconds:.1}s)"),
-                    _ => text,
-                };
-                self.toast_text(text);
+                // Autocomplete failures are background noise (the app may
+                // simply not implement it); never toast them.
+                if !matches!(pending, Pending::Autocomplete) {
+                    let text = match status {
+                        Some(status) => format!("request failed ({status}): {message}"),
+                        None => format!("request failed: {message}"),
+                    };
+                    let text = match retry_after {
+                        Some(seconds) if seconds > 1.0 => format!("{text} (retry in {seconds:.1}s)"),
+                        _ => text,
+                    };
+                    self.toast_text(text);
+                }
                 if let Pending::Send { channel_id, local_id, content, reply_to, files, .. } = pending {
                     self.state.remove_message(channel_id, local_id);
                     self.composer.set(content);
@@ -2529,6 +2594,10 @@ impl WcordApp {
             }
             // Slash commands for this scope, fetched once and cached.
             self.ensure_slash_commands();
+            self.autocomplete_pending = None;
+            self.autocomplete_choices.clear();
+            self.autocomplete_last_key.clear();
+            self.autocomplete_nonce.clear();
             self.update_slashes();
         }
         self.scroll.insert(channel_id, 0.0);
@@ -3557,48 +3626,51 @@ impl WcordApp {
         } else {
             // Walk the subcommand tree consuming finished tokens; the
             // options at the deepest matched level are the candidates.
-            let Some(commands) = self.slash_commands.get(&scope) else {
-                return;
-            };
-            let Some(command) = commands
-                .iter()
-                .find(|command| command.name.eq_ignore_ascii_case(tokens[0][1..].trim_start_matches('/')))
-            else {
-                return;
-            };
-            let mut level: &[CommandOption] = &command.options;
-            let mut matched = true;
-            for token in &tokens[1..token_index] {
-                match level
-                    .iter()
-                    .find(|option| matches!(option.raw_type, 1 | 2) && option.name.eq_ignore_ascii_case(token))
-                {
-                    Some(option) => level = &option.options,
-                    None => {
-                        matched = false;
-                        break;
+            let mut found: Vec<SlashCandidate> = Vec::new();
+            if let Some(commands) = self.slash_commands.get(&scope) {
+                if let Some(command) = commands.iter().find(|command| {
+                    command.name.eq_ignore_ascii_case(tokens[0][1..].trim_start_matches('/'))
+                }) {
+                    let mut level: &[CommandOption] = &command.options;
+                    let mut matched = true;
+                    for token in &tokens[1..token_index] {
+                        match level.iter().find(|option| {
+                            matches!(option.raw_type, 1 | 2) && option.name.eq_ignore_ascii_case(token)
+                        }) {
+                            Some(option) => level = &option.options,
+                            None => {
+                                matched = false;
+                                break;
+                            }
+                        }
+                    }
+                    if matched {
+                        let query = current.to_lowercase();
+                        found = level
+                            .iter()
+                            .filter(|option| {
+                                matches!(option.raw_type, 1 | 2)
+                                    && (query.is_empty()
+                                        || option.name.to_lowercase().starts_with(&query))
+                            })
+                            .map(|option| SlashCandidate {
+                                label: option.name.clone(),
+                                description: option.description.clone(),
+                                app: String::new(),
+                                insert_token: option.name.clone(),
+                            })
+                            .take(8)
+                            .collect();
                     }
                 }
             }
-            if !matched {
-                return;
-            }
-            let query = current.to_lowercase();
-            level
-                .iter()
-                .filter(|option| {
-                    matches!(option.raw_type, 1 | 2)
-                        && (query.is_empty() || option.name.to_lowercase().starts_with(&query))
-                })
-                .map(|option| SlashCandidate {
-                    label: option.name.clone(),
-                    description: option.description.clone(),
-                    app: String::new(),
-                    insert_token: option.name.clone(),
-                })
-                .take(8)
-                .collect()
+            found
         };
+        let mut candidates = candidates;
+        if candidates.is_empty() && token_index >= 1 {
+            // Argument stage: static choices or server autocomplete.
+            candidates = self.slash_argument_candidates(channel_id, &prefix, token_index);
+        }
         if candidates.is_empty() {
             if token_index == 0 {
                 self.ensure_slash_commands();
@@ -3651,6 +3723,313 @@ impl WcordApp {
         self.slash_suppressed_text = None;
         self.update_slashes();
         self.dirty = true;
+    }
+
+    /// Determine the leaf option being typed at the end of `prefix`
+    /// (which starts with `/name ...`), walking subcommands/groups and
+    /// consuming completed argument tokens. None at subcommand-name stage.
+    pub fn slash_argument_focus(&self, prefix: &str) -> Option<SlashFocus> {
+        let tokens: Vec<&str> = prefix.split(' ').collect();
+        if tokens.len() < 2 {
+            return None;
+        }
+        let token_index = tokens.len() - 1;
+        let current = tokens[token_index];
+        let before: Vec<String> = tokens[1..token_index].iter().map(|t| t.to_string()).collect();
+        let channel_id = self.active_channel?;
+        let scope = self.slash_scope_for(channel_id)?;
+        let command = self
+            .slash_commands
+            .get(&scope)?
+            .iter()
+            .find(|command| {
+                command.raw_type == 1
+                    && command.name.eq_ignore_ascii_case(tokens[0][1..].trim_start_matches('/'))
+            })?
+            .clone();
+        enum Walk {
+            Focus(CommandOption, String),
+            Boundary,
+        }
+        fn walk(
+            spec: &[CommandOption],
+            before: &[String],
+            pos: &mut usize,
+            current: &str,
+        ) -> Walk {
+            for (index, option) in spec.iter().enumerate() {
+                let last = index + 1 == spec.len();
+                match option.raw_type {
+                    1 => {
+                        if before.get(*pos).map(|t| option.name.eq_ignore_ascii_case(t)) == Some(true) {
+                            *pos += 1;
+                            return walk(&option.options, before, pos, current);
+                        }
+                        return Walk::Boundary;
+                    }
+                    2 => {
+                        if before.get(*pos).map(|t| option.name.eq_ignore_ascii_case(t)) != Some(true) {
+                            return Walk::Boundary;
+                        }
+                        *pos += 1;
+                        let Some(sub) = before.get(*pos) else { return Walk::Boundary };
+                        let Some(child) = option
+                            .options
+                            .iter()
+                            .find(|child| child.raw_type == 1 && child.name.eq_ignore_ascii_case(sub))
+                        else {
+                            return Walk::Boundary;
+                        };
+                        *pos += 1;
+                        return walk(&child.options, before, pos, current);
+                    }
+                    11 => {
+                        if *pos < before.len() {
+                            *pos += 1;
+                            continue;
+                        }
+                        return Walk::Focus(option.clone(), current.to_string());
+                    }
+                    _ => {
+                        if option.raw_type == 3 && last && *pos < before.len() {
+                            // Trailing string: everything left, plus the
+                            // token being typed, is its value.
+                            let mut value = before[*pos..].join(" ");
+                            if !current.is_empty() {
+                                if !value.is_empty() {
+                                    value.push(' ');
+                                }
+                                value.push_str(current);
+                            }
+                            return Walk::Focus(option.clone(), value);
+                        }
+                        if *pos < before.len() {
+                            *pos += 1;
+                            continue;
+                        }
+                        return Walk::Focus(option.clone(), current.to_string());
+                    }
+                }
+            }
+            Walk::Boundary
+        }
+        let mut pos = 0usize;
+        match walk(&command.options, &before, &mut pos, current) {
+            Walk::Focus(option, value) => Some(SlashFocus {
+                command,
+                option,
+                value,
+                token_index,
+                before,
+            }),
+            Walk::Boundary => None,
+        }
+    }
+
+    /// Popup candidates for the argument being typed: the option's static
+    /// choices when it declares any, else the latest server-autocomplete
+    /// result (queueing a fresh type-4 request when the text moved on).
+    pub fn slash_argument_candidates(
+        &mut self,
+        channel_id: Snowflake,
+        prefix: &str,
+        token_index: usize,
+    ) -> Vec<SlashCandidate> {
+        let Some(focus) = self.slash_argument_focus(prefix) else {
+            return Vec::new();
+        };
+        let quoted = |value: &str| {
+            if value.contains(char::is_whitespace) {
+                format!("\"{value}\"")
+            } else {
+                value.to_string()
+            }
+        };
+        if !focus.option.choices.is_empty() {
+            let current = focus.value.to_lowercase();
+            return focus
+                .option
+                .choices
+                .iter()
+                .filter_map(|choice| {
+                    let value = match &choice.value {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    if current.is_empty()
+                        || choice.name.to_lowercase().starts_with(&current)
+                        || value.to_lowercase().starts_with(&current)
+                    {
+                        Some(SlashCandidate {
+                            label: choice.name.clone(),
+                            description: if value == choice.name { String::new() } else { value.clone() },
+                            app: String::new(),
+                            insert_token: quoted(&value),
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .take(10)
+                .collect();
+        }
+        if focus.option.autocomplete {
+            self.queue_autocomplete(&focus, channel_id);
+            return self
+                .autocomplete_choices
+                .iter()
+                .take(10)
+                .map(|(name, value)| SlashCandidate {
+                    label: name.clone(),
+                    description: if value == name { String::new() } else { value.clone() },
+                    app: String::new(),
+                    insert_token: quoted(value),
+                })
+                .collect();
+        }
+        let _ = token_index;
+        Vec::new()
+    }
+
+    /// Queue a debounced autocomplete request for the focused option when
+    /// the typed text changed since the last one sent.
+    pub fn queue_autocomplete(&mut self, focus: &SlashFocus, channel_id: Snowflake) {
+        if self.state.gateway_session_id.is_empty() {
+            return;
+        }
+        let focus_key = format!("{}|{}", focus.command.id, focus.option.name);
+        if self.autocomplete_focus_key != focus_key {
+            self.autocomplete_focus_key = focus_key.clone();
+            self.autocomplete_choices.clear();
+            self.autocomplete_last_key.clear();
+            self.autocomplete_pending = None;
+        }
+        let key = format!("{focus_key}|{}", focus.value);
+        if key == self.autocomplete_last_key {
+            return;
+        }
+        if self
+            .autocomplete_pending
+            .as_ref()
+            .map(|pending| pending.key == key)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(options) = self.build_autocomplete_options(focus) else {
+            return;
+        };
+        self.autocomplete_pending = Some(AutocompleteRequest {
+            key,
+            command: focus.command.clone(),
+            options,
+            channel_id,
+            guild_id: self.state.channel(channel_id).and_then(|c| c.guild_id),
+            due: Instant::now() + Duration::from_millis(300),
+        });
+        self.dirty = true;
+    }
+
+    /// Build the `data.options` for a type-4 autocomplete interaction:
+    /// completed arguments before the focused one, then the focused option
+    /// carrying the partial text with `focused: true`.
+    pub fn build_autocomplete_options(&self, focus: &SlashFocus) -> Option<serde_json::Value> {
+        let tokens = slash_tokens(&focus.before.join(" "));
+        let mut pos = 0usize;
+        let mut injected = false;
+        let options = self.ac_fill(
+            &focus.command.options,
+            &tokens,
+            &mut pos,
+            &focus.option.name,
+            &focus.value,
+            focus.command.guild_id,
+            &mut injected,
+        )
+        .ok()?;
+        if injected {
+            Some(serde_json::Value::Array(options))
+        } else {
+            None
+        }
+    }
+
+    fn ac_fill(
+        &self,
+        spec: &[CommandOption],
+        tokens: &[String],
+        pos: &mut usize,
+        focus_name: &str,
+        focus_value: &str,
+        guild_id: Option<Snowflake>,
+        injected: &mut bool,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let mut out = Vec::new();
+        for option in spec {
+            if *injected {
+                break;
+            }
+            match option.raw_type {
+                1 => {
+                    let token = tokens.get(*pos).ok_or_else(|| format!("missing {}", option.name))?;
+                    if !option.name.eq_ignore_ascii_case(token) {
+                        return Err(format!("expected {}", option.name));
+                    }
+                    *pos += 1;
+                    let nested = self.ac_fill(&option.options, tokens, pos, focus_name, focus_value, guild_id, injected)?;
+                    out.push(serde_json::json!({"type": 1, "name": option.name, "options": nested}));
+                }
+                2 => {
+                    let token = tokens.get(*pos).ok_or_else(|| format!("missing {}", option.name))?;
+                    if !option.name.eq_ignore_ascii_case(token) {
+                        return Err(format!("expected {}", option.name));
+                    }
+                    *pos += 1;
+                    let sub = tokens.get(*pos).ok_or_else(|| "missing subcommand".to_string())?;
+                    let child = option
+                        .options
+                        .iter()
+                        .find(|child| child.raw_type == 1 && child.name.eq_ignore_ascii_case(sub))
+                        .ok_or_else(|| "unknown subcommand".to_string())?;
+                    *pos += 1;
+                    let nested = self.ac_fill(&child.options, tokens, pos, focus_name, focus_value, guild_id, injected)?;
+                    out.push(serde_json::json!({
+                        "type": 2, "name": option.name,
+                        "options": [serde_json::json!({"type": 1, "name": child.name, "options": nested})],
+                    }));
+                }
+                11 => {
+                    if option.name == focus_name {
+                        out.push(serde_json::json!({
+                            "type": 11, "name": option.name, "value": focus_value, "focused": true,
+                        }));
+                        *injected = true;
+                    } else if *pos < tokens.len() {
+                        *pos += 1;
+                        out.push(serde_json::json!({"type": 11, "name": option.name, "value": 0}));
+                    }
+                }
+                _ => {
+                    if option.name == focus_name {
+                        out.push(serde_json::json!({
+                            "type": option.raw_type, "name": option.name,
+                            "value": focus_value, "focused": true,
+                        }));
+                        *injected = true;
+                    } else {
+                        let token = tokens
+                            .get(*pos)
+                            .ok_or_else(|| format!("missing {}", option.name))?;
+                        let value = self.slash_option_value(option, token, guild_id)?;
+                        out.push(serde_json::json!({
+                            "type": option.raw_type, "name": option.name, "value": value,
+                        }));
+                        *pos += 1;
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Parse the argument text after a slash command name into the
@@ -6520,13 +6899,40 @@ impl WcordApp {
             self.dispatch_plugins(PluginEvent::Tick);
             self.dirty = true;
         }
+        if self
+            .autocomplete_pending
+            .as_ref()
+            .map(|pending| pending.due <= now)
+            .unwrap_or(false)
+        {
+            let req = self.autocomplete_pending.take().expect("checked above");
+            let nonce = make_nonce(self.next_request_id);
+            self.next_request_id += 1;
+            self.autocomplete_nonce = nonce.clone();
+            self.autocomplete_last_key = req.key.clone();
+            let payload = wcord_core::discord::rest::slash_autocomplete_body(
+                req.channel_id,
+                req.guild_id,
+                &nonce,
+                &self.state.gateway_session_id.clone(),
+                &req.command,
+                req.options,
+            );
+            log::debug!("slash autocomplete /{}: {}", req.command.name, payload);
+            self.request(
+                Pending::Autocomplete,
+                RestRequest::RunApplicationCommand { payload, files: Vec::new() },
+            );
+            self.dirty = true;
+        }
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
         let typing = self.state.typing.values().flatten().map(|t| t.until).min();
         let toast = self.toast.as_ref().map(|t| t.until);
         let tick = if self.plugins.any_wants_tick() { Some(self.plugin_tick_at) } else { None };
-        [typing, toast, tick].into_iter().flatten().min()
+        let autocomplete = self.autocomplete_pending.as_ref().map(|pending| pending.due);
+        [typing, toast, tick, autocomplete].into_iter().flatten().min()
     }
 
     // -------------------------------------------------------------- helpers

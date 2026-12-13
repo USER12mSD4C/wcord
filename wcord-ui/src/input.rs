@@ -5199,9 +5199,41 @@ mod tests {
                 ]
             }))
             .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "36", "application_id": "9", "version": "37", "type": 1,
+                "name": "search", "description": "Find fruit",
+                "options": [
+                    {"type": 3, "name": "query", "description": "what", "required": true, "autocomplete": true}
+                ]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "38", "application_id": "9", "version": "39", "type": 1,
+                "name": "size", "description": "Pick a size",
+                "options": [
+                    {"type": 3, "name": "size", "description": "how big", "required": true, "choices": [
+                        {"name": "Small", "value": "s"},
+                        {"name": "Large", "value": "l"}
+                    ]}
+                ]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "40", "application_id": "9", "version": "41", "type": 1,
+                "name": "cfg", "description": "Nested settings",
+                "options": [{"type": 2, "name": "set", "description": "set", "options": [
+                    {"type": 1, "name": "key", "description": "set key", "options": [
+                        {"type": 3, "name": "query", "description": "search keys", "required": true, "autocomplete": true}
+                    ]}
+                ]}]
+            }))
+            .unwrap(),
         ];
         app.slash_app_names.insert(9, "EchoApp".into());
         app.slash_commands.insert(AppCommandScope::Guild(10), commands);
+        // Post-bootstrap state: without this, handle_gateway's trailing
+        // auto-select would re-select the channel mid-test.
+        app.auto_selected = true;
         app
     }
 
@@ -5419,6 +5451,110 @@ mod tests {
             "bar click submitted the multi-pick"
         );
         assert!(app.open_select.is_none());
+    }
+
+    #[test]
+    fn autocomplete_request_is_debounced_sent_and_answered() {
+        use crate::app::Pending;
+        use std::time::{Duration, Instant};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::CommandOptionChoice;
+
+        let mut app = slash_app();
+        app.state.gateway_session_id = "sess".into();
+        app.composer.set("/search ap");
+        app.update_slashes();
+        assert!(!app.slash_open, "no choices until the app answers");
+        let pending = app.autocomplete_pending.clone().expect("autocomplete queued");
+        assert_eq!(
+            pending.options,
+            serde_json::json!([{"type": 3, "name": "query", "value": "ap", "focused": true}])
+        );
+        // Debounce: not sent until the deadline passes.
+        app.tick();
+        assert!(app.autocomplete_pending.is_some(), "still waiting out the debounce");
+        app.autocomplete_pending.as_mut().unwrap().due = Instant::now() - Duration::from_secs(1);
+        app.tick();
+        assert!(app.autocomplete_pending.is_none(), "sent after the pause");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Autocomplete)),
+            "type-4 interaction queued"
+        );
+        let nonce = app.autocomplete_nonce.clone();
+        assert!(!nonce.is_empty());
+        // Same text again does not re-queue.
+        app.update_slashes();
+        assert!(app.autocomplete_pending.is_none(), "identical text is deduped");
+
+        let choices: Vec<CommandOptionChoice> = serde_json::from_value(serde_json::json!([
+            {"name": "Apple", "value": "apple"},
+            {"name": "Apricot", "value": "apricot"},
+        ]))
+        .unwrap();
+        app.handle_gateway(GatewayEvent::AutocompleteResult { nonce: Some(nonce), choices });
+        assert!(app.slash_open, "answer opens the popup");
+        assert_eq!(
+            app.slash_results.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            ["Apple", "Apricot"]
+        );
+        app.choose_slash(0);
+        assert_eq!(app.composer.text, "/search apple ");
+    }
+
+    #[test]
+    fn stale_autocomplete_results_are_ignored() {
+        use std::time::{Duration, Instant};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::CommandOptionChoice;
+
+        let mut app = slash_app();
+        app.state.gateway_session_id = "sess".into();
+        app.composer.set("/search ap");
+        app.update_slashes();
+        app.autocomplete_pending.as_mut().unwrap().due = Instant::now() - Duration::from_secs(1);
+        app.tick();
+        assert!(!app.autocomplete_nonce.is_empty());
+
+        let choices: Vec<CommandOptionChoice> = serde_json::from_value(serde_json::json!([
+            {"name": "Apple", "value": "apple"},
+        ]))
+        .unwrap();
+        app.handle_gateway(GatewayEvent::AutocompleteResult {
+            nonce: Some("not-the-latest".into()),
+            choices,
+        });
+        assert!(app.autocomplete_choices.is_empty(), "stale nonce dropped");
+        assert!(!app.slash_open);
+    }
+
+    #[test]
+    fn autocomplete_focuses_inside_subcommand_groups() {
+        let mut app = slash_app();
+        app.state.gateway_session_id = "sess".into();
+        app.composer.set("/cfg set key ap");
+        app.update_slashes();
+        let pending = app.autocomplete_pending.clone().expect("nested autocomplete queued");
+        assert_eq!(
+            pending.options,
+            serde_json::json!([{"type": 2, "name": "set", "options": [
+                {"type": 1, "name": "key", "options": [
+                    {"type": 3, "name": "query", "value": "ap", "focused": true},
+                ]},
+            ]}])
+        );
+    }
+
+    #[test]
+    fn static_choices_complete_the_argument() {
+        let mut app = slash_app();
+        app.state.gateway_session_id = "sess".into();
+        app.composer.set("/size S");
+        app.update_slashes();
+        assert!(app.slash_open);
+        assert_eq!(app.slash_results.first().map(|c| c.label.as_str()), Some("Small"));
+        app.choose_slash(0);
+        assert_eq!(app.composer.text, "/size s ", "the choice value is inserted");
+        assert!(app.autocomplete_pending.is_none(), "static choices need no network");
     }
 
     #[test]

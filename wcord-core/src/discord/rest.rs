@@ -707,7 +707,35 @@ fn command_option_json(option: &CommandOption) -> Value {
 /// `command`, the way Discord's own client sends it: the full index entry
 /// rides along as `data.application_command`, and file options (values are
 /// indices into `attachment_filenames`) are named in `data.attachments`.
+/// Run a chat-input command (interaction type 2).
 pub fn slash_command_body(
+    channel_id: Snowflake,
+    guild_id: Option<Snowflake>,
+    nonce: &str,
+    session_id: &str,
+    command: &ApplicationCommand,
+    options: Value,
+    attachment_filenames: &[String],
+) -> Value {
+    slash_body(2, channel_id, guild_id, nonce, session_id, command, options, attachment_filenames)
+}
+
+/// Ask an application for autocomplete choices (interaction type 4). Same
+/// shape as a run, but the client sends no analytics location and the
+/// focused option rides in `options` with `focused: true`.
+pub fn slash_autocomplete_body(
+    channel_id: Snowflake,
+    guild_id: Option<Snowflake>,
+    nonce: &str,
+    session_id: &str,
+    command: &ApplicationCommand,
+    options: Value,
+) -> Value {
+    slash_body(4, channel_id, guild_id, nonce, session_id, command, options, &[])
+}
+
+fn slash_body(
+    kind: u32,
     channel_id: Snowflake,
     guild_id: Option<Snowflake>,
     nonce: &str,
@@ -746,14 +774,16 @@ pub fn slash_command_body(
         );
     }
     let mut body = json!({
-        "type": 2,
+        "type": kind,
         "nonce": nonce,
         "application_id": command.application_id.to_string(),
         "channel_id": channel_id.to_string(),
         "session_id": session_id,
-        "analytics_location": "slash_ui",
         "data": data,
     });
+    if kind == 2 {
+        body["analytics_location"] = json!("slash_ui");
+    }
     if let Some(guild_id) = guild_id {
         body["guild_id"] = json!(guild_id.to_string());
     }
@@ -1305,6 +1335,31 @@ mod tests {
         assert_eq!(body["data"]["type"], 3);
         assert_eq!(body["data"]["values"], json!(["a", "b"]));
         assert!(body.get("guild_id").is_none(), "DM interactions omit guild_id");
+    }
+
+    #[test]
+    fn autocomplete_body_is_type4_without_analytics() {
+        let command: ApplicationCommand = serde_json::from_value(json!({
+            "id": "30", "application_id": "9", "version": "31", "type": 1,
+            "name": "search", "description": "find things",
+            "options": [{"type": 3, "name": "query", "description": "q", "required": true, "autocomplete": true}]
+        }))
+        .unwrap();
+        let body = slash_autocomplete_body(
+            2,
+            Some(1),
+            "7",
+            "sess",
+            &command,
+            json!([{"type": 3, "name": "query", "value": "ap", "focused": true}]),
+        );
+        assert_eq!(body["type"], 4);
+        assert_eq!(body["nonce"], "7");
+        assert_eq!(body["guild_id"], "1");
+        assert!(body.get("analytics_location").is_none());
+        assert_eq!(body["data"]["options"][0]["focused"], true);
+        assert_eq!(body["data"]["options"][0]["value"], "ap");
+        assert_eq!(body["data"]["application_command"]["name"], "search");
     }
 
     #[test]
