@@ -1881,11 +1881,16 @@ impl WcordApp {
         let loaded = self.media.get(view_id).map(|img| (img.width, img.height, img.rgba.clone()));
         match loaded {
             Some((w, h, rgba)) => {
+                if let Some(current) = &mut self.viewer {
+                    current.view_w = w as f32;
+                    current.view_h = h as f32;
+                }
                 let area = screen.inset(48.0);
-                let scale = (area.w / w as f32).min(area.h / h as f32).max(0.05);
+                let fit = (area.w / w as f32).min(area.h / h as f32).max(0.05);
+                let scale = viewer.zoom.unwrap_or(fit);
                 let draw = Rect::new(
-                    area.x + (area.w - w as f32 * scale) / 2.0,
-                    area.y + (area.h - h as f32 * scale) / 2.0,
+                    area.x + (area.w - w as f32 * scale) / 2.0 + viewer.pan.0,
+                    area.y + (area.h - h as f32 * scale) / 2.0 + viewer.pan.1,
                     w as f32 * scale,
                     h as f32 * scale,
                 );
@@ -1905,15 +1910,19 @@ impl WcordApp {
                 );
             }
         }
+        let zoom_hint = match viewer.zoom {
+            Some(z) => format!(" ({}% - scroll or drag to pan, 0 resets)", (z * 100.0).round() as u32),
+            None => " (scroll to zoom)".to_string(),
+        };
         let footer = if viewer.siblings.len() > 1 {
             format!(
-                "{} ({}/{}) - click or Esc to close, arrows to browse",
+                "{} ({}/{}) - click or Esc to close, arrows to browse{zoom_hint}",
                 viewer.filename,
                 viewer.index + 1,
                 viewer.siblings.len()
             )
         } else {
-            format!("{} - click or Esc to close", viewer.filename)
+            format!("{} - click or Esc to close{zoom_hint}", viewer.filename)
         };
         paint.centered_text(
             screen.x + screen.w / 2.0,

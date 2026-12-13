@@ -78,6 +78,16 @@ impl WcordApp {
                                 self.video_drag_to(now);
                             }
                         }
+                        if self.viewer_dragging {
+                            if let (Some(now), Some(last)) = (self.mouse, self.viewer_drag_last) {
+                                let delta = now - last;
+                                if delta.length() > 0.5 {
+                                    self.viewer_drag_moved = true;
+                                }
+                                self.viewer_pan_by(delta);
+                                self.viewer_drag_last = Some(now);
+                            }
+                        }
                         if let Some(user) = self.volume_drag_user {
                             if let Some((slider_user, rect)) = self.hit.context_slider {
                                 if slider_user == user {
@@ -106,6 +116,15 @@ impl WcordApp {
                         } else if !pressed && self.mouse_down {
                             self.volume_drag_user = None;
                             self.video_drag = None;
+                            if self.viewer_dragging {
+                                self.viewer_dragging = false;
+                                self.viewer_drag_last = None;
+                                if !self.viewer_drag_moved {
+                                    // A click without panning closes (modal).
+                                    self.viewer = None;
+                                }
+                                self.viewer_drag_moved = false;
+                            }
                             if let Some(position) = self.mouse {
                                 self.finish_guild_drag(position);
                                 self.finish_dm_drag(position);
@@ -223,7 +242,8 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
-        // The image viewer is modal: Esc closes it, arrows browse siblings.
+        // The image viewer is modal: Esc closes it, arrows browse siblings,
+        // +/- zoom, 0 resets zoom.
         if self.viewer.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => {
@@ -232,6 +252,12 @@ impl WcordApp {
                 }
                 Key::Named(NamedKey::ArrowRight) => self.viewer_step(1),
                 Key::Named(NamedKey::ArrowLeft) => self.viewer_step(-1),
+                Key::Character(character) => match character.as_str() {
+                    "+" | "=" => self.viewer_zoom_step(1),
+                    "-" => self.viewer_zoom_step(-1),
+                    "0" => self.viewer_reset_zoom(),
+                    _ => {}
+                },
                 _ => {}
             }
             return;
@@ -1731,15 +1757,23 @@ impl WcordApp {
             self.stop_video();
             return;
         }
-        // The image viewer is modal: edge clicks browse siblings, any
-        // other click closes it.
+        // The image viewer is modal: edge clicks browse siblings, a press
+        // on a zoomed image starts a pan drag (a click without moving
+        // closes it), any other click closes it.
         if self.viewer.is_some() {
             let width = self.screen_size.x;
             let siblings = self.viewer.as_ref().map(|v| v.siblings.len()).unwrap_or(0);
+            let zoomed = self.viewer.as_ref().map(|v| v.zoom.is_some()).unwrap_or(false);
             if siblings > 1 && width > 0.0 && position.x < width * 0.15 {
                 self.viewer_step(-1);
             } else if siblings > 1 && width > 0.0 && position.x > width * 0.85 {
                 self.viewer_step(1);
+            } else if zoomed {
+                self.viewer_dragging = true;
+                self.viewer_drag_moved = false;
+                self.viewer_drag_last = Some(position);
+                self.dirty = true;
+                return;
             } else {
                 self.viewer = None;
             }
@@ -1923,6 +1957,7 @@ impl WcordApp {
                 filename,
                 siblings,
                 index,
+                ..Default::default()
             });
             self.dirty = true;
             return;
@@ -3000,6 +3035,14 @@ impl WcordApp {
     }
 
     fn on_scroll(&mut self, amount: f32) {
+        if self.viewer.is_some() {
+            if amount > 0.0 {
+                self.viewer_zoom_step(1);
+            } else if amount < 0.0 {
+                self.viewer_zoom_step(-1);
+            }
+            return;
+        }
         if self.soundboard_picker.is_some() && self.mouse.map(|p| self.hit.soundboard_panel.contains(p)).unwrap_or(false) {
             if let Some(picker) = &mut self.soundboard_picker {
                 picker.scroll = (picker.scroll - amount).clamp(0.0, 100_000.0);
@@ -6351,5 +6394,54 @@ mod tests {
         assert_eq!(app.viewer.as_ref().unwrap().index, 0, "wraps forward");
         app.viewer_step(-1);
         assert_eq!(app.viewer.as_ref().unwrap().index, 1, "wraps backward");
+    }
+
+    #[test]
+    fn image_viewer_zoom_levels_and_pan_clamp() {
+        use crate::app::ViewerImage;
+        use glam::Vec2;
+
+        let mut app = chat_app();
+        app.screen_size = Vec2::new(1280.0, 720.0);
+        app.viewer = Some(ViewerImage {
+            url: "https://x/big.png".into(),
+            filename: "big.png".into(),
+            siblings: vec![
+                ("https://x/big.png".into(), "big.png".into()),
+                ("https://x/other.png".into(), "other.png".into()),
+            ],
+            view_w: 2000.0,
+            view_h: 1000.0,
+            ..Default::default()
+        });
+        // Zoom steps: fit -> 100% -> 200% -> 300% -> (stays) -> back down.
+        app.viewer_zoom_step(1);
+        assert_eq!(app.viewer.as_ref().unwrap().zoom, Some(1.0));
+        app.viewer_zoom_step(1);
+        assert_eq!(app.viewer.as_ref().unwrap().zoom, Some(2.0));
+        app.viewer_zoom_step(1);
+        app.viewer_zoom_step(1);
+        assert_eq!(app.viewer.as_ref().unwrap().zoom, Some(3.0), "clamped at max zoom");
+        app.viewer_zoom_step(-1);
+        assert_eq!(app.viewer.as_ref().unwrap().zoom, Some(2.0));
+
+        // Pan clamps so the image cannot be dragged off-screen: at 2x the
+        // 2000x1000 image is 4000x2000 on a 1280x720 screen.
+        app.viewer_pan_by(Vec2::new(5000.0, -5000.0));
+        let viewer = app.viewer.as_ref().unwrap();
+        assert_eq!(viewer.pan.0, (4000.0 - 1280.0) / 2.0 + 80.0);
+        assert_eq!(viewer.pan.1, -((2000.0 - 720.0) / 2.0 + 80.0));
+
+        // Stepping to a sibling resets zoom and pan.
+        app.viewer_step(1);
+        let viewer = app.viewer.as_ref().unwrap();
+        assert_eq!(viewer.zoom, None);
+        assert_eq!(viewer.pan, (0.0, 0.0));
+        assert_eq!(viewer.index, 1);
+
+        // Reset returns to fit from any level.
+        app.viewer_zoom_step(1);
+        app.viewer_reset_zoom();
+        assert_eq!(app.viewer.as_ref().unwrap().zoom, None);
     }
 }

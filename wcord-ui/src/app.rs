@@ -294,6 +294,14 @@ pub struct ViewerImage {
     pub siblings: Vec<(String, String)>,
     /// Index of the current image within `siblings` (0 when none).
     pub index: usize,
+    /// Zoom scale (1.0 = actual pixels); None fits the window.
+    pub zoom: Option<f32>,
+    /// Pan offset in logical px while zoomed.
+    pub pan: (f32, f32),
+    /// Pixel size of the loaded image, recorded by the draw pass so
+    /// panning can clamp without re-decoding.
+    pub view_w: f32,
+    pub view_h: f32,
 }
 
 /// User profile shown in the right-hand panel.
@@ -918,6 +926,10 @@ pub struct WcordApp {
     pub user_volumes: std::collections::HashMap<Snowflake, f32>,
     /// User whose volume slider is currently being dragged.
     pub volume_drag_user: Option<Snowflake>,
+    /// Image-viewer pan drag state.
+    pub viewer_dragging: bool,
+    pub viewer_drag_last: Option<Vec2>,
+    pub viewer_drag_moved: bool,
     /// Active drag on the video overlay's seek or volume bar.
     pub video_drag: Option<VideoDrag>,
     /// Presence status menu open from the user panel avatar.
@@ -1187,6 +1199,9 @@ impl WcordApp {
             speaking: std::collections::HashMap::new(),
             user_volumes: std::collections::HashMap::new(),
             volume_drag_user: None,
+            viewer_dragging: false,
+            viewer_drag_last: None,
+            viewer_drag_moved: false,
             video_drag: None,
             status_menu: false,
             status_custom_focus: false,
@@ -3424,6 +3439,45 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Step zoom through fit → 100% → 200% → 300% (and back), resetting
+    /// the pan when returning to fit.
+    pub fn viewer_zoom_step(&mut self, direction: isize) {
+        let Some(viewer) = &mut self.viewer else { return };
+        const LEVELS: [f32; 3] = [1.0, 2.0, 3.0];
+        let current = match viewer.zoom {
+            None => -1isize,
+            Some(z) => LEVELS.iter().position(|level| (level - z).abs() < 0.01).map(|i| i as isize).unwrap_or(-1),
+        };
+        let next = (current + direction).clamp(-1, LEVELS.len() as isize - 1);
+        viewer.zoom = if next < 0 { None } else { Some(LEVELS[next as usize]) };
+        if viewer.zoom.is_none() {
+            viewer.pan = (0.0, 0.0);
+        }
+        self.dirty = true;
+    }
+
+    pub fn viewer_reset_zoom(&mut self) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.zoom = None;
+            viewer.pan = (0.0, 0.0);
+            self.dirty = true;
+        }
+    }
+
+    /// Pan the zoomed image, clamped so at least ~80 px of it stays on
+    /// screen on every side.
+    pub fn viewer_pan_by(&mut self, delta: Vec2) {
+        let Some(viewer) = &mut self.viewer else { return };
+        let Some(scale) = viewer.zoom else { return };
+        let max_x = ((viewer.view_w * scale - self.screen_size.x).max(0.0) / 2.0 + 80.0);
+        let max_y = ((viewer.view_h * scale - self.screen_size.y).max(0.0) / 2.0 + 80.0);
+        viewer.pan = (
+            (viewer.pan.0 + delta.x).clamp(-max_x, max_x),
+            (viewer.pan.1 + delta.y).clamp(-max_y, max_y),
+        );
+        self.dirty = true;
+    }
+
     /// Move to the next/previous sibling image in the viewer (wrapping).
     pub fn viewer_step(&mut self, delta: isize) {
         let Some(viewer) = &mut self.viewer else { return };
@@ -3432,6 +3486,8 @@ impl WcordApp {
         }
         let len = viewer.siblings.len() as isize;
         viewer.index = ((viewer.index as isize + delta).rem_euclid(len)) as usize;
+        viewer.zoom = None;
+        viewer.pan = (0.0, 0.0);
         let (url, filename) = viewer.siblings[viewer.index].clone();
         viewer.url = url;
         viewer.filename = filename;
