@@ -344,6 +344,13 @@ impl WcordApp {
         if self.soundboard_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.soundboard_picker = None,
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(sound_id) = self.soundboard_chosen_id() {
+                        self.send_soundboard(sound_id);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => self.soundboard_move_selection(1),
+                Key::Named(NamedKey::ArrowUp) => self.soundboard_move_selection(-1),
                 Key::Named(NamedKey::PageDown) => {
                     if let Some(picker) = &mut self.soundboard_picker { picker.scroll += 160.0; }
                 }
@@ -4651,6 +4658,44 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::Server)),
             "soundboard request queued"
         );
+    }
+
+    #[test]
+    fn soundboard_picker_keyboard_navigation_chooses_sound() {
+        use crate::app::{Pending, SoundboardPicker};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10", "name": "Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+                {"id": "15", "type": 2, "name": "Lounge", "guild_id": "10", "position": 1}
+            ],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "soundboard_sounds": [
+                {"sound_id": "55", "name": "airhorn"},
+                {"sound_id": "56", "name": "bell"}
+            ],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        app.voice_channel = Some(15);
+        app.voice_connected = true;
+        app.soundboard_picker = Some(SoundboardPicker {
+            anchor: crate::app::Rect::new(600.0, 600.0, 48.0, 40.0),
+            ..Default::default()
+        });
+        assert_eq!(app.soundboard_chosen_id(), None);
+        app.soundboard_move_selection(1);
+        let chosen = app.soundboard_chosen_id().expect("second sound under cursor");
+        assert_eq!(chosen, 56);
+        app.send_soundboard(chosen);
+        assert!(app.soundboard_picker.is_none());
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)));
     }
 
     #[test]

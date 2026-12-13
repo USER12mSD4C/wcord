@@ -367,6 +367,9 @@ pub struct StickerPicker {
 pub struct SoundboardPicker {
     pub anchor: Rect,
     pub scroll: f32,
+    /// Keyboard-navigation cursor over the sound list.
+    pub selected: usize,
+    pub nav_active: bool,
 }
 
 /// Emoji offered by the picker (unicode, rendered as Twemoji images).
@@ -3225,6 +3228,34 @@ impl WcordApp {
         sounds.retain(|s| s.available != Some(false));
         sounds.sort_by(|a, b| a.name.cmp(&b.name));
         sounds
+    }
+
+    /// Move the soundboard picker's keyboard cursor by `dy` rows.
+    pub fn soundboard_move_selection(&mut self, dy: isize) {
+        let len = self.available_sounds().len();
+        let Some(picker) = &mut self.soundboard_picker else { return };
+        if len == 0 {
+            return;
+        }
+        picker.nav_active = true;
+        let cur = (picker.selected as isize + dy).clamp(0, len as isize - 1);
+        picker.selected = cur as usize;
+        let top = picker.selected as f32 * 38.0;
+        if top < picker.scroll {
+            picker.scroll = top;
+        } else if top + 38.0 > picker.scroll + 260.0 {
+            picker.scroll = top + 38.0 - 260.0;
+        }
+        self.dirty = true;
+    }
+
+    /// Sound id under the keyboard cursor, if navigation is active.
+    pub fn soundboard_chosen_id(&self) -> Option<Snowflake> {
+        let picker = self.soundboard_picker.as_ref()?;
+        if !picker.nav_active {
+            return None;
+        }
+        self.available_sounds().get(picker.selected).map(|s| s.id)
     }
 
     /// Play a soundboard sound in the current voice channel.

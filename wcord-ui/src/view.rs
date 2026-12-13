@@ -1350,10 +1350,13 @@ impl WcordApp {
             paint.text_top(list.x + 4.0, list.y + 8.0, "No sounds in this server yet.", 12.0, self.theme.text_muted, false);
         }
         let mut ry = list.y - scroll;
-        for sound in &sounds {
+        for (index, sound) in sounds.iter().enumerate() {
             let row = Rect::new(list.x, ry, list.w, 34.0);
             if hovered(self.mouse, row) {
                 paint.rounded(row, 6.0, self.theme.background_hover);
+            }
+            if picker.nav_active && picker.selected == index {
+                paint.bordered(row, 6.0, [0.0; 4], 2.0, self.theme.accent);
             }
             let mut lx = row.x + 8.0;
             let emoji_url = sound.emoji_id.map(|id| crate::media::custom_emoji_url(id, false));
