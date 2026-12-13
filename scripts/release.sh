@@ -45,7 +45,10 @@ else
   RANGE="-20"
 fi
 NOTES="$(git log --pretty=format:'- %s' "$RANGE" 2>/dev/null | grep -v '^- Lockfile for' | grep -v '^- Bump to' | head -40)"
-PAYLOAD="$(TAG="$TAG" NOTES="$NOTES" python3 -c 'import json,os; print(json.dumps({"tag_name": os.environ["TAG"], "name": "wcord " + os.environ["TAG"], "body": os.environ.get("NOTES",""), "draft": False, "prerelease": False}))')"
+# Escape @mentions (e.g. the "@me" in "/users/@me" commit subjects) so
+# GitHub doesn't turn them into user mentions and list a phantom
+# "contributor" (it literally invented a user called "me" once).
+PAYLOAD="$(TAG="$TAG" NOTES="$NOTES" python3 -c 'import json,os,re; body=re.sub(r"(?<![\w\\])@(?=[A-Za-z0-9][A-Za-z0-9-]*)", r"\\@", os.environ.get("NOTES","")); print(json.dumps({"tag_name": os.environ["TAG"], "name": "wcord " + os.environ["TAG"], "body": body, "draft": False, "prerelease": False}))')"
 # Create the release (ignore 'already exists' and continue to upload).
 curl -fsSL -X POST "$API/releases" \
   -H "Authorization: Bearer $TOKEN" \
