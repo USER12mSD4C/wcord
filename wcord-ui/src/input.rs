@@ -3626,6 +3626,123 @@ mod tests {
     }
 
     #[test]
+    fn within_category_drag_syncs_position_with_permission() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User};
+
+        fn seg_app(with_permission: bool) -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let mut canvas = test_canvas();
+            let member_roles = if with_permission {
+                serde_json::json!(["20"])
+            } else {
+                serde_json::json!([])
+            };
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "77", "name": "Seg",
+                "channels": [
+                    {"id": "50", "type": 4, "name": "Alpha", "guild_id": "77", "position": 0},
+                    {"id": "12", "type": 0, "name": "a1", "guild_id": "77", "parent_id": "50", "position": 0},
+                    {"id": "13", "type": 0, "name": "a2", "guild_id": "77", "parent_id": "50", "position": 1},
+                    {"id": "14", "type": 0, "name": "a3", "guild_id": "77", "parent_id": "50", "position": 2}
+                ],
+                "members": [{"user": {"id": "1", "username": "alice"}, "roles": member_roles}],
+                "roles": [{"id": "20", "name": "mod", "permissions": "16"}]
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            if with_permission {
+                let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+                app.state.me = Some(me);
+            }
+            app.active_guild = Some(77);
+            app.select_channel(12);
+            app.draw(&mut canvas);
+            let row14 = app
+                .hit
+                .channel_rows
+                .iter()
+                .find(|(id, _)| *id == 14)
+                .cloned()
+                .expect("a3 row drawn");
+            let center = glam::Vec2::new(row14.1.x + 10.0, row14.1.y + 10.0);
+            app.drag_channel = Some((12, center));
+            app.dragging_channel = true;
+            app.finish_channel_drag(center);
+            app
+        }
+
+        // Permitted: dragged a1 lands after a3 (position 2) -> 2 + 1024.
+        let app = seg_app(true);
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "position PATCH queued");
+        assert_eq!(app.state.channel(12).and_then(|c| c.position), Some(1026));
+        assert_eq!(app.state.channel(12).and_then(|c| c.parent_id), Some(50), "same category");
+        assert!(app.config.channel_parents.is_empty(), "no cross-category override");
+
+        // Not permitted: local order only, server position untouched.
+        let app = seg_app(false);
+        assert!(!app.pending.values().any(|p| matches!(p, Pending::Server)));
+        assert_eq!(app.state.channel(12).and_then(|c| c.position), Some(0));
+    }
+
+    #[test]
+    fn category_drag_syncs_position_with_permission() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "77", "name": "Cats",
+            "channels": [
+                {"id": "50", "type": 4, "name": "Alpha", "guild_id": "77", "position": 0},
+                {"id": "51", "type": 4, "name": "Beta", "guild_id": "77", "position": 1},
+                {"id": "52", "type": 4, "name": "Gamma", "guild_id": "77", "position": 2},
+                {"id": "12", "type": 0, "name": "a1", "guild_id": "77", "parent_id": "50", "position": 0}
+            ],
+            "members": [{"user": {"id": "1", "username": "alice"}, "roles": ["20"]}],
+            "roles": [{"id": "20", "name": "mod", "permissions": "16"}]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+        app.state.me = Some(me);
+        app.active_guild = Some(77);
+        app.select_channel(12);
+        app.draw(&mut canvas);
+        let (_, gamma_header) = app
+            .hit
+            .category_rows
+            .iter()
+            .find(|(id, _)| *id == 52)
+            .cloned()
+            .expect("Gamma category row");
+        let center = glam::Vec2::new(gamma_header.x + 10.0, gamma_header.y + 10.0);
+        app.drag_category = Some((50, center));
+        app.dragging_category = true;
+        app.finish_category_drag(center);
+        assert_eq!(app.config.category_order, vec![51, 52, 50]);
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "category PATCH queued");
+        assert_eq!(
+            app.state.channel(50).and_then(|c| c.position),
+            Some(1026),
+            "Alpha synced after Gamma (position 2 + 1024)"
+        );
+    }
+
+    #[test]
+    fn position_between_picks_midpoint_or_fallbacks() {
+        use crate::app::position_between;
+        assert_eq!(position_between(Some(0), Some(10)), Some(5));
+        assert_eq!(position_between(Some(1), Some(2)), Some(2), "no room: tie at next");
+        assert_eq!(position_between(Some(5), None), Some(1029));
+        assert_eq!(position_between(None, Some(7)), Some(7));
+        assert_eq!(position_between(None, None), None);
+    }
+
+    #[test]
     fn dm_drag_reorders_and_persists_order() {
         use wcord_core::discord::model::Channel;
 

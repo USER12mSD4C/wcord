@@ -6023,6 +6023,7 @@ impl WcordApp {
         // local override, and (when we may manage channels) also move the
         // channel on the server so every client agrees.
         let mut server_move: Option<(Option<Snowflake>, Option<i32>)> = None;
+        let mut drag_parent_before: Option<Snowflake> = None;
         {
             let rows = self.ordered_sidebar_rows(guild_id);
             let mut target_parent: Snowflake = 0;
@@ -6038,6 +6039,7 @@ impl WcordApp {
                 .channel(channel_id)
                 .and_then(|c| c.parent_id)
                 .unwrap_or(0);
+            drag_parent_before = Some(server_parent);
             if target_parent != server_parent {
                 // Channels currently displayed under the target category,
                 // and a server position that lands before the drop target
@@ -6127,6 +6129,57 @@ impl WcordApp {
                     channel.position = Some(pos);
                 }
             }
+        } else if let Some(parent_before) = drag_parent_before {
+            // Within-category drag: sync just the dragged channel's
+            // position between its new neighbours, when permitted.
+            if self.can_manage_channels(guild_id) {
+                let rows = self.ordered_sidebar_rows(guild_id);
+                let mut segment: Vec<Snowflake> = Vec::new();
+                let mut cur: Snowflake = 0;
+                for row in &rows {
+                    match row {
+                        wcord_core::SidebarRow::Category { id, .. } => cur = *id,
+                        wcord_core::SidebarRow::Channel { id } if cur == parent_before => {
+                            if self
+                                .state
+                                .channel(*id)
+                                .map(|c| !c.is_thread())
+                                .unwrap_or(true)
+                            {
+                                segment.push(*id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let pos_of = |id: Snowflake| self.state.channel(id).and_then(|c| c.position);
+                if let Some(index) = segment.iter().position(|id| *id == channel_id) {
+                    let prev = index.checked_sub(1).and_then(|i| pos_of(segment[i]));
+                    let next = segment.get(index + 1).and_then(|id| pos_of(*id));
+                    if let Some(new_position) = position_between(prev, next) {
+                        if Some(new_position) != pos_of(channel_id) {
+                            self.request(
+                                Pending::Server,
+                                RestRequest::EditChannel {
+                                    channel_id,
+                                    name: None,
+                                    topic: None,
+                                    rate_limit_per_user: None,
+                                    permission_overwrites: None,
+                                    parent_id: None,
+                                    position: Some(new_position),
+                                },
+                            );
+                            log::debug!(
+                                "channel {channel_id} repositioned to {new_position} within category {parent_before} (server sync)"
+                            );
+                            if let Some(channel) = self.state.channels.get_mut(&channel_id) {
+                                channel.position = Some(new_position);
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.dirty = true;
     }
@@ -6175,6 +6228,37 @@ impl WcordApp {
             self.config.category_order.insert(at + i, *id);
         }
         self.save_config();
+        // Sync just the dragged category's position between its new
+        // neighbours, when permitted (same policy as channel drags).
+        if self.can_manage_channels(guild_id) {
+            if let Some(index) = flat.iter().position(|id| *id == category_id) {
+                let pos_of = |id: Snowflake| self.state.channel(id).and_then(|c| c.position);
+                let prev = index.checked_sub(1).and_then(|i| pos_of(flat[i]));
+                let next = flat.get(index + 1).and_then(|id| pos_of(*id));
+                if let Some(new_position) = position_between(prev, next) {
+                    if Some(new_position) != pos_of(category_id) {
+                        self.request(
+                            Pending::Server,
+                            RestRequest::EditChannel {
+                                channel_id: category_id,
+                                name: None,
+                                topic: None,
+                                rate_limit_per_user: None,
+                                permission_overwrites: None,
+                                parent_id: None,
+                                position: Some(new_position),
+                            },
+                        );
+                        log::debug!(
+                            "category {category_id} repositioned to {new_position} (server sync)"
+                        );
+                        if let Some(channel) = self.state.channels.get_mut(&category_id) {
+                            channel.position = Some(new_position);
+                        }
+                    }
+                }
+            }
+        }
         self.dirty = true;
     }
 
@@ -7102,6 +7186,19 @@ pub fn toggle_gif(list: &mut Vec<GifResult>, gif: GifResult) -> bool {
 
 /// Move `guild_id` to `target`'s slot. Dropping downward lands after the
 /// target, dropping upward lands before it, like dragging icons.
+/// Server sort position between two neighbours: the midpoint when there
+/// is room, the next neighbour's position on a tie (Discord breaks ties
+/// by id; our local manual order stays authoritative either way), or one
+/// step past the previous channel at the end of the segment.
+pub fn position_between(prev: Option<i32>, next: Option<i32>) -> Option<i32> {
+    match (prev, next) {
+        (Some(p), Some(n)) => Some(if n - p >= 2 { p + (n - p) / 2 } else { n }),
+        (Some(p), None) => Some(p + 1024),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    }
+}
+
 pub fn reorder_guilds(order: &mut Vec<Snowflake>, guild_id: Snowflake, target: Snowflake) {
     let Some(from) = order.iter().position(|id| *id == guild_id) else { return };
     let Some(target_index) = order.iter().position(|id| *id == target) else { return };
