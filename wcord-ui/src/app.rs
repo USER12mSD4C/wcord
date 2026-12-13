@@ -5015,6 +5015,8 @@ impl WcordApp {
                 topic: Some(topic.clone()),
                 rate_limit_per_user: Some(rate),
                 permission_overwrites: Some(overwrites.clone()),
+                parent_id: None,
+                position: None,
             },
         );
         if let Some(channel) = self.state.channels.get_mut(&channel_id) {
@@ -5594,6 +5596,8 @@ impl WcordApp {
                 topic: None,
                 rate_limit_per_user: None,
                 permission_overwrites: None,
+                parent_id: None,
+                position: None,
             },
         );
         if let Some(channel) = self.state.channels.get_mut(&channel_id) {
@@ -5964,6 +5968,31 @@ impl WcordApp {
         out
     }
 
+    /// Whether our member in this guild holds MANAGE_CHANNELS (or
+    /// ADMINISTRATOR, or owns the guild) — the gate for server-side
+    /// channel moves. Without it drags stay display-only, like Discord's
+    /// local ordering for members who cannot manage channels.
+    pub fn can_manage_channels(&self, guild_id: Snowflake) -> bool {
+        let Some(me) = self.state.me.as_ref().map(|me| me.id) else { return false };
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return false };
+        if guild.owner_id == Some(me) {
+            return true;
+        }
+        let Some(member) = guild
+            .members
+            .iter()
+            .find(|member| member.user.as_ref().map(|u| u.id) == Some(me))
+        else {
+            return false;
+        };
+        // ADMINISTRATOR (1<<3) or MANAGE_CHANNELS (1<<4); the @everyone
+        // role (id == guild id) is implicit on every member.
+        guild.roles.iter().any(|role| {
+            (role.id == guild_id || member.roles.contains(&role.id))
+                && role.permissions & 0x18 != 0
+        })
+    }
+
     /// Finish a channel drag: reorder within the guild's channel list and
     /// persist the merged global manual order.
     pub fn finish_channel_drag(&mut self, position: Vec2) {
@@ -5991,13 +6020,16 @@ impl WcordApp {
             });
         let Some(target) = target.filter(|t| *t != channel_id) else { return };
         // Cross-category move: remember the target segment's category as a
-        // local override (display-only; server parent untouched).
+        // local override, and (when we may manage channels) also move the
+        // channel on the server so every client agrees.
+        let mut server_move: Option<(Option<Snowflake>, Option<i32>)> = None;
         {
+            let rows = self.ordered_sidebar_rows(guild_id);
             let mut target_parent: Snowflake = 0;
-            for row in self.ordered_sidebar_rows(guild_id) {
+            for row in &rows {
                 match row {
-                    wcord_core::SidebarRow::Category { id, .. } => target_parent = id,
-                    wcord_core::SidebarRow::Channel { id } if id == target => break,
+                    wcord_core::SidebarRow::Category { id, .. } => target_parent = *id,
+                    wcord_core::SidebarRow::Channel { id } if *id == target => break,
                     _ => {}
                 }
             }
@@ -6006,9 +6038,50 @@ impl WcordApp {
                 .channel(channel_id)
                 .and_then(|c| c.parent_id)
                 .unwrap_or(0);
-            self.config.channel_parents.retain(|(child, _)| *child != channel_id);
             if target_parent != server_parent {
+                // Channels currently displayed under the target category,
+                // and a server position that lands before the drop target
+                // (midpoint to the previous channel when there is room).
+                let mut segment: Vec<Snowflake> = Vec::new();
+                let mut cur: Snowflake = 0;
+                for row in &rows {
+                    match row {
+                        wcord_core::SidebarRow::Category { id, .. } => cur = *id,
+                        wcord_core::SidebarRow::Channel { id } => {
+                            if cur == target_parent && !is_thread(*id) {
+                                segment.push(*id);
+                            }
+                        }
+                    }
+                }
+                let server_pos = |id: Snowflake| {
+                    self.state.channel(id).and_then(|c| c.position).unwrap_or(0)
+                };
+                let new_position = segment.iter().position(|id| *id == target).map(|index| {
+                    if index == 0 {
+                        server_pos(target)
+                    } else {
+                        let prev = server_pos(segment[index - 1]);
+                        let goal = server_pos(target);
+                        if goal - prev >= 2 {
+                            prev + (goal - prev) / 2
+                        } else {
+                            goal
+                        }
+                    }
+                });
+                self.config.channel_parents.retain(|(child, _)| *child != channel_id);
                 self.config.channel_parents.push((channel_id, target_parent));
+                if self.can_manage_channels(guild_id) {
+                    // Sent after the local reorder below (the is_thread
+                    // closure borrows state until then).
+                    server_move = Some((
+                        if target_parent == 0 { None } else { Some(target_parent) },
+                        new_position,
+                    ));
+                }
+            } else {
+                self.config.channel_parents.retain(|(child, _)| *child != channel_id);
             }
         }
         // Current displayed non-thread channels of this guild, flattened.
@@ -6032,6 +6105,29 @@ impl WcordApp {
             self.config.channel_order.insert(at + i, *id);
         }
         self.save_config();
+        if let Some((new_parent, new_position)) = server_move {
+            self.request(
+                Pending::Server,
+                RestRequest::EditChannel {
+                    channel_id,
+                    name: None,
+                    topic: None,
+                    rate_limit_per_user: None,
+                    permission_overwrites: None,
+                    parent_id: Some(new_parent),
+                    position: new_position,
+                },
+            );
+            log::debug!(
+                "channel {channel_id} moved to parent {new_parent:?} at position {new_position:?} (server sync)"
+            );
+            if let Some(channel) = self.state.channels.get_mut(&channel_id) {
+                channel.parent_id = new_parent;
+                if let Some(pos) = new_position {
+                    channel.position = Some(pos);
+                }
+            }
+        }
         self.dirty = true;
     }
 

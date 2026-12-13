@@ -3551,6 +3551,81 @@ mod tests {
     }
 
     #[test]
+    fn cross_category_drag_syncs_to_server_only_with_permission() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User};
+
+        fn cats_app(with_permission: bool) -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let mut canvas = test_canvas();
+            let member_roles = if with_permission {
+                serde_json::json!(["20"])
+            } else {
+                serde_json::json!([])
+            };
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "77", "name": "Cats",
+                "channels": [
+                    {"id": "50", "type": 4, "name": "Alpha", "guild_id": "77", "position": 0},
+                    {"id": "51", "type": 4, "name": "Beta", "guild_id": "77", "position": 1},
+                    {"id": "12", "type": 0, "name": "a1", "guild_id": "77", "parent_id": "50", "position": 0},
+                    {"id": "14", "type": 0, "name": "b1", "guild_id": "77", "parent_id": "51", "position": 0}
+                ],
+                "members": [{"user": {"id": "1", "username": "alice"}, "roles": member_roles}],
+                "roles": [{"id": "20", "name": "mod", "permissions": "16"}]
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            if with_permission {
+                let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+                app.state.me = Some(me);
+            }
+            app.active_guild = Some(77);
+            app.select_channel(12);
+            app.draw(&mut canvas);
+            let row14 = app
+                .hit
+                .channel_rows
+                .iter()
+                .find(|(id, _)| *id == 14)
+                .cloned()
+                .expect("b1 row drawn");
+            let center = glam::Vec2::new(row14.1.x + 10.0, row14.1.y + 10.0);
+            app.drag_channel = Some((12, center));
+            app.dragging_channel = true;
+            app.finish_channel_drag(center);
+            app
+        }
+
+        // No MANAGE_CHANNELS: local override only, no server write.
+        let app = cats_app(false);
+        assert_eq!(app.config.channel_parents, vec![(12, 51)]);
+        assert!(
+            !app.pending.values().any(|p| matches!(p, Pending::Server)),
+            "no channel PATCH queued without permission"
+        );
+        assert_eq!(
+            app.state.channel(12).and_then(|c| c.parent_id),
+            Some(50),
+            "server parent untouched locally too"
+        );
+
+        // MANAGE_CHANNELS: the move is synced (PATCH queued, optimistic parent).
+        let app = cats_app(true);
+        assert!(app.can_manage_channels(77));
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Server)),
+            "channel PATCH queued with permission"
+        );
+        assert_eq!(
+            app.state.channel(12).and_then(|c| c.parent_id),
+            Some(51),
+            "optimistic parent updated"
+        );
+    }
+
+    #[test]
     fn dm_drag_reorders_and_persists_order() {
         use wcord_core::discord::model::Channel;
 

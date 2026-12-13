@@ -104,6 +104,10 @@ pub enum RestRequest {
         topic: Option<String>,
         rate_limit_per_user: Option<u32>,
         permission_overwrites: Option<Vec<crate::discord::model::PermissionOverwrite>>,
+        /// Outer None leaves the category alone; Some(None) moves the
+        /// channel out of any category.
+        parent_id: Option<Option<Snowflake>>,
+        position: Option<i32>,
     },
     DeleteChannel { channel_id: Snowflake },
     CreateInvite { channel_id: Snowflake },
@@ -576,8 +580,17 @@ impl RestRequest {
                     "mentionable": mentionable,
                 }))
             }
-            RestRequest::EditChannel { name, topic, rate_limit_per_user, permission_overwrites, .. } => {
+            RestRequest::EditChannel { name, topic, rate_limit_per_user, permission_overwrites, parent_id, position, .. } => {
                 let mut body = serde_json::Map::new();
+                if let Some(parent) = parent_id {
+                    body.insert(
+                        "parent_id".into(),
+                        parent.map(|p| Value::String(p.to_string())).unwrap_or(Value::Null),
+                    );
+                }
+                if let Some(pos) = position {
+                    body.insert("position".into(), json!(*pos));
+                }
                 if let Some(name) = name {
                     body.insert("name".into(), Value::String(name.clone()));
                 }
@@ -1363,6 +1376,35 @@ mod tests {
     }
 
     #[test]
+    fn edit_channel_parent_and_position_body() {
+        let base = |parent_id, position| RestRequest::EditChannel {
+            channel_id: 11,
+            name: None,
+            topic: None,
+            rate_limit_per_user: None,
+            permission_overwrites: None,
+            parent_id,
+            position,
+        };
+        let RequestBody::Json(body) = base(Some(Some(51)), Some(7)).body() else {
+            panic!("expected JSON body");
+        };
+        assert_eq!(body["parent_id"], "51");
+        assert_eq!(body["position"], 7);
+
+        let RequestBody::Json(body) = base(Some(None), None).body() else {
+            panic!("expected JSON body");
+        };
+        assert!(body.get("parent_id").map(|v| v.is_null()).unwrap_or(false), "null parent moves out of a category");
+        assert!(body.get("position").is_none());
+
+        let RequestBody::Json(body) = base(None, None).body() else {
+            panic!("expected JSON body");
+        };
+        assert!(body.get("parent_id").is_none(), "unset parent is not sent");
+    }
+
+    #[test]
     fn pin_requests_use_the_pins_endpoints() {
         let fetch = RestRequest::FetchPins { channel_id: 7 };
         assert_eq!(fetch.method(), "GET");
@@ -1616,6 +1658,8 @@ mod tests {
                 allow: 2048,
                 deny: 0,
             }]),
+            parent_id: None,
+            position: None,
         };
         assert_eq!(edit_channel.method(), "PATCH");
         assert_eq!(edit_channel.path("https://x/api"), "https://x/api/channels/11");
