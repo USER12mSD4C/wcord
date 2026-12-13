@@ -264,6 +264,25 @@ fn emoji_picker_draws_cells() {
 }
 
 #[test]
+fn emoji_picker_keyboard_navigation_inserts_on_choose() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    app.emoji_picker = Some(wcord_ui::app::EmojiPicker {
+        target: None,
+        anchor: wcord_ui::app::Rect::new(200.0, 300.0, 100.0, 20.0),
+        ..Default::default()
+    });
+    let flat = app.emoji_flat();
+    assert!(!flat.is_empty(), "quick emoji listed");
+    app.emoji_move_selection(1, 0);
+    let chosen = app.emoji_flat()[app.emoji_picker.as_ref().unwrap().selected].clone();
+    assert_eq!(chosen, flat[1]);
+    app.pick_emoji(chosen.clone());
+    assert!(app.emoji_picker.is_none(), "picker closes after choosing");
+    assert!(app.composer.text.contains(&chosen), "chosen emoji inserted: {}", app.composer.text);
+}
+
+#[test]
 fn friends_view_and_profile_panel_draw() {
     let mut app = test_app();
     app.screen = Screen::Main;

@@ -333,17 +333,35 @@ impl WcordApp {
         if self.emoji_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.emoji_picker = None,
+                Key::Named(NamedKey::Enter) => {
+                    let chosen = if self.emoji_picker.as_ref().map(|p| p.nav_active).unwrap_or(false) {
+                        self.emoji_picker
+                            .as_ref()
+                            .and_then(|p| self.emoji_flat().get(p.selected).cloned())
+                    } else {
+                        None
+                    };
+                    if let Some(emoji) = chosen {
+                        self.pick_emoji(emoji);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => self.emoji_move_selection(0, 1),
+                Key::Named(NamedKey::ArrowUp) => self.emoji_move_selection(0, -1),
                 Key::Named(NamedKey::Backspace) => {
-                    if let Some(picker) = &mut self.emoji_picker { picker.query.backspace(); picker.scroll = 0.0; }
+                    if let Some(picker) = &mut self.emoji_picker { picker.query.backspace(); picker.scroll = 0.0; picker.nav_active = false; picker.selected = 0; }
                 }
                 Key::Named(NamedKey::Delete) => {
-                    if let Some(picker) = &mut self.emoji_picker { picker.query.delete(); }
+                    if let Some(picker) = &mut self.emoji_picker { picker.query.delete(); picker.nav_active = false; }
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
-                    if let Some(picker) = &mut self.emoji_picker { picker.query.left(); }
+                    if self.emoji_picker.as_ref().map(|p| p.nav_active).unwrap_or(false) {
+                        self.emoji_move_selection(-1, 0);
+                    } else if let Some(picker) = &mut self.emoji_picker { picker.query.left(); }
                 }
                 Key::Named(NamedKey::ArrowRight) => {
-                    if let Some(picker) = &mut self.emoji_picker { picker.query.right(); }
+                    if self.emoji_picker.as_ref().map(|p| p.nav_active).unwrap_or(false) {
+                        self.emoji_move_selection(1, 0);
+                    } else if let Some(picker) = &mut self.emoji_picker { picker.query.right(); }
                 }
                 Key::Named(NamedKey::Home) => {
                     if let Some(picker) = &mut self.emoji_picker { picker.query.home(); }
@@ -360,7 +378,7 @@ impl WcordApp {
                 _ => {
                     if let Some(text) = &key.text {
                         if !text.chars().any(|c| c.is_control()) {
-                            if let Some(picker) = &mut self.emoji_picker { picker.query.insert(text); picker.scroll = 0.0; }
+                            if let Some(picker) = &mut self.emoji_picker { picker.query.insert(text); picker.scroll = 0.0; picker.nav_active = false; picker.selected = 0; }
                         }
                     }
                 }
@@ -1615,25 +1633,8 @@ impl WcordApp {
                 None
             };
             if let Some(emoji) = hit_emoji {
-                self.emoji_picker = None;
-                match picker.target {
-                    Some((channel, message)) => {
-                        // Reactions use the API name ("name:id" for
-                        // custom emoji), not the composer markup.
-                        let api = if let Some(rest) = emoji.strip_prefix("<a:") {
-                            rest.strip_suffix('>').unwrap_or(rest).to_string()
-                        } else if let Some(rest) = emoji.strip_prefix("<:") {
-                            rest.strip_suffix('>').unwrap_or(rest).to_string()
-                        } else {
-                            emoji
-                        };
-                        self.react_to(channel, message, api);
-                    }
-                    None => {
-                        self.composer.insert(&emoji);
-                        self.composer_focused = true;
-                    }
-                }
+                let _ = picker;
+                self.pick_emoji(emoji);
             } else if !self.hit.emoji_panel.contains(position) {
                 self.emoji_picker = None;
             }

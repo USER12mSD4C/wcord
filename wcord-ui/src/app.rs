@@ -348,6 +348,9 @@ pub struct EmojiPicker {
     pub anchor: Rect,
     pub query: TextInput,
     pub scroll: f32,
+    /// Keyboard-navigation cursor over the flat emoji list (8 columns).
+    pub selected: usize,
+    pub nav_active: bool,
 }
 
 /// Open sticker picker.
@@ -3233,6 +3236,76 @@ impl WcordApp {
         emojis.retain(|emoji| emoji.available != Some(false));
         emojis.sort_by(|a, b| a.name.cmp(&b.name));
         emojis
+    }
+
+    /// Emoji insert strings in display order (custom filtered, then the
+    /// quick set when the query is empty) — the keyboard-nav list.
+    pub fn emoji_flat(&self) -> Vec<String> {
+        let Some(picker) = &self.emoji_picker else { return Vec::new() };
+        let query = picker.query.text.to_lowercase();
+        let mut out: Vec<String> = self
+            .available_emojis()
+            .into_iter()
+            .filter(|e| query.is_empty() || e.name.to_lowercase().contains(&query))
+            .map(|e| {
+                if e.animated {
+                    format!("<a:{}:{}>", e.name, e.id)
+                } else {
+                    format!("<:{}:{}>", e.name, e.id)
+                }
+            })
+            .collect();
+        if query.is_empty() {
+            out.extend(QUICK_EMOJI.iter().map(|e| e.to_string()));
+        }
+        out
+    }
+
+    /// Move the emoji picker's keyboard cursor (8-column grid).
+    pub fn emoji_move_selection(&mut self, dx: isize, dy: isize) {
+        let len = self.emoji_flat().len();
+        let Some(picker) = &mut self.emoji_picker else { return };
+        if len == 0 {
+            return;
+        }
+        picker.nav_active = true;
+        let cols = 8isize;
+        let cur = picker.selected as isize;
+        let row = cur.div_euclid(cols);
+        let col = cur.rem_euclid(cols);
+        let new_row = (row + dy).clamp(0, ((len as isize - 1).div_euclid(cols)).max(0));
+        let new_col = (col + dx).clamp(0, cols - 1);
+        picker.selected = (new_row * cols + new_col).min(len as isize - 1).max(0) as usize;
+        let top = (picker.selected / 8) as f32 * 34.0;
+        if top < picker.scroll {
+            picker.scroll = top;
+        } else if top + 34.0 > picker.scroll + 220.0 {
+            picker.scroll = top + 34.0 - 220.0;
+        }
+    }
+
+    /// Insert/react with `emoji` (composer markup) and close the picker.
+    pub fn pick_emoji(&mut self, emoji: String) {
+        let Some(picker) = self.emoji_picker.take() else { return };
+        match picker.target {
+            Some((channel, message)) => {
+                // Reactions use the API name ("name:id" for custom emoji),
+                // not the composer markup.
+                let api = if let Some(rest) = emoji.strip_prefix("<a:") {
+                    rest.strip_suffix('>').unwrap_or(rest).to_string()
+                } else if let Some(rest) = emoji.strip_prefix("<:") {
+                    rest.strip_suffix('>').unwrap_or(rest).to_string()
+                } else {
+                    emoji
+                };
+                self.react_to(channel, message, api);
+            }
+            None => {
+                self.composer.insert(&emoji);
+                self.composer_focused = true;
+            }
+        }
+        self.dirty = true;
     }
 
     /// Send a sticker and close the picker.

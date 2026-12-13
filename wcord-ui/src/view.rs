@@ -1427,10 +1427,13 @@ impl WcordApp {
         let old_clip = paint.clip;
         paint.clip = Some(grid_area);
         let mut cy = grid_area.y - scroll;
-        let mut draw_cell = |paint: &mut Paint, cx: f32, cyv: f32, insert: String, url: Option<String>| {
+        let mut draw_cell = |paint: &mut Paint, cx: f32, cyv: f32, insert: String, url: Option<String>, flat_index: usize| {
             let rect = Rect::new(cx, cyv, cell, cell);
             if hovered(self.mouse, rect) {
                 paint.rounded(rect, 5.0, self.theme.background_hover);
+            }
+            if picker.nav_active && picker.selected == flat_index {
+                paint.bordered(rect, 5.0, [0.0; 4], 2.0, self.theme.accent);
             }
             let mut drawn = false;
             if let Some(url) = &url {
@@ -1460,7 +1463,7 @@ impl WcordApp {
                 } else {
                     format!("<:{}:{}>", emoji.name, emoji.id)
                 };
-                draw_cell(paint, cx, cy, insert, Some(crate::media::custom_emoji_url(emoji.id, emoji.animated)));
+                draw_cell(paint, cx, cy, insert, Some(crate::media::custom_emoji_url(emoji.id, emoji.animated)), index);
             }
             cy += cell;
         }
@@ -1472,7 +1475,7 @@ impl WcordApp {
                     cy += cell;
                 }
                 let cx = grid_area.x + (index % cols) as f32 * cell;
-                draw_cell(paint, cx, cy, (*emoji).to_string(), crate::media::twemoji_url(emoji));
+                draw_cell(paint, cx, cy, (*emoji).to_string(), crate::media::twemoji_url(emoji), customs.len() + index);
             }
         }
         paint.clip = old_clip;
