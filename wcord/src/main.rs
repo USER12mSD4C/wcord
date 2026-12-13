@@ -15,6 +15,7 @@ fn main() {
         println!("wcord {}", wcord_core::update::VERSION);
         return;
     }
+    tune_allocator();
     init_logging();
 
     let config = Config::load();
@@ -31,6 +32,38 @@ fn main() {
         _ => run::<VulkanBackend>(event_loop, config),
     }
 }
+
+/// Keep resident memory down from the first allocation: large blocks go
+/// through mmap (returned to the OS on free instead of stranding in
+/// fragmented arenas - font parsing peaks ~30 MB per font), free top
+/// space is trimmed eagerly, and thread arenas are capped.
+#[cfg(target_env = "gnu")]
+fn tune_allocator() {
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    unsafe {
+        mallopt(-3, 64 * 1024); // M_MMAP_THRESHOLD
+        mallopt(-1, 64 * 1024); // M_TRIM_THRESHOLD
+        mallopt(-8, 2); // M_ARENA_MAX
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn tune_allocator() {}
+
+#[cfg(target_env = "gnu")]
+fn trim_allocator() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_allocator() {}
 
 /// Log to stderr and to a file, so a running session can be inspected
 /// after the fact (the terminal is not always available).
@@ -95,6 +128,9 @@ fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) { 
             return;
         }
     };
+    // The backend just parsed and dropped full font files (~30 MB each in
+    // fontdue); hand whatever the arenas are holding back to the OS.
+    trim_allocator();
     window.set_title("wcord");
     // The backends request 1280x720 at creation, but glutin's builder path
     // can drop it (observed: a 465x246 window with the login form clipped).

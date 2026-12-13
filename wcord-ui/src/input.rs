@@ -1770,6 +1770,12 @@ impl WcordApp {
                 self.remove_account(index);
                 return;
             }
+            if self.hit.settings_volume.w > 0.0 && self.hit.settings_volume.contains(position) {
+                let rect = self.hit.settings_volume;
+                let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
+                self.set_media_volume(fraction);
+                return;
+            }
             if let Some((index, _)) = self.hit.settings_rows.iter().find(|(_, rect)| rect.contains(position)) {
                 if let Some(entry) = self.settings_entries.get(*index).cloned() {
                     self.activate_settings(entry);
@@ -3295,6 +3301,28 @@ mod tests {
                 "settings tab is missing a device row"
             );
         }
+    }
+
+    #[test]
+    fn the_voice_settings_media_volume_slider_sets_volume() {
+        use crate::app::{Screen, SettingsTab};
+
+        let mut app = chat_app();
+        app.screen = Screen::Settings;
+        app.settings_tab = SettingsTab::Voice;
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let track = app.hit.settings_volume;
+        assert!(track.w > 0.0, "media volume slider drawn");
+        app.on_click(glam::Vec2::new(track.x + track.w * 0.25, track.y + 4.0));
+        assert!(
+            (app.config.media_volume - 0.25).abs() < 0.01,
+            "volume set from slider: {}",
+            app.config.media_volume
+        );
+        assert!((app.player.volume() - app.config.media_volume).abs() < 0.001);
+        assert!((app.video_player.volume() - app.config.media_volume).abs() < 0.001);
+        assert_eq!(app.screen, Screen::Settings, "slider click stays in settings");
     }
 
     #[test]

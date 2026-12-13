@@ -760,6 +760,8 @@ pub struct Hitboxes {
     pub settings_tabs: Vec<(SettingsTab, Rect)>,
     pub settings_account_remove: Vec<(usize, Rect)>,
     pub settings_rows: Vec<(usize, Rect)>,
+    /// Media-volume slider track in Settings → Voice & Video.
+    pub settings_volume: Rect,
     pub search_panel: Rect,
     pub search_input: Rect,
     pub search_rows: Vec<(usize, Rect)>,

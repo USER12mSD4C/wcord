@@ -4981,7 +4981,7 @@ impl WcordApp {
                     if !editable {
                         let mut cache = self.plan_cache.borrow_mut();
                         // Bound the cache; layouts are cheap to rebuild.
-                        if cache.len() > 1024 {
+                        if cache.len() > 256 {
                             cache.clear();
                         }
                         cache.insert(key, plan.clone());
@@ -7043,7 +7043,45 @@ impl WcordApp {
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleCamera, "Camera", &camera, false);
                 let counts = format!("{} outputs - {} inputs - {} cameras", self.audio_outputs.len(), self.audio_inputs.len(), self.cameras.len());
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::RefreshDevices, "Refresh device list", &counts, false);
-                y += 8.0;
+                y += 4.0;
+                // Media volume slider (videos + voice messages), click to set.
+                let vol_row = Rect::new(content.x, y, content.w, 36.0);
+                if vol_row.y >= content.y && vol_row.bottom() <= content.bottom() {
+                    paint.text_in(
+                        Rect::new(vol_row.x + 4.0, vol_row.y, 170.0, vol_row.h),
+                        "Media volume",
+                        14.0,
+                        self.theme.text_normal,
+                        false,
+                        170.0,
+                    );
+                    let track = Rect::new(vol_row.x + 180.0, vol_row.y + 15.0, 220.0, 6.0);
+                    paint.rounded(track, 3.0, self.theme.background_tertiary);
+                    let frac = self.config.media_volume.clamp(0.0, 1.0);
+                    if frac > 0.0 {
+                        paint.rounded(
+                            Rect::new(track.x, track.y, track.w * frac, track.h),
+                            3.0,
+                            self.theme.accent,
+                        );
+                    }
+                    paint.circle(
+                        Vec2::new(track.x + track.w * frac, track.y + 3.0),
+                        6.0,
+                        self.theme.text_bright,
+                    );
+                    paint.text_top(
+                        track.right() + 12.0,
+                        vol_row.y + 9.0,
+                        &format!("{}%", (frac * 100.0).round() as u32),
+                        12.0,
+                        self.theme.text_muted,
+                        false,
+                    );
+                    self.hit.settings_volume = Rect::new(track.x, track.y - 8.0, track.w, 22.0);
+                }
+                max_y = max_y.max(vol_row.bottom());
+                y = vol_row.bottom() + 8.0;
                 paint.text_top(content.x + 4.0, y, "Changes apply to the next voice connection.", 11.0, self.theme.text_muted, false);
                 y += 20.0;
             }
