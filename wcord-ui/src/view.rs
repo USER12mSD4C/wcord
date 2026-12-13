@@ -1173,6 +1173,9 @@ impl WcordApp {
             if hovered(self.mouse, rect) {
                 paint.rounded(rect, 5.0, self.theme.background_hover);
             }
+            if picker.nav_active && picker.selected == index {
+                paint.bordered(rect, 5.0, [0.0; 4], 2.0, self.theme.accent);
+            }
             let url = crate::media::sticker_url(sticker.id, sticker.format_type, 160);
             let inner = Rect::new(rect.x + 4.0, rect.y + 4.0, cell - 8.0, cell - 8.0);
             if !self.try_draw_avatar_image(paint, inner, url, 4.0) {

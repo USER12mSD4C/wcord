@@ -357,6 +357,9 @@ pub struct EmojiPicker {
 #[derive(Debug, Clone)]
 pub struct StickerPicker {
     pub anchor: Rect,
+    /// Keyboard-navigation cursor (5-column grid).
+    pub selected: usize,
+    pub nav_active: bool,
 }
 
 /// Soundboard picker shown from the call stage.
@@ -3187,7 +3190,11 @@ impl WcordApp {
             self.sticker_picker = None;
         } else {
             self.emoji_picker = None;
-            self.sticker_picker = Some(StickerPicker { anchor: self.hit.composer_sticker });
+            self.sticker_picker = Some(StickerPicker {
+                anchor: self.hit.composer_sticker,
+                selected: 0,
+                nav_active: false,
+            });
         }
         self.dirty = true;
     }
@@ -3311,6 +3318,33 @@ impl WcordApp {
             }
         }
         self.dirty = true;
+    }
+
+    /// Move the sticker picker's keyboard cursor (5-column grid).
+    pub fn sticker_move_selection(&mut self, dx: isize, dy: isize) {
+        let len = self.available_stickers().len();
+        let Some(picker) = &mut self.sticker_picker else { return };
+        if len == 0 {
+            return;
+        }
+        picker.nav_active = true;
+        let cols = 5isize;
+        let cur = picker.selected as isize;
+        let row = cur.div_euclid(cols);
+        let col = cur.rem_euclid(cols);
+        let new_row = (row + dy).clamp(0, ((len as isize - 1).div_euclid(cols)).max(0));
+        let new_col = (col + dx).clamp(0, cols - 1);
+        picker.selected = (new_row * cols + new_col).min(len as isize - 1).max(0) as usize;
+        self.dirty = true;
+    }
+
+    /// Sticker under the keyboard cursor, if navigation is active.
+    pub fn sticker_chosen(&self) -> Option<wcord_core::discord::model::Sticker> {
+        let picker = self.sticker_picker.as_ref()?;
+        if !picker.nav_active {
+            return None;
+        }
+        self.available_stickers().get(picker.selected).cloned()
     }
 
     /// Send a sticker and close the picker.

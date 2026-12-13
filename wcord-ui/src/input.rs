@@ -212,9 +212,21 @@ impl WcordApp {
             return;
         }
         if self.sticker_picker.is_some() {
-            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
-                self.sticker_picker = None;
-                self.dirty = true;
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.sticker_picker = None;
+                    self.dirty = true;
+                }
+                Key::Named(NamedKey::ArrowDown) => self.sticker_move_selection(0, 1),
+                Key::Named(NamedKey::ArrowUp) => self.sticker_move_selection(0, -1),
+                Key::Named(NamedKey::ArrowLeft) => self.sticker_move_selection(-1, 0),
+                Key::Named(NamedKey::ArrowRight) => self.sticker_move_selection(1, 0),
+                Key::Named(NamedKey::Enter) => {
+                    if let (Some(channel), Some(sticker)) = (self.active_channel, self.sticker_chosen()) {
+                        self.send_sticker(channel, sticker.id);
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -4744,6 +4756,22 @@ mod tests {
         app.send_forward(chosen);
         assert!(app.forward_picker.is_none());
         assert!(app.pending.values().any(|p| matches!(p, Pending::Server)));
+    }
+
+    #[test]
+    fn sticker_picker_keyboard_navigation_chooses_sticker() {
+        use crate::app::Pending;
+
+        let mut app = chat_app();
+        app.toggle_sticker_picker();
+        assert!(app.sticker_picker.is_some());
+        assert!(app.sticker_chosen().is_none(), "no choice before navigation");
+        app.sticker_move_selection(1, 0);
+        let chosen = app.sticker_chosen().expect("sticker under cursor");
+        assert_eq!(chosen.id, 40, "the seeded wave sticker");
+        app.send_sticker(11, chosen.id);
+        assert!(app.sticker_picker.is_none(), "picker closes after sending");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Sticker)));
     }
 
     #[test]
