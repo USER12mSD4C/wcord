@@ -538,6 +538,7 @@ fn overlays_use_a_higher_layer_than_chat_text() {
         id: 1234,
         url: "http://127.0.0.1:1/image.png".into(),
         filename: "cat.png".into(),
+        ..Default::default()
     });
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
@@ -557,6 +558,7 @@ fn image_viewer_and_drop_overlay_draw() {
         id: 1234,
         url: "http://127.0.0.1:1/image.png".into(),
         filename: "cat.png".into(),
+        ..Default::default()
     });
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
@@ -753,6 +755,7 @@ fn viewer_loads_a_full_quality_copy() {
         id: wcord_ui::media::url_id(&url),
         url,
         filename: "view.png".into(),
+        ..Default::default()
     });
     let mut found = None;
     let mut last_text = String::new();

@@ -1905,10 +1905,20 @@ impl WcordApp {
                 );
             }
         }
+        let footer = if viewer.siblings.len() > 1 {
+            format!(
+                "{} ({}/{}) - click or Esc to close, arrows to browse",
+                viewer.filename,
+                viewer.index + 1,
+                viewer.siblings.len()
+            )
+        } else {
+            format!("{} - click or Esc to close", viewer.filename)
+        };
         paint.centered_text(
             screen.x + screen.w / 2.0,
             screen.y + screen.h - 32.0,
-            &format!("{} - click or Esc to close", viewer.filename),
+            &footer,
             12.0,
             [0.85, 0.85, 0.9, 1.0],
             false,
@@ -5256,7 +5266,7 @@ impl WcordApp {
                             let scale = (rect.w / w as f32).min(rect.h / h as f32);
                             let draw = Rect::new(rect.x, rect.y, w as f32 * scale, h as f32 * scale);
                             paint.image(image.id, draw, w, h, rgba, [1.0; 4], 6.0);
-                            self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw));
+                            self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw, channel_id, plan.id));
                         }
                         None => {
                             self.media.request(image.id, image.url.clone(), 384);
@@ -5337,7 +5347,7 @@ impl WcordApp {
                                     img.height as f32 * scale,
                                 );
                                 paint.image(image.id, draw, img.width, img.height, img.rgba.clone(), [1.0; 4], 6.0);
-                                self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw));
+                                self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw, channel_id, plan.id));
                             }
                             None => {
                                 self.media.request(image.id, image.url.clone(), 384);

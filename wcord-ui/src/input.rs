@@ -223,11 +223,16 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
-        // The image viewer is modal: Esc closes it.
+        // The image viewer is modal: Esc closes it, arrows browse siblings.
         if self.viewer.is_some() {
-            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
-                self.viewer = None;
-                self.dirty = true;
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.viewer = None;
+                    self.dirty = true;
+                }
+                Key::Named(NamedKey::ArrowRight) => self.viewer_step(1),
+                Key::Named(NamedKey::ArrowLeft) => self.viewer_step(-1),
+                _ => {}
             }
             return;
         }
@@ -1726,9 +1731,18 @@ impl WcordApp {
             self.stop_video();
             return;
         }
-        // The image viewer is modal: any click closes it.
+        // The image viewer is modal: edge clicks browse siblings, any
+        // other click closes it.
         if self.viewer.is_some() {
-            self.viewer = None;
+            let width = self.screen_size.x;
+            let siblings = self.viewer.as_ref().map(|v| v.siblings.len()).unwrap_or(0);
+            if siblings > 1 && width > 0.0 && position.x < width * 0.15 {
+                self.viewer_step(-1);
+            } else if siblings > 1 && width > 0.0 && position.x > width * 0.85 {
+                self.viewer_step(1);
+            } else {
+                self.viewer = None;
+            }
             self.dirty = true;
             return;
         }
@@ -1892,11 +1906,23 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
-        if let Some((id, url, filename, _)) = self.hit.image_buttons.iter().find(|(_, _, _, rect)| rect.contains(position)) {
+        if let Some((id, url, filename, _, channel_id, message_id)) =
+            self.hit.image_buttons.iter().find(|(_, _, _, rect, _, _)| rect.contains(position)).cloned()
+        {
+            let siblings: Vec<(String, String)> = self
+                .hit
+                .image_buttons
+                .iter()
+                .filter(|(_, _, _, _, channel, message)| *channel == channel_id && *message == message_id)
+                .map(|(_, url, filename, _, _, _)| (url.clone(), filename.clone()))
+                .collect();
+            let index = siblings.iter().position(|(sibling_url, _)| *sibling_url == url).unwrap_or(0);
             self.viewer = Some(crate::app::ViewerImage {
-                id: *id,
-                url: url.clone(),
-                filename: filename.clone(),
+                id,
+                url,
+                filename,
+                siblings,
+                index,
             });
             self.dirty = true;
             return;
@@ -6296,5 +6322,34 @@ mod tests {
         // Any other click still stops playback (modal behavior kept).
         app.on_click(glam::Vec2::new(10.0, 10.0));
         assert!(app.video.is_none(), "click elsewhere stops the video");
+    }
+
+    #[test]
+    fn image_viewer_browses_sibling_images() {
+        use glam::Vec2;
+        let mut app = chat_app();
+        let rect_a = crate::app::Rect::new(500.0, 300.0, 100.0, 80.0);
+        let rect_b = crate::app::Rect::new(620.0, 300.0, 100.0, 80.0);
+        app.hit.image_buttons = vec![
+            (1, "https://x/a.png".into(), "a.png".into(), rect_a, 11, 50),
+            (2, "https://x/b.png".into(), "b.png".into(), rect_b, 11, 50),
+            (3, "https://x/c.png".into(), "c.png".into(), crate::app::Rect::new(740.0, 300.0, 100.0, 80.0), 11, 51),
+        ];
+        app.on_click(Vec2::new(rect_a.x + 5.0, rect_a.y + 5.0));
+        let viewer = app.viewer.as_ref().expect("viewer opened");
+        assert_eq!(viewer.siblings.len(), 2, "only same-message images are siblings");
+        assert_eq!(viewer.index, 0);
+        assert_eq!(viewer.filename, "a.png");
+
+        app.viewer_step(1);
+        let viewer = app.viewer.as_ref().unwrap();
+        assert_eq!((viewer.index, viewer.filename.as_str()), (1, "b.png"));
+        assert_eq!(viewer.url, "https://x/b.png");
+        assert_eq!(viewer.id, crate::media::url_id("https://x/b.png"));
+
+        app.viewer_step(1);
+        assert_eq!(app.viewer.as_ref().unwrap().index, 0, "wraps forward");
+        app.viewer_step(-1);
+        assert_eq!(app.viewer.as_ref().unwrap().index, 1, "wraps backward");
     }
 }

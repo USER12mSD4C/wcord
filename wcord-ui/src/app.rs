@@ -285,11 +285,15 @@ pub struct ServerSettings {
 }
 
 /// Image opened in the full-window viewer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ViewerImage {
     pub id: u32,
     pub url: String,
     pub filename: String,
+    /// Other images from the same message, (url, filename) in draw order.
+    pub siblings: Vec<(String, String)>,
+    /// Index of the current image within `siblings` (0 when none).
+    pub index: usize,
 }
 
 /// User profile shown in the right-hand panel.
@@ -598,7 +602,7 @@ pub struct Hitboxes {
     pub thread_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub reply_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub attachment_remove: Vec<(usize, Rect)>,
-    pub image_buttons: Vec<(u32, String, String, Rect)>,
+    pub image_buttons: Vec<(u32, String, String, Rect, Snowflake, Snowflake)>,
     pub react_buttons: Vec<(Snowflake, Snowflake, Rect)>,
     pub emoji_cells: Vec<(String, Rect)>,
     pub emoji_panel: Rect,
@@ -3417,6 +3421,21 @@ impl WcordApp {
     pub fn stop_video(&mut self) {
         self.video_player.stop();
         self.video = None;
+        self.dirty = true;
+    }
+
+    /// Move to the next/previous sibling image in the viewer (wrapping).
+    pub fn viewer_step(&mut self, delta: isize) {
+        let Some(viewer) = &mut self.viewer else { return };
+        if viewer.siblings.len() <= 1 {
+            return;
+        }
+        let len = viewer.siblings.len() as isize;
+        viewer.index = ((viewer.index as isize + delta).rem_euclid(len)) as usize;
+        let (url, filename) = viewer.siblings[viewer.index].clone();
+        viewer.url = url;
+        viewer.filename = filename;
+        viewer.id = crate::media::url_id(&viewer.url);
         self.dirty = true;
     }
 
