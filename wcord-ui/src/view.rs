@@ -359,6 +359,24 @@ struct EmbedPlan {
     url: Option<String>,
 }
 
+/// One button or select bar from a message's components.
+#[derive(Clone)]
+struct ComponentPlan {
+    label: String,
+    emoji_url: Option<String>,
+    custom_id: String,
+    component_type: u32,
+    style: u32,
+    disabled: bool,
+    url: Option<String>,
+    placeholder: String,
+    /// (label, value, description)
+    options: Vec<(String, String, String)>,
+    min_values: u32,
+    max_values: u32,
+    default_values: Vec<String>,
+}
+
 #[derive(Clone)]
 struct ImagePlan {
     id: u32,
@@ -400,6 +418,10 @@ pub struct MsgPlan {
     attachments: Vec<AttachmentPlan>,
     images: Vec<ImagePlan>,
     reaction_rows: Vec<Vec<Reaction>>,
+    /// Bot-message component rows (buttons / select bars).
+    components: Vec<Vec<ComponentPlan>>,
+    application_id: Snowflake,
+    flags: u64,
     embeds: Vec<EmbedPlan>,
     highlight: Option<Color>,
     /// Display tokens ("@alice", "#general", ...) of the content's
@@ -784,6 +806,59 @@ impl WcordApp {
             });
         }
 
+        let components: Vec<Vec<ComponentPlan>> = message
+            .components
+            .iter()
+            .take(5)
+            .map(|row| {
+                row.components
+                    .iter()
+                    .take(5)
+                    .filter(|component| matches!(component.raw_type, 2..=8))
+                    .map(|component| ComponentPlan {
+                        label: component
+                            .label
+                            .clone()
+                            .filter(|label| !label.is_empty())
+                            .unwrap_or_else(|| component.custom_id.clone()),
+                        emoji_url: component.emoji.as_ref().and_then(crate::media::emoji_url),
+                        custom_id: component.custom_id.clone(),
+                        component_type: component.raw_type,
+                        style: component.style,
+                        disabled: component.disabled,
+                        url: component.url.clone(),
+                        placeholder: component.placeholder.clone().unwrap_or_default(),
+                        options: component
+                            .options
+                            .iter()
+                            .map(|option| {
+                                (
+                                    option.label.clone(),
+                                    option.value.clone(),
+                                    option.description.clone().unwrap_or_default(),
+                                )
+                            })
+                            .collect(),
+                        min_values: component.min_values.unwrap_or(1),
+                        max_values: component.max_values.unwrap_or(1),
+                        default_values: component
+                            .options
+                            .iter()
+                            .filter(|option| option.default)
+                            .map(|option| option.value.clone())
+                            .chain(
+                                component
+                                    .default_values
+                                    .iter()
+                                    .filter_map(|value| value.id.map(|id| id.to_string())),
+                            )
+                            .collect(),
+                    })
+                    .collect()
+            })
+            .filter(|row: &Vec<ComponentPlan>| !row.is_empty())
+            .collect();
+
         let mentioned = message
             .mentions
             .iter()
@@ -819,6 +894,7 @@ impl WcordApp {
         height += attachments.len() as f32 * 17.0;
         height += images.iter().map(|image| image.slot_h).sum::<f32>();
         height += reaction_rows.len() as f32 * 24.0;
+        height += components.len() as f32 * 36.0;
         for embed in &embeds {
             height += embed_card_height(embed);
         }
@@ -899,6 +975,9 @@ impl WcordApp {
             attachments,
             images,
             reaction_rows,
+            components,
+            application_id: message.application_id.unwrap_or(message.author.id),
+            flags: message.flags,
             embeds,
             highlight: self.message_highlights.get(&(message.channel_id, message.id)).copied(),
             mentions,
@@ -5275,6 +5354,102 @@ impl WcordApp {
                 }
                 line_y += 24.0;
             }
+            for row in &plan.components {
+                let mut x = text_x;
+                for component in row {
+                    let is_select = component.component_type != 2;
+                    let bar_label = if is_select {
+                        let picked: Vec<String> = component
+                            .default_values
+                            .iter()
+                            .filter_map(|value| {
+                                component
+                                    .options
+                                    .iter()
+                                    .find(|(_, v, _)| v == value)
+                                    .map(|(label, _, _)| label.clone())
+                            })
+                            .collect();
+                        if !picked.is_empty() {
+                            picked.join(", ")
+                        } else if !component.placeholder.is_empty() {
+                            component.placeholder.clone()
+                        } else if !component.label.is_empty() && component.label != component.custom_id {
+                            component.label.clone()
+                        } else {
+                            "Select an option".to_string()
+                        }
+                    } else {
+                        component.label.clone()
+                    };
+                    let mut btn_w = text_width(&bar_label, 13.0, true) + 28.0;
+                    if component.emoji_url.is_some() {
+                        btn_w += 20.0;
+                    }
+                    if is_select {
+                        btn_w = btn_w.max(width.min(480.0));
+                    } else {
+                        btn_w = btn_w.clamp(64.0, width.max(64.0));
+                    }
+                    let rect = Rect::new(x, line_y + 2.0, btn_w, 32.0);
+                    if line_y + 36.0 >= area.y && line_y + 36.0 <= area.bottom() {
+                        let (mut bg, fg) = match component.style {
+                            1 => (self.theme.accent, [1.0, 1.0, 1.0, 1.0] as Color),
+                            3 => ([0.16, 0.62, 0.34, 1.0] as Color, [1.0, 1.0, 1.0, 1.0]),
+                            4 => (self.theme.danger, [1.0, 1.0, 1.0, 1.0]),
+                            _ => (self.theme.background_tertiary, self.theme.text_normal),
+                        };
+                        if !component.disabled && hovered(self.mouse, rect) {
+                            bg = mix(bg, [1.0, 1.0, 1.0, 1.0], 0.10);
+                        }
+                        if component.disabled {
+                            bg = with_alpha(bg, 0.45);
+                        }
+                        paint.rounded(rect, 8.0, bg);
+                        if matches!(component.style, 2 | 5) || is_select {
+                            paint.bordered(rect, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                        }
+                        let mut lx = rect.x + 12.0;
+                        if let Some(url) = &component.emoji_url {
+                            let id = crate::media::url_id(url);
+                            self.media.request(id, url.clone(), 36);
+                            if let Some(image) = self.media.get(id) {
+                                paint.image(id, Rect::new(lx, rect.y + 8.0, 16.0, 16.0), image.width, image.height, image.rgba.clone(), [1.0; 4], 0.0);
+                            }
+                            lx += 20.0;
+                        }
+                        let text_color = if component.disabled { with_alpha(fg, 0.6) } else { fg };
+                        paint.text_clipped(lx, rect.y + 8.0, &bar_label, 13.0, text_color, !is_select, rect.right() - lx - if is_select { 28.0 } else { 12.0 });
+                        if is_select {
+                            paint.text_top(rect.right() - 22.0, rect.y + 6.0, "⌄", 16.0, self.theme.text_muted, false);
+                            if let Some(state) = self.open_select.as_mut() {
+                                if state.message_id == plan.id && state.custom_id == component.custom_id {
+                                    state.anchor = rect;
+                                }
+                            }
+                        }
+                        if !component.disabled {
+                            self.hit.component_buttons.push(crate::app::ComponentHit {
+                                channel_id,
+                                message_id: plan.id,
+                                application_id: plan.application_id,
+                                message_flags: plan.flags,
+                                custom_id: component.custom_id.clone(),
+                                component_type: component.component_type,
+                                url: component.url.clone(),
+                                options: component.options.clone(),
+                                placeholder: component.placeholder.clone(),
+                                min_values: component.min_values,
+                                max_values: component.max_values,
+                                default_values: component.default_values.clone(),
+                                rect,
+                            });
+                        }
+                    }
+                    x += btn_w + 8.0;
+                }
+                line_y += 36.0;
+            }
             self.hit.message_rows.push((channel_id, plan.id, visible_row));
         }
 
@@ -5293,7 +5468,59 @@ impl WcordApp {
             };
             paint.text_top(area.x + 24.0, area.y + 8.0, &format!("[{}] {note}", self.state.connection.label()), 11.0, self.theme.warning, false);
         }
+        self.draw_select_popup(paint, area);
         paint.clip = old_clip;
+    }
+
+    /// Popup for the open bot-message select menu, anchored to its bar.
+    /// Rows past the panel height are not drawn (menus are usually short).
+    fn draw_select_popup(&mut self, paint: &mut Paint, area: Rect) {
+        self.hit.select_rows.clear();
+        let Some(state) = self.open_select.clone() else { return };
+        if state.options.is_empty() {
+            return;
+        }
+        let row_h = 30.0;
+        let width = state.anchor.w.max(240.0).min(area.w - 16.0);
+        let height = (state.options.len() as f32 * row_h + 8.0).min((area.h * 0.7).max(row_h + 8.0));
+        let mut x = state.anchor.x.clamp(area.x + 4.0, (area.right() - width - 4.0).max(area.x + 4.0));
+        if x.is_nan() {
+            x = area.x + 4.0;
+        }
+        let mut y = state.anchor.bottom() + 4.0;
+        if y + height > area.bottom() {
+            y = state.anchor.y - height - 4.0;
+        }
+        y = y.clamp(area.y + 4.0, (area.bottom() - height - 4.0).max(area.y + 4.0));
+        let panel = Rect::new(x, y, width, height);
+        paint.rounded(panel, 6.0, self.theme.background_secondary);
+        paint.bordered(panel, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        let mut row_y = panel.y + 4.0;
+        for (label, value, description) in &state.options {
+            let row = Rect::new(panel.x + 4.0, row_y, panel.w - 8.0, row_h);
+            if row.bottom() > panel.bottom() - 2.0 {
+                break;
+            }
+            let picked = state.selected.contains(value);
+            if picked {
+                paint.rounded(row, 4.0, with_alpha(self.theme.accent, 0.30));
+            } else if hovered(self.mouse, row) {
+                paint.rounded(row, 4.0, self.theme.background_hover);
+            }
+            let mut lx = row.x + 10.0;
+            if picked {
+                icon(paint, Rect::new(lx, row.y + 8.0, 14.0, 14.0), ICON_CHECK, 12.0, self.theme.text_bright);
+                lx += 18.0;
+            }
+            let text = if description.is_empty() {
+                label.clone()
+            } else {
+                format!("{label} — {description}")
+            };
+            paint.text_clipped(lx, row.y + 8.0, &text, 12.0, self.theme.text_normal, false, row.right() - lx - 8.0);
+            self.hit.select_rows.push((value.clone(), row));
+            row_y += row_h;
+        }
     }
 
     /// Draw a line of text, painting emoji codepoints as Twemoji images (the

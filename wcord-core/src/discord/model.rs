@@ -903,9 +903,78 @@ pub struct Message {
     pub message_reference: Option<MessageReference>,
     #[serde(default)]
     pub poll: Option<Poll>,
+    /// Owning application for interaction messages (bot components).
+    #[serde(default, with = "snowflake::option")]
+    pub application_id: Option<Snowflake>,
+    #[serde(default)]
+    pub flags: u64,
+    /// Interactive components (buttons, select menus) bots attach.
+    #[serde(default)]
+    pub components: Vec<MessageComponentRow>,
     /// Local-only flag for optimistic messages that have not been confirmed.
     #[serde(skip)]
     pub pending: bool,
+}
+
+/// A row of message components (type 1).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MessageComponentRow {
+    #[serde(rename = "type", default)]
+    pub raw_type: u32,
+    #[serde(default)]
+    pub components: Vec<MessageComponent>,
+}
+
+/// One interactive component on a message: a button (type 2) or a select
+/// menu (types 3-8, by the kind of value it picks).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MessageComponent {
+    #[serde(rename = "type", default)]
+    pub raw_type: u32,
+    #[serde(default)]
+    pub custom_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub style: u32,
+    #[serde(default)]
+    pub emoji: Option<ReactionEmoji>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub options: Vec<SelectOption>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub min_values: Option<u32>,
+    #[serde(default)]
+    pub max_values: Option<u32>,
+    #[serde(default)]
+    pub default_values: Vec<SelectDefaultValue>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SelectOption {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub emoji: Option<ReactionEmoji>,
+    #[serde(default)]
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SelectDefaultValue {
+    #[serde(default, with = "snowflake::option")]
+    pub id: Option<Snowflake>,
+    #[serde(default)]
+    pub kind: String,
 }
 
 impl Message {

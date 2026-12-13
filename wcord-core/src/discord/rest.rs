@@ -760,6 +760,47 @@ pub fn slash_command_body(
     body
 }
 
+/// Build the `POST /interactions` body for clicking a button or picking
+/// from a select menu on a bot message (`type` 3), as Discord's client
+/// sends it. `component_type` is the component's own type (2 button,
+/// 3+ select); `values` carries the picked option values for selects.
+#[allow(clippy::too_many_arguments)]
+pub fn component_interaction_body(
+    channel_id: Snowflake,
+    guild_id: Option<Snowflake>,
+    nonce: &str,
+    session_id: &str,
+    message_id: Snowflake,
+    message_flags: u64,
+    application_id: Snowflake,
+    component_type: u32,
+    custom_id: &str,
+    values: Option<&[String]>,
+) -> Value {
+    let mut data = json!({
+        "component_type": component_type,
+        "custom_id": custom_id,
+    });
+    if let Some(values) = values {
+        data["type"] = json!(component_type);
+        data["values"] = json!(values);
+    }
+    let mut body = json!({
+        "type": 3,
+        "nonce": nonce,
+        "application_id": application_id.to_string(),
+        "channel_id": channel_id.to_string(),
+        "message_flags": message_flags,
+        "message_id": message_id.to_string(),
+        "session_id": session_id,
+        "data": data,
+    });
+    if let Some(guild_id) = guild_id {
+        body["guild_id"] = json!(guild_id.to_string());
+    }
+    body
+}
+
 fn make_boundary() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1233,6 +1274,37 @@ mod tests {
         let run = RestRequest::RunApplicationCommand { payload: body.clone(), files: vec![] };
         assert_eq!(run.method(), "POST");
         assert_eq!(run.path("https://x/api"), "https://x/api/interactions");
+    }
+
+    #[test]
+    fn component_interaction_body_matches_the_client_shape() {
+        // Button click: no values, no data.type.
+        let body = component_interaction_body(2, Some(1), "5", "sess", 3, 0, 9, 2, "ok", None);
+        assert_eq!(
+            body,
+            json!({
+                "type": 3, "nonce": "5", "application_id": "9", "guild_id": "1",
+                "channel_id": "2", "message_flags": 0, "message_id": "3",
+                "session_id": "sess",
+                "data": {"component_type": 2, "custom_id": "ok"},
+            })
+        );
+        // Select pick: values ride along with the component type repeated.
+        let body = component_interaction_body(
+            2,
+            None,
+            "6",
+            "sess",
+            3,
+            64,
+            9,
+            3,
+            "menu",
+            Some(&["a".into(), "b".into()]),
+        );
+        assert_eq!(body["data"]["type"], 3);
+        assert_eq!(body["data"]["values"], json!(["a", "b"]));
+        assert!(body.get("guild_id").is_none(), "DM interactions omit guild_id");
     }
 
     #[test]

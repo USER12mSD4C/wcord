@@ -2084,6 +2084,18 @@ impl WcordApp {
             self.open_url(&url);
             return;
         }
+        if let Some((value, _)) =
+            self.hit.select_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+        {
+            self.choose_select_option(&value);
+            return;
+        }
+        if let Some(hit) =
+            self.hit.component_buttons.iter().find(|hit| hit.rect.contains(position)).cloned()
+        {
+            self.click_component(&hit);
+            return;
+        }
         if let Some((channel_id, message_id, answer_id, _)) =
             self.hit.poll_answers.iter().find(|(_, _, _, rect)| rect.contains(position)).cloned()
         {
@@ -5297,6 +5309,116 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::Send { .. })),
             "double slash sends a literal message"
         );
+    }
+
+    /// App with a bot message carrying a button, a link button, a disabled
+    /// button and a single-select menu.
+    fn component_app() -> crate::app::WcordApp {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Message;
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "50", "channel_id": "11", "content": "pick something",
+            "author": {"id": "9", "username": "robot", "bot": true},
+            "timestamp": "2026-12-08T15:53:20.123000+00:00",
+            "application_id": "9", "flags": 0,
+            "components": [
+                {"type": 1, "components": [
+                    {"type": 2, "custom_id": "ok", "label": "OK", "style": 1},
+                    {"type": 2, "label": "Docs", "style": 5, "url": "https://example.com"},
+                    {"type": 2, "custom_id": "no", "label": "Nope", "style": 2, "disabled": true}
+                ]},
+                {"type": 1, "components": [
+                    {"type": 3, "custom_id": "menu", "placeholder": "Choose a fruit", "options": [
+                        {"label": "Apple", "value": "apple"},
+                        {"label": "Pear", "value": "pear", "description": "green"}
+                    ]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        app
+    }
+
+    #[test]
+    fn bot_message_buttons_render_and_click_through() {
+        use crate::app::Pending;
+        let mut app = component_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let labels: Vec<&str> = app.hit.component_buttons.iter().map(|h| h.custom_id.as_str()).collect();
+        assert!(labels.contains(&"ok"), "button hit recorded: {labels:?}");
+        assert!(labels.contains(&"menu"), "select bar hit recorded");
+        assert!(!labels.contains(&"no"), "disabled button is not clickable");
+        let link = app.hit.component_buttons.iter().find(|h| h.custom_id.is_empty()).expect("link button");
+        assert_eq!(link.url.as_deref(), Some("https://example.com"));
+
+        let ok_rect = app.hit.component_buttons.iter().find(|h| h.custom_id == "ok").unwrap().rect;
+        app.on_click(glam::Vec2::new(ok_rect.x + 5.0, ok_rect.y + 5.0));
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Component)),
+            "button click queued an interaction"
+        );
+    }
+
+    #[test]
+    fn select_menu_opens_and_submits_the_pick() {
+        use crate::app::Pending;
+        let mut app = component_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let bar = app.hit.component_buttons.iter().find(|h| h.custom_id == "menu").unwrap().rect;
+        app.on_click(glam::Vec2::new(bar.x + 5.0, bar.y + 5.0));
+        assert!(app.open_select.is_some(), "select popup opened");
+        app.draw(&mut canvas);
+        assert_eq!(app.hit.select_rows.len(), 2, "both options drawn");
+        let pear = app.hit.select_rows.iter().find(|(v, _)| v == "pear").unwrap().1;
+        app.on_click(glam::Vec2::new(pear.x + 5.0, pear.y + 5.0));
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Component)),
+            "single pick submitted at once"
+        );
+        assert!(app.open_select.is_none(), "popup closed after submitting");
+    }
+
+    #[test]
+    fn multi_select_toggles_then_submits_on_bar_click() {
+        use crate::app::{ComponentHit, Pending};
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let hit = ComponentHit {
+            channel_id: 11,
+            message_id: 77,
+            application_id: 9,
+            message_flags: 0,
+            custom_id: "multi".into(),
+            component_type: 3,
+            url: None,
+            options: vec![
+                ("A".into(), "a".into(), String::new()),
+                ("B".into(), "b".into(), String::new()),
+            ],
+            placeholder: "pick".into(),
+            min_values: 1,
+            max_values: 2,
+            default_values: Vec::new(),
+            rect: crate::app::Rect::new(10.0, 10.0, 200.0, 32.0),
+        };
+        app.click_component(&hit);
+        assert!(app.open_select.is_some());
+        app.choose_select_option("a");
+        app.choose_select_option("b");
+        assert_eq!(app.open_select.as_ref().unwrap().selected.len(), 2);
+        app.choose_select_option("a");
+        assert_eq!(app.open_select.as_ref().unwrap().selected.len(), 1, "toggling removes");
+        app.click_component(&hit);
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Component)),
+            "bar click submitted the multi-pick"
+        );
+        assert!(app.open_select.is_none());
     }
 
     #[test]

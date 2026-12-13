@@ -418,6 +418,44 @@ pub enum Pending {
     Sticker,
     SlashIndex { scope: AppCommandScope },
     SlashRun { name: String, text: String },
+    Component,
+}
+
+/// A clicked-or-clickable message component (button or select bar).
+#[derive(Debug, Clone)]
+pub struct ComponentHit {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub application_id: Snowflake,
+    pub message_flags: u64,
+    pub custom_id: String,
+    pub component_type: u32,
+    /// Link buttons (style 5) open this URL instead of interacting.
+    pub url: Option<String>,
+    /// Select-bar options as (label, value, description).
+    pub options: Vec<(String, String, String)>,
+    pub placeholder: String,
+    pub min_values: u32,
+    pub max_values: u32,
+    pub default_values: Vec<String>,
+    pub rect: Rect,
+}
+
+/// Open select-menu popup state.
+#[derive(Debug, Clone)]
+pub struct SelectMenuState {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub application_id: Snowflake,
+    pub message_flags: u64,
+    pub custom_id: String,
+    pub component_type: u32,
+    pub options: Vec<(String, String, String)>,
+    pub min_values: u32,
+    pub max_values: u32,
+    pub selected: Vec<String>,
+    /// Bar rect, refreshed every frame so the popup tracks scrolling.
+    pub anchor: Rect,
 }
 
 /// One row of the slash-command popup above the composer.
@@ -588,6 +626,10 @@ pub struct Hitboxes {
     pub quick_rows: Vec<(usize, Rect)>,
     pub mention_rows: Vec<(usize, Rect)>,
     pub slash_rows: Vec<(usize, Rect)>,
+    /// Clickable bot-message components (buttons and select bars).
+    pub component_buttons: Vec<ComponentHit>,
+    /// Rows of the open select-menu popup: (option value, rect).
+    pub select_rows: Vec<(String, Rect)>,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -864,6 +906,8 @@ pub struct WcordApp {
     pub slash_commands: HashMap<AppCommandScope, Vec<ApplicationCommand>>,
     pub slash_app_names: HashMap<Snowflake, String>,
     pub slash_loading: HashSet<AppCommandScope>,
+    /// Open bot-message select menu, if any.
+    pub open_select: Option<SelectMenuState>,
     /// Last drawn canvas size, used to size the screen capture.
     pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
@@ -1099,6 +1143,7 @@ impl WcordApp {
             slash_commands: HashMap::new(),
             slash_app_names: HashMap::new(),
             slash_loading: HashSet::new(),
+            open_select: None,
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,
@@ -3962,6 +4007,161 @@ impl WcordApp {
         self.slash_open = false;
         self.toast_text(format!("/{} sent", command.name));
         true
+    }
+
+    /// Send a type-3 component interaction (button click / select pick).
+    pub fn send_component_interaction(
+        &mut self,
+        channel_id: Snowflake,
+        message_id: Snowflake,
+        application_id: Snowflake,
+        message_flags: u64,
+        component_type: u32,
+        custom_id: &str,
+        values: Option<&[String]>,
+    ) {
+        if self.state.gateway_session_id.is_empty() {
+            self.toast_text("not connected yet - cannot use buttons");
+            return;
+        }
+        let guild_id = self.state.channel(channel_id).and_then(|c| c.guild_id);
+        let nonce = make_nonce(self.next_request_id);
+        self.next_request_id += 1;
+        let payload = wcord_core::discord::rest::component_interaction_body(
+            channel_id,
+            guild_id,
+            &nonce,
+            &self.state.gateway_session_id.clone(),
+            message_id,
+            message_flags,
+            application_id,
+            component_type,
+            custom_id,
+            values,
+        );
+        log::debug!("component interaction {custom_id} on message {message_id}: {payload}");
+        self.request(
+            Pending::Component,
+            RestRequest::RunApplicationCommand { payload, files: Vec::new() },
+        );
+    }
+
+    /// Activate a bot-message component: link buttons open their URL,
+    /// buttons interact immediately, select bars open (or, when a
+    /// multi-select already holds picks, submit) their popup.
+    pub fn click_component(&mut self, hit: &ComponentHit) {
+        if let Some(url) = &hit.url {
+            self.open_url(url);
+            return;
+        }
+        if hit.component_type == 2 {
+            self.send_component_interaction(
+                hit.channel_id,
+                hit.message_id,
+                hit.application_id,
+                hit.message_flags,
+                hit.component_type,
+                &hit.custom_id.clone(),
+                None,
+            );
+            return;
+        }
+        // Select menu.
+        let already_open = self
+            .open_select
+            .as_ref()
+            .map(|state| state.message_id == hit.message_id && state.custom_id == hit.custom_id)
+            .unwrap_or(false);
+        if already_open {
+            if hit.max_values > 1 {
+                let Some(state) = self.open_select.take() else { return };
+                if (state.selected.len() as u32) < state.min_values {
+                    self.toast_text(format!("pick at least {} options", state.min_values));
+                    self.open_select = Some(state);
+                    return;
+                }
+                self.send_component_interaction(
+                    state.channel_id,
+                    state.message_id,
+                    state.application_id,
+                    state.message_flags,
+                    state.component_type,
+                    &state.custom_id.clone(),
+                    Some(&state.selected.clone()),
+                );
+            } else {
+                self.open_select = None;
+            }
+            self.dirty = true;
+            return;
+        }
+        let mut selected: Vec<String> = hit
+            .default_values
+            .iter()
+            .filter(|value| hit.options.iter().any(|(_, v, _)| v == *value))
+            .cloned()
+            .collect();
+        if hit.max_values <= 1 {
+            selected.truncate(1);
+        } else {
+            selected.truncate(hit.max_values as usize);
+        }
+        self.open_select = Some(SelectMenuState {
+            channel_id: hit.channel_id,
+            message_id: hit.message_id,
+            application_id: hit.application_id,
+            message_flags: hit.message_flags,
+            custom_id: hit.custom_id.clone(),
+            component_type: hit.component_type,
+            options: hit.options.clone(),
+            min_values: hit.min_values.max(1),
+            max_values: hit.max_values.max(1),
+            selected,
+            anchor: hit.rect,
+        });
+        self.dirty = true;
+    }
+
+    /// Pick an option in the open select menu. Single-selects submit at
+    /// once; multi-selects toggle (up to the maximum) and submit when the
+    /// bar is clicked again.
+    pub fn choose_select_option(&mut self, value: &str) {
+        let Some(max_values) = self.open_select.as_ref().map(|state| state.max_values) else {
+            return;
+        };
+        if max_values <= 1 {
+            let state = self.open_select.take().expect("checked above");
+            self.send_component_interaction(
+                state.channel_id,
+                state.message_id,
+                state.application_id,
+                state.message_flags,
+                state.component_type,
+                &state.custom_id.clone(),
+                Some(&[value.to_string()]),
+            );
+            self.dirty = true;
+            return;
+        }
+        let mut hint = false;
+        let mut overflow = 0;
+        {
+            let Some(state) = self.open_select.as_mut() else { return };
+            if let Some(position) = state.selected.iter().position(|v| v == value) {
+                state.selected.remove(position);
+            } else if (state.selected.len() as u32) < state.max_values {
+                state.selected.push(value.to_string());
+                hint = state.selected.len() == 1;
+            } else {
+                overflow = state.max_values;
+            }
+        }
+        if hint {
+            self.toast_text("click the menu bar again to send your picks");
+        } else if overflow > 0 {
+            self.toast_text(format!("at most {overflow} options"));
+        }
+        self.dirty = true;
     }
 
     /// Collapse or expand a channel category in the sidebar.
