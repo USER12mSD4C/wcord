@@ -172,6 +172,7 @@ pub enum ContextAction {
     Unpin { channel: Snowflake, message: Snowflake },
     ViewPins { channel: Snowflake },
     MarkChannelRead(Snowflake),
+    MarkGuildRead(Snowflake),
     CloseDm(Snowflake),
     RenameGroupDm(Snowflake),
     ForwardMessage { channel: Snowflake, message: Snowflake },
@@ -2433,6 +2434,33 @@ impl WcordApp {
 
     /// Mark a channel read up to its newest known message (the
     /// context menu's "Mark As Read").
+    /// Mark every unread channel in a guild read, acknowledging each on
+    /// the server (bypassing the single-channel ack throttle).
+    pub fn mark_guild_read(&mut self, guild_id: Snowflake) {
+        let mut acked = 0;
+        for channel_id in self.state.guild_channels(guild_id) {
+            let Some(channel) = self.state.channel(channel_id) else { continue };
+            if !channel.is_text_like() || self.state.unread(channel_id) == 0 && self.state.mentions(channel_id) == 0 {
+                continue;
+            }
+            match self.state.last_message_id(channel_id) {
+                Some(last) => {
+                    self.state.mark_read(channel_id, Some(last));
+                    self.request(Pending::Ack, RestRequest::AckMessage { channel_id, message_id: last });
+                    acked += 1;
+                }
+                None => self.state.mark_read(channel_id, None),
+            }
+            if self.active_channel == Some(channel_id) {
+                self.unread_anchor.remove(&channel_id);
+            }
+        }
+        if acked > 0 {
+            self.last_ack_sent = Some(Instant::now());
+        }
+        self.dirty = true;
+    }
+
     pub fn mark_channel_read(&mut self, channel_id: Snowflake) {
         match self.state.last_message_id(channel_id) {
             Some(last) => self.mark_read(channel_id, last),

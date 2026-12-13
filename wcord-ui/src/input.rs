@@ -2443,6 +2443,11 @@ impl WcordApp {
                 ContextIcon::Copy,
                 ContextAction::CopyText(guild.to_string()),
             ));
+            entries.push(ContextEntry::new(
+                "Mark server as read",
+                ContextIcon::MarkRead,
+                ContextAction::MarkGuildRead(guild),
+            ));
             // Folder membership from the menu (dragging is the other way).
             if self.folder_index_of(guild).is_some() {
                 entries.push(
@@ -2537,6 +2542,7 @@ impl WcordApp {
             ContextAction::TimeoutFor { user, seconds } => self.timeout_member(user, seconds),
             ContextAction::TimeoutMember(_) => {}
             ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
+            ContextAction::MarkGuildRead(guild) => self.mark_guild_read(guild),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::RenameGroupDm(channel) => self.begin_rename_dm(channel),
             ContextAction::ForwardMessage { channel, message } => self.begin_forward(channel, message),
@@ -3549,6 +3555,29 @@ mod tests {
         app.run_context_action(ContextAction::AddGuildToFolder { guild: 10, folder: 0 });
         assert_eq!(app.folder_index_of(10), Some(0));
         assert!(app.config.server_folders[0].guild_ids.contains(&10));
+    }
+
+    #[test]
+    fn mark_guild_read_clears_unread_and_acks() {
+        use crate::app::{ContextAction, Pending};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Message;
+
+        let mut app = chat_app();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "21", "channel_id": "14", "content": "unread hello",
+            "author": {"id": "1", "username": "alice"},
+            "timestamp": "2026-12-08T15:52:20.123000+00:00"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        assert!(app.state.unread(14) > 0, "channel 14 starts unread");
+        app.run_context_action(ContextAction::MarkGuildRead(10));
+        assert_eq!(app.state.unread(14), 0, "guild mark-read clears unread");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Ack)),
+            "an ack request was queued for the server"
+        );
     }
 
     #[test]
