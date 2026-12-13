@@ -74,6 +74,8 @@ pub struct ClientState {
     pub max_messages_per_channel: usize,
     pub max_users: usize,
     pub gateway_ready: bool,
+    /// Gateway session id from READY, sent with slash-command interactions.
+    pub gateway_session_id: String,
 }
 
 impl ClientState {
@@ -96,6 +98,7 @@ impl ClientState {
             max_messages_per_channel: max_messages_per_channel.max(20),
             max_users: 8192,
             gateway_ready: false,
+            gateway_session_id: String::new(),
         }
     }
 
@@ -683,6 +686,7 @@ impl ClientState {
                 self.connection = Connection::Online;
                 self.connection_note.clear();
                 self.gateway_ready = true;
+                self.gateway_session_id = ready.session_id.clone();
             }
             GatewayEvent::Resumed => {
                 self.connection = Connection::Online;

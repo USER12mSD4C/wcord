@@ -110,6 +110,13 @@ pub enum RestRequest {
     FetchGuildInvites { guild_id: Snowflake },
     DeleteInvite { code: String },
     SendSticker { channel_id: Snowflake, sticker_id: Snowflake },
+    /// All application commands available in a guild (command index).
+    FetchGuildApplicationCommands { guild_id: Snowflake },
+    /// All application commands available in a private channel.
+    FetchChannelApplicationCommands { channel_id: Snowflake },
+    /// Run a slash command: a fully-built `POST /interactions` body, plus
+    /// files for attachment options (sent multipart when non-empty).
+    RunApplicationCommand { payload: Value, files: Vec<std::path::PathBuf> },
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +146,11 @@ pub enum RestOutcome {
     ChannelCreated(Channel),
     InviteCreated(Box<Invite>),
     GuildInvites(Vec<Invite>),
+    ApplicationCommands {
+        scope: AppCommandScope,
+        commands: Vec<ApplicationCommand>,
+        app_names: std::collections::HashMap<Snowflake, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +257,8 @@ impl RestRequest {
             RestRequest::JoinGuild { .. } => "PUT",
                     RestRequest::GuildEdit { .. } => "PATCH",
             RestRequest::SendSticker { .. } => "POST",
+            RestRequest::FetchGuildApplicationCommands { .. } | RestRequest::FetchChannelApplicationCommands { .. } => "GET",
+            RestRequest::RunApplicationCommand { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
             RestRequest::FetchGuildInvites { .. } => "GET",
@@ -376,7 +390,15 @@ impl RestRequest {
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
             RestRequest::DeleteInvite { code } => format!("{api_base}/invites/{code}"),
             RestRequest::SendSticker { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
+            RestRequest::FetchGuildApplicationCommands { guild_id } => {
+                format!("{api_base}/guilds/{guild_id}/application-command-index")
+            }
+            RestRequest::FetchChannelApplicationCommands { channel_id } => {
+                format!("{api_base}/channels/{channel_id}/application-command-index")
+            }
+            RestRequest::RunApplicationCommand { .. } => format!("{api_base}/interactions"),
 }
+
     }
 
     fn rate_key(&self) -> String {
@@ -448,6 +470,13 @@ impl RestRequest {
             RestRequest::FetchGuildInvites { guild_id } => format!("GET /guilds/{guild_id}/invites"),
             RestRequest::DeleteInvite { code } => format!("DELETE /invites/{code}"),
             RestRequest::SendSticker { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
+            RestRequest::FetchGuildApplicationCommands { guild_id } => {
+                format!("GET /guilds/{guild_id}/application-command-index")
+            }
+            RestRequest::FetchChannelApplicationCommands { channel_id } => {
+                format!("GET /channels/{channel_id}/application-command-index")
+            }
+            RestRequest::RunApplicationCommand { .. } => "POST /interactions".into(),
 }
     }
 
@@ -572,6 +601,17 @@ impl RestRequest {
             RestRequest::SendSticker { sticker_id, .. } => {
                 RequestBody::Json(json!({ "sticker_ids": [sticker_id.to_string()] }))
             }
+            RestRequest::RunApplicationCommand { payload, files } => {
+                if files.is_empty() {
+                    RequestBody::Json(payload.clone())
+                } else {
+                    RequestBody::Multipart {
+                        payload: payload.clone(),
+                        files: files.clone(),
+                        boundary: make_boundary(),
+                    }
+                }
+            }
             _ => RequestBody::None,
         }
     }
@@ -607,6 +647,115 @@ fn send_payload(content: &str, nonce: &str, reply_to: Option<Snowflake>) -> Valu
             "message_id": message_id.to_string(),
             "fail_if_not_exists": false
         });
+    }
+    body
+}
+
+fn command_index_outcome(scope: AppCommandScope, value: Value) -> RestOutcome {
+    match serde_json::from_value::<ApplicationCommandIndex>(value) {
+        Ok(index) => RestOutcome::ApplicationCommands {
+            scope,
+            app_names: index
+                .applications
+                .into_iter()
+                .filter(|app| app.id != 0)
+                .map(|app| (app.id, app.name))
+                .collect(),
+            commands: index.application_commands,
+        },
+        Err(e) => RestOutcome::Error {
+            status: None,
+            message: format!("bad application commands payload: {e}"),
+            retry_after: None,
+        },
+    }
+}
+
+fn command_option_json(option: &CommandOption) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("type".into(), json!(option.raw_type));
+    map.insert("name".into(), json!(option.name));
+    map.insert("description".into(), json!(option.description));
+    if option.required {
+        map.insert("required".into(), json!(true));
+    }
+    if !option.choices.is_empty() {
+        map.insert(
+            "choices".into(),
+            Value::Array(
+                option
+                    .choices
+                    .iter()
+                    .map(|choice| json!({ "name": choice.name, "value": choice.value }))
+                    .collect(),
+            ),
+        );
+    }
+    if !option.options.is_empty() {
+        map.insert(
+            "options".into(),
+            Value::Array(option.options.iter().map(command_option_json).collect()),
+        );
+    }
+    if option.autocomplete {
+        map.insert("autocomplete".into(), json!(true));
+    }
+    Value::Object(map)
+}
+
+/// Build the `POST /interactions` body that runs application command
+/// `command`, the way Discord's own client sends it: the full index entry
+/// rides along as `data.application_command`, and file options (values are
+/// indices into `attachment_filenames`) are named in `data.attachments`.
+pub fn slash_command_body(
+    channel_id: Snowflake,
+    guild_id: Option<Snowflake>,
+    nonce: &str,
+    session_id: &str,
+    command: &ApplicationCommand,
+    options: Value,
+    attachment_filenames: &[String],
+) -> Value {
+    let application_command = json!({
+        "id": command.id.to_string(),
+        "application_id": command.application_id.to_string(),
+        "name": command.name,
+        "description": command.description,
+        "type": command.raw_type,
+        "version": command.version,
+        "options": command.options.iter().map(command_option_json).collect::<Vec<_>>(),
+    });
+    let mut data = json!({
+        "version": command.version,
+        "id": command.id.to_string(),
+        "name": command.name,
+        "type": command.raw_type,
+        "options": options,
+        "application_command": application_command,
+    });
+    if let Some(guild_id) = command.guild_id {
+        data["guild_id"] = json!(guild_id.to_string());
+    }
+    if !attachment_filenames.is_empty() {
+        data["attachments"] = Value::Array(
+            attachment_filenames
+                .iter()
+                .enumerate()
+                .map(|(index, filename)| json!({ "id": index.to_string(), "filename": filename }))
+                .collect(),
+        );
+    }
+    let mut body = json!({
+        "type": 2,
+        "nonce": nonce,
+        "application_id": command.application_id.to_string(),
+        "channel_id": channel_id.to_string(),
+        "session_id": session_id,
+        "analytics_location": "slash_ui",
+        "data": data,
+    });
+    if let Some(guild_id) = guild_id {
+        body["guild_id"] = json!(guild_id.to_string());
     }
     body
 }
@@ -856,6 +1005,13 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::FetchGuildInvites { .. } => serde_json::from_value::<Vec<Invite>>(value)
             .map(RestOutcome::GuildInvites)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad invites payload: {e}"), retry_after: None }),
+        RestRequest::FetchGuildApplicationCommands { guild_id } => {
+            command_index_outcome(AppCommandScope::Guild(*guild_id), value)
+        }
+        RestRequest::FetchChannelApplicationCommands { channel_id } => {
+            command_index_outcome(AppCommandScope::Channel(*channel_id), value)
+        }
+        RestRequest::RunApplicationCommand { .. } => RestOutcome::Done,
 }
 }
 
@@ -1017,6 +1173,66 @@ mod tests {
         assert_eq!(body["content"], "hello");
         assert_eq!(body["nonce"], "99");
         assert_eq!(body["message_reference"]["message_id"], "42");
+    }
+
+    #[test]
+    fn command_index_parses_and_drives_the_interaction_body() {
+        let value = json!({
+            "applications": [{"id": "9", "name": "Echo", "description": "d", "flags": "0"}],
+            "application_commands": [{
+                "id": "30", "application_id": "9", "version": "31", "type": 1,
+                "name": "echo", "description": "Says it back", "nsfw": false,
+                "options": [
+                    {"type": 2, "name": "say", "description": "g", "options": [
+                        {"type": 3, "name": "text", "description": "what", "required": true}
+                    ]},
+                    {"type": 11, "name": "file", "description": "attach", "required": false}
+                ]
+            }],
+            "version": "32"
+        });
+        let outcome = command_index_outcome(AppCommandScope::Guild(1), value);
+        let RestOutcome::ApplicationCommands { scope, commands, app_names } = outcome else {
+            panic!("expected application commands outcome");
+        };
+        assert_eq!(scope, AppCommandScope::Guild(1));
+        assert_eq!(app_names.get(&9).map(String::as_str), Some("Echo"));
+        let command = &commands[0];
+        assert_eq!(command.name, "echo");
+        assert_eq!(command.options[0].options[0].name, "text");
+
+        let body = slash_command_body(
+            2,
+            Some(1),
+            "5",
+            "sess",
+            command,
+            json!([{"type": 2, "name": "say", "options": [
+                {"type": 3, "name": "text", "value": "hi"}
+            ]}]),
+            &["a.txt".into()],
+        );
+        assert_eq!(body["type"], 2);
+        assert_eq!(body["nonce"], "5");
+        assert_eq!(body["application_id"], "9");
+        assert_eq!(body["guild_id"], "1");
+        assert_eq!(body["session_id"], "sess");
+        assert_eq!(body["analytics_location"], "slash_ui");
+        assert_eq!(body["data"]["id"], "30");
+        assert_eq!(body["data"]["version"], "31");
+        assert_eq!(body["data"]["application_command"]["name"], "echo");
+        assert_eq!(body["data"]["attachments"][0]["filename"], "a.txt");
+        assert_eq!(body["data"]["attachments"][0]["id"], "0");
+
+        let fetch = RestRequest::FetchGuildApplicationCommands { guild_id: 1 };
+        assert_eq!(fetch.method(), "GET");
+        assert_eq!(
+            fetch.path("https://x/api"),
+            "https://x/api/guilds/1/application-command-index"
+        );
+        let run = RestRequest::RunApplicationCommand { payload: body.clone(), files: vec![] };
+        assert_eq!(run.method(), "POST");
+        assert_eq!(run.path("https://x/api"), "https://x/api/interactions");
     }
 
     #[test]

@@ -3288,6 +3288,7 @@ impl WcordApp {
         self.draw_voice_video(paint, messages);
         self.draw_composer(paint, composer, inner_width, banners);
         self.draw_mentions(paint, composer);
+        self.draw_slashes(paint, composer);
         if self.poll_compose {
             let panel = Rect::new(chat.x + 16.0, composer.y - FRAME_GAP - poll_panel_h, chat.w - 32.0, poll_panel_h);
             self.draw_poll_compose(paint, panel);
@@ -3419,6 +3420,42 @@ impl WcordApp {
         self.max_pins_scroll = (y + self.pins_scroll - list.bottom()).max(0.0);
         paint.clip = old_clip;
         self.hit.pins_panel = panel;
+    }
+
+    /// Slash-command suggestions, floating above the composer.
+    fn draw_slashes(&mut self, paint: &mut Paint, composer: Rect) {
+        if !self.slash_open {
+            return;
+        }
+        let row_h = 28.0;
+        let height = self.slash_results.len() as f32 * row_h + 8.0;
+        let width = 420.0f32.min(composer.w - 8.0);
+        let panel = Rect::new(composer.x, composer.y - height - 4.0, width, height);
+        paint.rounded(panel, 6.0, self.theme.background_secondary);
+        paint.bordered(panel, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.slash_rows.clear();
+        let mut y = panel.y + 4.0;
+        for (index, candidate) in self.slash_results.clone().iter().enumerate() {
+            let row = Rect::new(panel.x + 4.0, y, panel.w - 8.0, row_h);
+            if index == self.slash_selected {
+                paint.rounded(row, 4.0, with_alpha(self.theme.accent, 0.3));
+            } else if hovered(self.mouse, row) {
+                paint.rounded(row, 4.0, self.theme.background_hover);
+            }
+            let color = if index == self.slash_selected { self.theme.text_bright } else { self.theme.text_normal };
+            paint.text_in(Rect::new(row.x + 10.0, row.y, 150.0, row.h), &candidate.label, 12.0, color, true, 150.0);
+            let desc_x = row.x + 166.0;
+            paint.text_in(
+                Rect::new(desc_x, row.y, row.right() - desc_x - 8.0, row.h),
+                &candidate.description,
+                11.0,
+                self.theme.text_muted,
+                false,
+                row.right() - desc_x - 8.0,
+            );
+            self.hit.slash_rows.push((index, row));
+            y += row_h;
+        }
     }
 
     /// @-mention suggestions, floating above the composer.
@@ -4362,6 +4399,7 @@ impl WcordApp {
             self.hit.composer = composer;
             self.draw_composer(paint, composer, inner_width, 0.0);
             self.draw_mentions(paint, composer);
+        self.draw_slashes(paint, composer);
         }
     }
 

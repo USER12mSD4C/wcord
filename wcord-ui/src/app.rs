@@ -416,6 +416,21 @@ pub enum Pending {
     Threads { channel_id: Snowflake },
     Server,
     Sticker,
+    SlashIndex { scope: AppCommandScope },
+    SlashRun { name: String, text: String },
+}
+
+/// One row of the slash-command popup above the composer.
+#[derive(Debug, Clone)]
+pub struct SlashCandidate {
+    /// Text shown in the popup ("/name" at stage 0, subcommand name after).
+    pub label: String,
+    /// Command/option description, muted next to the label.
+    pub description: String,
+    /// Owning application name (stage 0 only).
+    pub app: String,
+    /// Token inserted into the composer when chosen (without any slash).
+    pub insert_token: String,
 }
 
 /// How an attachment can be opened.
@@ -572,6 +587,7 @@ pub struct Hitboxes {
     pub quick_panel: Rect,
     pub quick_rows: Vec<(usize, Rect)>,
     pub mention_rows: Vec<(usize, Rect)>,
+    pub slash_rows: Vec<(usize, Rect)>,
     pub friends_button: Rect,
     pub friend_rows: Vec<(Snowflake, Rect)>,
     pub friend_add_input: Rect,
@@ -835,6 +851,19 @@ pub struct WcordApp {
     pub mention_open: bool,
     pub mention_results: Vec<(Snowflake, String)>,
     pub mention_selected: usize,
+    /// Slash-command popup above the composer, fed by the command index.
+    pub slash_open: bool,
+    pub slash_results: Vec<SlashCandidate>,
+    pub slash_selected: usize,
+    /// Whitespace-token index being completed (`/cmd sub |` -> 2).
+    pub slash_token_index: usize,
+    /// Composer text the user dismissed the popup for (Escape); reopening
+    /// waits until the text changes.
+    pub slash_suppressed_text: Option<String>,
+    /// Command indexes by scope, fetched lazily per guild/channel.
+    pub slash_commands: HashMap<AppCommandScope, Vec<ApplicationCommand>>,
+    pub slash_app_names: HashMap<Snowflake, String>,
+    pub slash_loading: HashSet<AppCommandScope>,
     /// Last drawn canvas size, used to size the screen capture.
     pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
@@ -1062,6 +1091,14 @@ impl WcordApp {
             mention_open: false,
             mention_results: Vec::new(),
             mention_selected: 0,
+            slash_open: false,
+            slash_results: Vec::new(),
+            slash_selected: 0,
+            slash_token_index: 0,
+            slash_suppressed_text: None,
+            slash_commands: HashMap::new(),
+            slash_app_names: HashMap::new(),
+            slash_loading: HashSet::new(),
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,
@@ -2121,6 +2158,14 @@ impl WcordApp {
                     self.threads_loading = false;
                 }
             }
+            RestOutcome::ApplicationCommands { scope, commands, app_names } => {
+                self.slash_loading.remove(&scope);
+                self.slash_app_names.extend(app_names);
+                let count = commands.len();
+                self.slash_commands.insert(scope, commands);
+                log::debug!("slash commands for {scope:?}: {count}");
+                self.update_slashes();
+            }
             RestOutcome::Typing | RestOutcome::Acked => {}
             RestOutcome::Done => match pending {
                 Pending::FriendAction { .. } | Pending::AddFriendByName => {
@@ -2131,6 +2176,9 @@ impl WcordApp {
                 Pending::JoinServer { label } => {
                     self.add_server = None;
                     self.toast_text(format!("joined {label}"));
+                }
+                Pending::SlashRun { name, .. } => {
+                    self.toast_text(format!("/{name} sent"));
                 }
                 Pending::Pin { channel_id, .. } => {
                     self.toast_text("pins updated");
@@ -2237,6 +2285,16 @@ impl WcordApp {
             RestOutcome::Error { status, message, retry_after } => {
                 if let Pending::GuildMembers { guild_id } = pending {
                     self.members_loading.remove(&guild_id);
+                }
+                if let Pending::SlashIndex { scope } = pending {
+                    self.slash_loading.remove(&scope);
+                }
+                if let Pending::SlashRun { text, .. } = &pending {
+                    // Put the refused command back in the composer to fix.
+                    if self.composer.text.is_empty() {
+                        self.composer.set(text.clone());
+                        self.update_slashes();
+                    }
                 }
                 if matches!(pending, Pending::Gifs) {
                     if let Some(picker) = &mut self.gif_picker {
@@ -2424,6 +2482,9 @@ impl WcordApp {
             if self.state.messages(channel_id).next().is_none() {
                 self.fetch_history(channel_id);
             }
+            // Slash commands for this scope, fetched once and cached.
+            self.ensure_slash_commands();
+            self.update_slashes();
         }
         self.scroll.insert(channel_id, 0.0);
         self.dispatch_plugins(PluginEvent::ChannelSelected(self.channel_view(channel_id)));
@@ -2923,7 +2984,7 @@ impl WcordApp {
         if !self.can_send_here() {
             return;
         }
-        let content = self.composer.text.trim().to_string();
+        let mut content = self.composer.text.trim().to_string();
         // Discord accepts attachment-only messages, but an edit needs text.
         if content.is_empty() && (self.attachments.is_empty() || self.editing.is_some()) {
             return;
@@ -2943,6 +3004,13 @@ impl WcordApp {
         }
         if let Some(remaining) = self.slowmode_remaining(channel_id) {
             self.toast_text(format!("Slow down - try again in {}s", remaining.as_secs().max(1)));
+            return;
+        }
+        // "//" escapes to a literal leading slash; a single "/" runs a
+        // slash command instead of sending a message.
+        if content.starts_with("//") {
+            content.remove(0);
+        } else if self.try_run_slash_command(&content, channel_id) {
             return;
         }
         let reply_to = self.reply_to.as_ref().map(|r| r.message_id);
@@ -3365,6 +3433,535 @@ impl WcordApp {
         self.composer.cursor = cursor;
         self.mention_open = false;
         self.dirty = true;
+    }
+
+    /// The command-index scope a channel's slash commands come from.
+    pub fn slash_scope_for(&self, channel_id: Snowflake) -> Option<AppCommandScope> {
+        let channel = self.state.channel(channel_id)?;
+        Some(match channel.guild_id {
+            Some(guild_id) => AppCommandScope::Guild(guild_id),
+            None => AppCommandScope::Channel(channel_id),
+        })
+    }
+
+    /// Fetch the active channel's command index once (and keep it cached).
+    pub fn ensure_slash_commands(&mut self) {
+        let Some(channel_id) = self.active_channel else { return };
+        let Some(scope) = self.slash_scope_for(channel_id) else { return };
+        if self.slash_commands.contains_key(&scope) || self.slash_loading.contains(&scope) {
+            return;
+        }
+        self.slash_loading.insert(scope);
+        let request = match scope {
+            AppCommandScope::Guild(guild_id) => RestRequest::FetchGuildApplicationCommands { guild_id },
+            AppCommandScope::Channel(channel_id) => {
+                RestRequest::FetchChannelApplicationCommands { channel_id }
+            }
+        };
+        self.request(Pending::SlashIndex { scope }, request);
+    }
+
+    /// Recompute the slash popup from the composer text before the cursor:
+    /// first token completes command names; after a command (or group) name
+    /// it completes subcommands.
+    pub fn update_slashes(&mut self) {
+        self.slash_open = false;
+        if self
+            .slash_suppressed_text
+            .as_deref()
+            .map(|text| text == self.composer.text.as_str())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let prefix = self.composer.prefix().to_string();
+        if !prefix.starts_with('/') || prefix.starts_with("//") {
+            return;
+        }
+        let Some(channel_id) = self.active_channel else { return };
+        let Some(scope) = self.slash_scope_for(channel_id) else { return };
+        let tokens: Vec<&str> = prefix.split(' ').collect();
+        let token_index = tokens.len() - 1;
+        let current = tokens[token_index];
+        let candidates: Vec<SlashCandidate> = if token_index == 0 {
+            let query = current[1..].to_lowercase();
+            self.slash_commands
+                .get(&scope)
+                .map(|commands| {
+                    commands
+                        .iter()
+                        .filter(|command| {
+                            command.raw_type == 1
+                                && (query.is_empty()
+                                    || command.name.to_lowercase().starts_with(&query))
+                        })
+                        .map(|command| SlashCandidate {
+                            label: format!("/{}", command.name),
+                            description: command.description.clone(),
+                            app: self
+                                .slash_app_names
+                                .get(&command.application_id)
+                                .cloned()
+                                .unwrap_or_default(),
+                            insert_token: command.name.clone(),
+                        })
+                        .take(8)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            // Walk the subcommand tree consuming finished tokens; the
+            // options at the deepest matched level are the candidates.
+            let Some(commands) = self.slash_commands.get(&scope) else {
+                return;
+            };
+            let Some(command) = commands
+                .iter()
+                .find(|command| command.name.eq_ignore_ascii_case(tokens[0][1..].trim_start_matches('/')))
+            else {
+                return;
+            };
+            let mut level: &[CommandOption] = &command.options;
+            let mut matched = true;
+            for token in &tokens[1..token_index] {
+                match level
+                    .iter()
+                    .find(|option| matches!(option.raw_type, 1 | 2) && option.name.eq_ignore_ascii_case(token))
+                {
+                    Some(option) => level = &option.options,
+                    None => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                return;
+            }
+            let query = current.to_lowercase();
+            level
+                .iter()
+                .filter(|option| {
+                    matches!(option.raw_type, 1 | 2)
+                        && (query.is_empty() || option.name.to_lowercase().starts_with(&query))
+                })
+                .map(|option| SlashCandidate {
+                    label: option.name.clone(),
+                    description: option.description.clone(),
+                    app: String::new(),
+                    insert_token: option.name.clone(),
+                })
+                .take(8)
+                .collect()
+        };
+        if candidates.is_empty() {
+            if token_index == 0 {
+                self.ensure_slash_commands();
+            }
+            return;
+        }
+        self.slash_results = candidates;
+        self.slash_token_index = token_index;
+        self.slash_selected = self.slash_selected.min(self.slash_results.len() - 1);
+        self.slash_open = true;
+        // A slash popup replaces any mention popup for the same keystrokes.
+        self.mention_open = false;
+    }
+
+    pub fn close_slashes(&mut self) {
+        self.slash_open = false;
+        self.slash_suppressed_text = Some(self.composer.text.clone());
+    }
+
+    pub fn move_slash_selection(&mut self, delta: isize) {
+        if self.slash_results.is_empty() {
+            return;
+        }
+        let len = self.slash_results.len() as isize;
+        self.slash_selected = ((self.slash_selected as isize + delta).rem_euclid(len)) as usize;
+        self.dirty = true;
+    }
+
+    /// Replace the token being completed with the chosen command/subcommand,
+    /// followed by a space (ready for its arguments or next subcommand).
+    pub fn choose_slash(&mut self, index: usize) {
+        let Some(candidate) = self.slash_results.get(index).cloned() else { return };
+        let prefix = self.composer.prefix().to_string();
+        let tokens: Vec<&str> = prefix.split(' ').collect();
+        if tokens.len() - 1 != self.slash_token_index {
+            return;
+        }
+        let keep_len: usize = tokens[..self.slash_token_index].iter().map(|t| t.len() + 1).sum();
+        let keep = &prefix[..keep_len.min(prefix.len())];
+        let inserted = if self.slash_token_index == 0 {
+            format!("/{} ", candidate.insert_token)
+        } else {
+            format!("{} ", candidate.insert_token)
+        };
+        let rest: String = self.composer.text.chars().skip(self.composer.cursor).collect();
+        let cursor = keep.chars().count() + inserted.chars().count();
+        self.composer.set(format!("{keep}{inserted}{rest}"));
+        self.composer.cursor = cursor;
+        self.composer_focused = true;
+        self.slash_suppressed_text = None;
+        self.update_slashes();
+        self.dirty = true;
+    }
+
+    /// Parse the argument text after a slash command name into the
+    /// `data.options` array its definition expects. Positional tokens fill
+    /// options in order; a trailing string option takes the rest verbatim
+    /// (modulo quote grouping). Subcommands nest by name.
+    pub fn build_slash_options(
+        &self,
+        command: &ApplicationCommand,
+        args: &str,
+        guild_id: Option<Snowflake>,
+        file_count: usize,
+    ) -> Result<serde_json::Value, String> {
+        let tokens = slash_tokens(args);
+        let mut pos = 0usize;
+        let mut file_index = 0usize;
+        let options = self.fill_slash_options(&command.options, &tokens, &mut pos, guild_id, file_count, &mut file_index)?;
+        if pos < tokens.len() {
+            return Err(format!("unexpected argument \"{}\"", tokens[pos]));
+        }
+        Ok(serde_json::Value::Array(options))
+    }
+
+    fn fill_slash_options(
+        &self,
+        spec: &[CommandOption],
+        tokens: &[String],
+        pos: &mut usize,
+        guild_id: Option<Snowflake>,
+        file_count: usize,
+        file_index: &mut usize,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let mut out = Vec::new();
+        for (index, option) in spec.iter().enumerate() {
+            let last = index + 1 == spec.len();
+            match option.raw_type {
+                // Subcommand: consume its own name, then fill its options.
+                1 => {
+                    let Some(token) = tokens.get(*pos) else {
+                        return Err(format!("missing {}", option.name));
+                    };
+                    if !option.name.eq_ignore_ascii_case(token) {
+                        return Err(format!("expected /{} to continue with {}", token, option.name));
+                    }
+                    *pos += 1;
+                    let nested = self.fill_slash_options(
+                        &option.options,
+                        tokens,
+                        pos,
+                        guild_id,
+                        file_count,
+                        file_index,
+                    )?;
+                    out.push(serde_json::json!({
+                        "type": 1,
+                        "name": option.name,
+                        "options": nested,
+                    }));
+                }
+                // Subcommand group: consume its name, select the subcommand
+                // named next, then fill that subcommand's options.
+                2 => {
+                    let Some(token) = tokens.get(*pos) else {
+                        return Err(format!("missing {}", option.name));
+                    };
+                    if !option.name.eq_ignore_ascii_case(token) {
+                        return Err(format!("expected /{} to continue with {}", token, option.name));
+                    }
+                    *pos += 1;
+                    let Some(sub_token) = tokens.get(*pos) else {
+                        return Err(format!("missing a subcommand of {}", option.name));
+                    };
+                    let Some(child) = option
+                        .options
+                        .iter()
+                        .find(|child| child.raw_type == 1 && child.name.eq_ignore_ascii_case(sub_token))
+                    else {
+                        let names: Vec<&str> = option
+                            .options
+                            .iter()
+                            .filter(|child| child.raw_type == 1)
+                            .map(|child| child.name.as_str())
+                            .collect();
+                        return Err(format!(
+                            "expected one of {} for {}",
+                            names.join(", "),
+                            option.name
+                        ));
+                    };
+                    *pos += 1;
+                    let nested = self.fill_slash_options(
+                        &child.options,
+                        tokens,
+                        pos,
+                        guild_id,
+                        file_count,
+                        file_index,
+                    )?;
+                    out.push(serde_json::json!({
+                        "type": 2,
+                        "name": option.name,
+                        "options": [serde_json::json!({
+                            "type": 1,
+                            "name": child.name,
+                            "options": nested,
+                        })],
+                    }));
+                }
+                11 => {
+                    if *file_index >= file_count {
+                        return Err(format!("/{} needs a file attachment", option.name));
+                    }
+                    out.push(serde_json::json!({
+                        "type": 11, "name": option.name, "value": *file_index,
+                    }));
+                    *file_index += 1;
+                }
+                _ => {
+                    if *pos >= tokens.len() {
+                        if option.required {
+                            return Err(format!("missing {}", option.name));
+                        }
+                        continue;
+                    }
+                    let token = if option.raw_type == 3 && last {
+                        let rest = tokens[*pos..].join(" ");
+                        *pos = tokens.len();
+                        rest
+                    } else {
+                        let token = tokens[*pos].clone();
+                        *pos += 1;
+                        token
+                    };
+                    let value = self.slash_option_value(option, &token, guild_id)?;
+                    out.push(serde_json::json!({
+                        "type": option.raw_type, "name": option.name, "value": value,
+                    }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn slash_option_value(
+        &self,
+        option: &CommandOption,
+        token: &str,
+        guild_id: Option<Snowflake>,
+    ) -> Result<serde_json::Value, String> {
+        let invalid = |what: &str| format!("\"{token}\" is not a valid {what} for {}", option.name);
+        // Declared choices are the only valid values; a typed choice name
+        // maps onto its value.
+        if !option.choices.is_empty() && matches!(option.raw_type, 3 | 4 | 10) {
+            for choice in &option.choices {
+                let value_text = match &choice.value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                if token == value_text {
+                    return Ok(choice.value.clone());
+                }
+                if token.eq_ignore_ascii_case(&choice.name) {
+                    return Ok(choice.value.clone());
+                }
+            }
+            return Err(format!(
+                "\"{token}\" is not one of the choices for {}",
+                option.name
+            ));
+        }
+        Ok(match option.raw_type {
+            3 => serde_json::Value::String(token.to_string()),
+            4 => {
+                let parsed: i64 = token.parse().map_err(|_| invalid("integer"))?;
+                serde_json::json!(parsed)
+            }
+            10 => {
+                let parsed: f64 = token.parse().map_err(|_| invalid("number"))?;
+                serde_json::json!(parsed)
+            }
+            5 => {
+                let parsed = match token.to_lowercase().as_str() {
+                    "true" | "yes" | "1" => true,
+                    "false" | "no" | "0" => false,
+                    _ => return Err(invalid("boolean")),
+                };
+                serde_json::json!(parsed)
+            }
+            6 => {
+                let id = self.resolve_user_token(token, guild_id).ok_or_else(|| invalid("user"))?;
+                serde_json::json!(id.to_string())
+            }
+            7 => {
+                let id = self.resolve_channel_token(token, guild_id).ok_or_else(|| invalid("channel"))?;
+                serde_json::json!(id.to_string())
+            }
+            8 => {
+                let id = self.resolve_role_token(token, guild_id).ok_or_else(|| invalid("role"))?;
+                serde_json::json!(id.to_string())
+            }
+            9 => {
+                let id = self
+                    .resolve_user_token(token, guild_id)
+                    .or_else(|| self.resolve_role_token(token, guild_id))
+                    .ok_or_else(|| invalid("user or role"))?;
+                serde_json::json!(id.to_string())
+            }
+            _ => serde_json::Value::String(token.to_string()),
+        })
+    }
+
+    fn resolve_user_token(&self, token: &str, guild_id: Option<Snowflake>) -> Option<Snowflake> {
+        if let Some(id) = mention_id(token, "<@") {
+            return Some(id);
+        }
+        if let Ok(id) = token.parse::<Snowflake>() {
+            if self.state.user(id).is_some() {
+                return Some(id);
+            }
+        }
+        let wanted = token.trim_start_matches('@').to_lowercase();
+        if let Some(guild_id) = guild_id {
+            if let Some(guild) = self.state.guilds.get(&guild_id) {
+                if let Some(member) = guild.members.iter().find(|member| {
+                    member
+                        .user
+                        .as_ref()
+                        .map(|user| {
+                            user.display_name().to_lowercase() == wanted
+                                || user.username.to_lowercase() == wanted
+                        })
+                        .unwrap_or(false)
+                }) {
+                    return member.user.as_ref().map(|user| user.id);
+                }
+            }
+        }
+        self.state
+            .users
+            .values()
+            .find(|user| {
+                user.display_name().to_lowercase() == wanted || user.username.to_lowercase() == wanted
+            })
+            .map(|user| user.id)
+    }
+
+    fn resolve_channel_token(&self, token: &str, guild_id: Option<Snowflake>) -> Option<Snowflake> {
+        if let Some(id) = mention_id(token, "<#") {
+            return Some(id);
+        }
+        if let Ok(id) = token.parse::<Snowflake>() {
+            if self.state.channel(id).is_some() {
+                return Some(id);
+            }
+        }
+        let wanted = token.trim_start_matches('#').to_lowercase();
+        self.state
+            .channels
+            .values()
+            .filter(|channel| guild_id.map(|g| channel.guild_id == Some(g)).unwrap_or(true))
+            .find(|channel| channel.name.as_deref().map(|n| n.to_lowercase()) == Some(wanted.clone()))
+            .map(|channel| channel.id)
+    }
+
+    fn resolve_role_token(&self, token: &str, guild_id: Option<Snowflake>) -> Option<Snowflake> {
+        if let Some(id) = mention_id(token, "<@&") {
+            return Some(id);
+        }
+        if let Ok(id) = token.parse::<Snowflake>() {
+            if guild_id
+                .and_then(|g| self.state.guilds.get(&g))
+                .map(|g| g.roles.iter().any(|role| role.id == id))
+                .unwrap_or(false)
+            {
+                return Some(id);
+            }
+        }
+        let wanted = token.trim_start_matches('@').to_lowercase();
+        guild_id
+            .and_then(|g| self.state.guilds.get(&g))
+            .and_then(|guild| {
+                guild
+                    .roles
+                    .iter()
+                    .find(|role| role.name.to_lowercase() == wanted)
+                    .map(|role| role.id)
+            })
+    }
+
+    /// Send the composer content as a slash command when it is one.
+    /// Returns true when the content was handled (sent, or refused with a
+    /// toast) and must not fall through to a plain message send.
+    pub fn try_run_slash_command(&mut self, content: &str, channel_id: Snowflake) -> bool {
+        if self.editing.is_some() || !content.starts_with('/') {
+            return false;
+        }
+        let Some(scope) = self.slash_scope_for(channel_id) else { return false };
+        let name = content[1..].split_whitespace().next().unwrap_or_default();
+        let Some(commands) = self.slash_commands.get(&scope) else {
+            self.ensure_slash_commands();
+            self.toast_text("slash commands are still loading - try again in a moment");
+            return true;
+        };
+        let Some(command) = commands
+            .iter()
+            .find(|command| command.raw_type == 1 && command.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            self.toast_text(format!("unknown command /{name}"));
+            return true;
+        };
+        if self.state.gateway_session_id.is_empty() {
+            self.toast_text("not connected yet - cannot run commands");
+            return true;
+        }
+        let file_options = count_attachment_options(&command.options);
+        if file_options == 0 && !self.attachments.is_empty() {
+            self.toast_text("that command does not take attachments");
+            return true;
+        }
+        let args = content[1 + name.len()..].trim_start();
+        let guild_id = self.state.channel(channel_id).and_then(|c| c.guild_id);
+        let options = match self.build_slash_options(&command, args, guild_id, self.attachments.len()) {
+            Ok(options) => options,
+            Err(error) => {
+                self.toast_text(format!("/{name}: {error}"));
+                return true;
+            }
+        };
+        let files = std::mem::take(&mut self.attachments);
+        let filenames: Vec<String> = files
+            .iter()
+            .map(|path| path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string())
+            .collect();
+        let nonce = make_nonce(self.next_request_id);
+        self.next_request_id += 1;
+        let payload = wcord_core::discord::rest::slash_command_body(
+            channel_id,
+            guild_id,
+            &nonce,
+            &self.state.gateway_session_id.clone(),
+            &command,
+            options,
+            &filenames,
+        );
+        log::debug!("run slash command /{} in {channel_id}: {}", command.name, payload);
+        self.request(
+            Pending::SlashRun { name: command.name.clone(), text: content.to_string() },
+            RestRequest::RunApplicationCommand { payload, files },
+        );
+        self.composer.clear();
+        self.reply_to = None;
+        self.clear_persisted_draft(channel_id);
+        self.slash_open = false;
+        self.toast_text(format!("/{} sent", command.name));
+        true
     }
 
     /// Collapse or expand a channel category in the sidebar.
@@ -5831,6 +6428,64 @@ pub fn invite_code(input: &str) -> String {
 /// fingerprint — sequential, non-numeric — and Discord's anti-spam deleted
 /// messages sent with it. Numeric snowflakes also make server-side nonce
 /// de-duplication work when a send is retried after a 5xx.
+/// Split slash-command arguments on whitespace, keeping double-quoted
+/// runs together (quotes stripped, `\"` and `\\` escape inside).
+pub fn slash_tokens(args: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in args.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            ch if ch.is_whitespace() && !in_quotes => {
+                if started {
+                    tokens.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            ch => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if started {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Parse a `<@123>`, `<@!123>`, `<@&123>` or `<#123>` style token by prefix.
+fn mention_id(token: &str, prefix: &str) -> Option<Snowflake> {
+    token
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix('>'))
+        .and_then(|digits| digits.trim_start_matches('!').parse().ok())
+        .filter(|id| *id != 0)
+}
+
+/// How many attachment options a command definition declares (any depth).
+pub fn count_attachment_options(options: &[CommandOption]) -> usize {
+    options
+        .iter()
+        .map(|option| {
+            usize::from(option.raw_type == 11) + count_attachment_options(&option.options)
+        })
+        .sum()
+}
+
 pub fn make_nonce(counter: u64) -> String {
     let millis = now_millis();
     let nanos = std::time::SystemTime::now()

@@ -293,13 +293,14 @@ primitives and text.
 
 ## Known limitations
 
-- Voice joins, plays and sends audio. Calls, video calls and screensharing
-  are not implemented yet, and MP4 playback is video-only (no audio track).
+- Voice calls work (DAVE-encrypted audio, camera video, PipeWire/X11
+  screensharing, soundboard). MP4 playback is video-only (no audio track).
 - Discord's own saved GIFs live in account settings that the public API does
   not expose; the Saved tab is local to wcord. Trending GIFs come from
   Discord's proxy and can be sparse depending on region/account.
 - Threads show only active (non-archived) threads, capped at 12 per channel.
-  No slash commands and no forum views yet.
+  Slash commands work from the command index (with a `/` completion popup);
+  server-driven autocomplete choices are not fetched yet.
 - Login is email/password/MFA or QR; both can be captcha-challenged by
   Discord. Google sign-in has no third-party API.
 - Member-list sorting is O(n log n) per frame for very large guilds.

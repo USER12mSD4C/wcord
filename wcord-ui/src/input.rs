@@ -603,6 +603,28 @@ impl WcordApp {
             return;
         }
 
+        if self.slash_open && self.screen == Screen::Main {
+            match &key.logical_key {
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.move_slash_selection(1);
+                    return;
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.move_slash_selection(-1);
+                    return;
+                }
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+                    self.choose_slash(self.slash_selected);
+                    return;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.close_slashes();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if self.mention_open && self.screen == Screen::Main {
             match &key.logical_key {
                 Key::Named(NamedKey::ArrowDown) => {
@@ -1080,11 +1102,13 @@ impl WcordApp {
                 Key::Named(NamedKey::Backspace) => {
                     self.composer.backspace();
                     self.update_mentions();
+                    self.update_slashes();
                     self.send_typing();
                 }
                 Key::Named(NamedKey::Delete) => {
                     self.composer.delete();
                     self.update_mentions();
+                    self.update_slashes();
                 }
                 Key::Named(NamedKey::ArrowLeft) => self.composer.left(),
                 Key::Named(NamedKey::ArrowRight) => self.composer.right(),
@@ -1098,6 +1122,7 @@ impl WcordApp {
                             self.composer.insert(text);
                             self.composer_focused = true;
                             self.update_mentions();
+                            self.update_slashes();
                             self.send_typing();
                         }
                     }
@@ -1171,6 +1196,8 @@ impl WcordApp {
             Screen::Main => {
                 self.composer.insert(text);
                 self.composer_focused = true;
+                self.update_mentions();
+                self.update_slashes();
             }
             _ => {}
         }
@@ -1568,6 +1595,16 @@ impl WcordApp {
                 self.quick_choose(index);
             } else if !self.hit.quick_panel.contains(position) {
                 self.close_quick_switcher();
+            }
+            return;
+        }
+        if self.slash_open {
+            if let Some((index, _)) =
+                self.hit.slash_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                self.choose_slash(index);
+            } else {
+                self.close_slashes();
             }
             return;
         }
@@ -5117,6 +5154,149 @@ mod tests {
         app.choose_mention(0);
         assert_eq!(app.composer.text, "<@1> ");
         assert!(!app.mention_open);
+    }
+
+    /// App with a cached slash-command index for guild 10.
+    fn slash_app() -> crate::app::WcordApp {
+        use wcord_core::discord::model::{AppCommandScope, ApplicationCommand};
+        let mut app = chat_app();
+        let commands: Vec<ApplicationCommand> = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "30", "application_id": "9", "version": "31", "type": 1,
+                "name": "echo", "description": "Say it back",
+                "options": [{"type": 3, "name": "text", "description": "words", "required": true}]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "32", "application_id": "9", "version": "33", "type": 1,
+                "name": "config", "description": "Guild settings",
+                "options": [{"type": 2, "name": "set", "description": "set a key", "options": [
+                    {"type": 1, "name": "key", "description": "set one key", "options": [
+                        {"type": 3, "name": "value", "description": "new value", "required": true},
+                        {"type": 4, "name": "count", "description": "how many"}
+                    ]}
+                ]}]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "34", "application_id": "9", "version": "35", "type": 1,
+                "name": "who", "description": "Ping a person",
+                "options": [
+                    {"type": 6, "name": "target", "description": "who", "required": true},
+                    {"type": 5, "name": "loud", "description": "shout it"}
+                ]
+            }))
+            .unwrap(),
+        ];
+        app.slash_app_names.insert(9, "EchoApp".into());
+        app.slash_commands.insert(AppCommandScope::Guild(10), commands);
+        app
+    }
+
+    #[test]
+    fn slash_popup_lists_commands_and_inserts_the_pick() {
+        let mut app = slash_app();
+        app.composer.set("/e");
+        app.update_slashes();
+        assert!(app.slash_open);
+        assert_eq!(app.slash_results.first().map(|c| c.label.as_str()), Some("/echo"));
+        assert_eq!(app.slash_results.first().map(|c| c.app.as_str()), Some("EchoApp"));
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        assert!(!app.hit.slash_rows.is_empty(), "slash rows are clickable");
+        app.choose_slash(0);
+        assert_eq!(app.composer.text, "/echo ");
+        assert!(!app.slash_open, "echo has no subcommands to complete");
+    }
+
+    #[test]
+    fn slash_popup_walks_groups_then_subcommands() {
+        let mut app = slash_app();
+        app.composer.set("/config s");
+        app.update_slashes();
+        assert!(app.slash_open);
+        assert_eq!(app.slash_results.first().map(|c| c.label.as_str()), Some("set"));
+        app.choose_slash(0);
+        assert_eq!(app.composer.text, "/config set ");
+        assert!(app.slash_open, "the group's subcommands complete next");
+        assert_eq!(app.slash_results.first().map(|c| c.label.as_str()), Some("key"));
+        app.choose_slash(0);
+        assert_eq!(app.composer.text, "/config set key ");
+        assert!(!app.slash_open);
+    }
+
+    #[test]
+    fn slash_options_parse_strings_subcommands_and_users() {
+        use wcord_core::discord::model::AppCommandScope;
+        let app = slash_app();
+        let commands = &app.slash_commands[&AppCommandScope::Guild(10)];
+        // A trailing string option takes the rest of the line.
+        let echo = &commands[0];
+        let options = app.build_slash_options(echo, "hello wide world", Some(10), 0).unwrap();
+        assert_eq!(options, serde_json::json!([{"type": 3, "name": "text", "value": "hello wide world"}]));
+        assert!(app.build_slash_options(echo, "", Some(10), 0).is_err(), "required string missing");
+        // Group -> subcommand -> leaf options nest.
+        let config = &commands[1];
+        let options = app.build_slash_options(config, "set key theme 3", Some(10), 0).unwrap();
+        assert_eq!(
+            options,
+            serde_json::json!([{"type": 2, "name": "set", "options": [
+                {"type": 1, "name": "key", "options": [
+                    {"type": 3, "name": "value", "value": "theme"},
+                    {"type": 4, "name": "count", "value": 3},
+                ]},
+            ]}])
+        );
+        assert!(app.build_slash_options(config, "set other theme", Some(10), 0).is_err());
+        // User options accept mentions and member names; booleans parse.
+        let who = &commands[2];
+        let options = app.build_slash_options(who, "<@1> yes", Some(10), 0).unwrap();
+        assert_eq!(
+            options,
+            serde_json::json!([
+                {"type": 6, "name": "target", "value": "1"},
+                {"type": 5, "name": "loud", "value": true},
+            ])
+        );
+        let options = app.build_slash_options(who, "alice", Some(10), 0).unwrap();
+        assert_eq!(options[0]["value"], "1");
+        assert!(app.build_slash_options(who, "alice maybe", Some(10), 0).is_err());
+        assert!(app.build_slash_options(who, "nobody", Some(10), 0).is_err());
+    }
+
+    #[test]
+    fn sending_a_slash_command_runs_it_instead_of_a_message() {
+        use crate::app::Pending;
+        let mut app = slash_app();
+        app.state.gateway_session_id = "sess".into();
+        let before = app.state.messages(11).count();
+        app.composer.set("/echo hello there");
+        app.send_composer();
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::SlashRun { name, .. } if name == "echo")),
+            "a slash run was queued"
+        );
+        assert!(!app.pending.values().any(|p| matches!(p, Pending::Send { .. })), "no message send");
+        assert_eq!(app.state.messages(11).count(), before, "no local message added");
+        assert!(app.composer.text.is_empty(), "composer cleared after running");
+    }
+
+    #[test]
+    fn unknown_slash_command_is_refused_and_double_slash_escapes() {
+        use crate::app::Pending;
+        let mut app = slash_app();
+        app.state.gateway_session_id = "sess".into();
+        app.composer.set("/nope hi");
+        app.send_composer();
+        assert!(app.pending.is_empty(), "nothing sent for an unknown command");
+        assert_eq!(app.composer.text, "/nope hi", "composer keeps the refused text");
+
+        app.composer.set("//echo hi");
+        app.send_composer();
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Send { .. })),
+            "double slash sends a literal message"
+        );
     }
 
     #[test]

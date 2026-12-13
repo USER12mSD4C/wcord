@@ -1008,6 +1008,86 @@ pub struct ReadState {
     pub mention_count: i64,
 }
 
+/// Which command index a fetch belongs to: a guild's (all applications
+/// installed there) or a private channel's (bot DM / group DM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppCommandScope {
+    Guild(Snowflake),
+    Channel(Snowflake),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommandIndexApplication {
+    #[serde(default, with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// One application (slash) command from a command index. `raw_type` is the
+/// command type: 1 chat-input, 2 user, 3 message, 4 primary entry point.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ApplicationCommand {
+    #[serde(default, with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, with = "snowflake")]
+    pub application_id: Snowflake,
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(rename = "type", default = "default_command_type")]
+    pub raw_type: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub options: Vec<CommandOption>,
+    #[serde(default)]
+    pub nsfw: bool,
+}
+
+fn default_command_type() -> u32 {
+    1
+}
+
+/// One slash-command parameter (or subcommand/group when `raw_type` is 1/2).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommandOption {
+    #[serde(rename = "type", default)]
+    pub raw_type: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub choices: Vec<CommandOptionChoice>,
+    #[serde(default)]
+    pub options: Vec<CommandOption>,
+    #[serde(default)]
+    pub autocomplete: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommandOptionChoice {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: serde_json::Value,
+}
+
+/// Response of the application-command-index endpoints.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ApplicationCommandIndex {
+    #[serde(default)]
+    pub applications: Vec<CommandIndexApplication>,
+    #[serde(default)]
+    pub application_commands: Vec<ApplicationCommand>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Ready {
     pub user: User,
