@@ -73,6 +73,11 @@ impl WcordApp {
                                 self.dragging_channel = true;
                             }
                         }
+                        if self.video_drag.is_some() {
+                            if let Some(now) = self.mouse {
+                                self.video_drag_to(now);
+                            }
+                        }
                         if let Some(user) = self.volume_drag_user {
                             if let Some((slider_user, rect)) = self.hit.context_slider {
                                 if slider_user == user {
@@ -100,6 +105,7 @@ impl WcordApp {
                             }
                         } else if !pressed && self.mouse_down {
                             self.volume_drag_user = None;
+                            self.video_drag = None;
                             if let Some(position) = self.mouse {
                                 self.finish_guild_drag(position);
                                 self.finish_dm_drag(position);
@@ -196,10 +202,23 @@ impl WcordApp {
             return;
         }
 
-        // Video playback is modal: Esc stops it.
+        // Video playback is modal: Esc stops it; Space pauses, arrows
+        // seek 5 s / adjust volume.
         if self.video.is_some() {
-            if matches!(&key.logical_key, Key::Named(NamedKey::Escape)) {
-                self.stop_video();
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.stop_video(),
+                Key::Named(NamedKey::Space) => self.toggle_video_pause(),
+                Key::Named(NamedKey::ArrowRight) => self.seek_video_relative(5.0),
+                Key::Named(NamedKey::ArrowLeft) => self.seek_video_relative(-5.0),
+                Key::Named(NamedKey::ArrowUp) => {
+                    let volume = self.config.media_volume;
+                    self.set_media_volume(volume + 0.05);
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    let volume = self.config.media_volume;
+                    self.set_media_volume(volume - 0.05);
+                }
+                _ => {}
             }
             self.dirty = true;
             return;
@@ -1695,15 +1714,13 @@ impl WcordApp {
                 return;
             }
             if self.hit.video_volume.w > 0.0 && self.hit.video_volume.contains(position) {
-                let rect = self.hit.video_volume;
-                let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
-                self.set_media_volume(fraction);
+                self.video_drag = Some(crate::app::VideoDrag::Volume);
+                self.video_drag_to(position);
                 return;
             }
             if self.hit.video_seek.w > 0.0 && self.hit.video_seek.contains(position) {
-                let rect = self.hit.video_seek;
-                let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
-                self.seek_video(fraction);
+                self.video_drag = Some(crate::app::VideoDrag::Seek);
+                self.video_drag_to(position);
                 return;
             }
             self.stop_video();
@@ -6259,6 +6276,22 @@ mod tests {
         assert!((app.config.media_volume - 0.5).abs() < 0.01, "volume persisted: {}", app.config.media_volume);
         assert!((app.player.volume() - app.config.media_volume).abs() < 0.001);
         assert!((app.video_player.volume() - app.config.media_volume).abs() < 0.001);
+
+        // Relative seek (arrow keys) moves from the reported position.
+        app.seek_video_relative(5.0);
+        let seek = app.video_player.peek_seek().expect("relative seek queued");
+        assert!((seek - 30.0).abs() < 0.01, "25s + 5s = 30s, got {seek}");
+        app.seek_video_relative(-100.0);
+        assert_eq!(app.video_player.peek_seek(), Some(0.0), "clamped to the start");
+
+        // Pressing the seek bar starts a scrub drag; moving updates it.
+        let bar = app.hit.video_seek;
+        app.on_click(glam::Vec2::new(bar.x + bar.w * 0.8, bar.y + 4.0));
+        assert_eq!(app.video_drag, Some(crate::app::VideoDrag::Seek));
+        app.video_drag_to(glam::Vec2::new(bar.x + bar.w * 0.1, bar.y + 4.0));
+        let seek = app.video_player.peek_seek().expect("drag seek queued");
+        assert!((seek - 10.0).abs() < 0.5, "scrubbed to ~10s, got {seek}");
+        app.video_drag = None;
 
         // Any other click still stops playback (modal behavior kept).
         app.on_click(glam::Vec2::new(10.0, 10.0));

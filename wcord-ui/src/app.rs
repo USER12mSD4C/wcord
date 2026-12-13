@@ -517,6 +517,13 @@ pub struct VoiceVideo {
     pub texture_id: u32,
 }
 
+/// Which video-overlay bar is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoDrag {
+    Seek,
+    Volume,
+}
+
 /// An in-app video playback session.
 pub struct VideoView {
     pub name: String,
@@ -907,6 +914,8 @@ pub struct WcordApp {
     pub user_volumes: std::collections::HashMap<Snowflake, f32>,
     /// User whose volume slider is currently being dragged.
     pub volume_drag_user: Option<Snowflake>,
+    /// Active drag on the video overlay's seek or volume bar.
+    pub video_drag: Option<VideoDrag>,
     /// Presence status menu open from the user panel avatar.
     pub status_menu: bool,
     pub status_custom_focus: bool,
@@ -1174,6 +1183,7 @@ impl WcordApp {
             speaking: std::collections::HashMap::new(),
             user_volumes: std::collections::HashMap::new(),
             volume_drag_user: None,
+            video_drag: None,
             status_menu: false,
             status_custom_focus: false,
             status_custom_input: TextInput::default(),
@@ -3423,6 +3433,42 @@ impl WcordApp {
             self.video_player.set_paused(video.paused);
         }
         self.dirty = true;
+    }
+
+    /// Seek by a relative offset (keyboard arrows), clamped to the media.
+    pub fn seek_video_relative(&mut self, delta: f64) {
+        let Some(video) = &self.video else { return };
+        let (position, duration) = video
+            .slot
+            .lock()
+            .map(|shared| (shared.position_sec, shared.duration_sec))
+            .unwrap_or((0.0, 0.0));
+        if duration > 0.0 {
+            self.video_player.seek_to((position + delta).clamp(0.0, duration));
+            self.dirty = true;
+        }
+    }
+
+    /// Drag update for the seek/volume bars: map the pointer x onto the
+    /// bar's fraction. Called from cursor-move while a bar drag is active.
+    pub fn video_drag_to(&mut self, position: Vec2) {
+        match self.video_drag {
+            Some(VideoDrag::Seek) => {
+                let rect = self.hit.video_seek;
+                if rect.w > 0.0 {
+                    let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
+                    self.seek_video(fraction);
+                }
+            }
+            Some(VideoDrag::Volume) => {
+                let rect = self.hit.video_volume;
+                if rect.w > 0.0 {
+                    let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
+                    self.set_media_volume(fraction);
+                }
+            }
+            None => {}
+        }
     }
 
     /// Seek to a fraction (0..1) of the video's duration.
