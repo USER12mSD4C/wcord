@@ -142,6 +142,11 @@ fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) { 
         .unwrap_or((1280, 720));
     window.set_min_inner_size(Some(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(960, 600))));
     let _ = window.request_inner_size(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(init_w, init_h)));
+    // Restored below on the first redraws: monitor enumeration needs the
+    // active event loop (winit 0.30), and the compositor's first
+    // configure can override an early position request (same reason the
+    // size is re-requested for the first frames).
+    let mut restore_position = config.window_position;
     log::info!("window: created at {:?}, requested {init_w}x{init_h}", window.inner_size());
 
     let measurer = backend.create_measurer();
@@ -175,8 +180,24 @@ fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) { 
                     // keep asking for the first few frames until it sticks.
                     size_requests += 1;
                     let _ = window.request_inner_size(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(init_w, init_h)));
+                    if let Some((px, py)) = restore_position {
+                        let on_a_monitor = elwt.available_monitors().any(|monitor| {
+                            let origin = monitor.position();
+                            let size = monitor.size();
+                            px >= origin.x
+                                && px < origin.x + size.width as i32
+                                && py >= origin.y
+                                && py < origin.y + size.height as i32
+                        });
+                        if on_a_monitor {
+                            let _ = window.set_outer_position(winit::dpi::PhysicalPosition::new(px, py));
+                        }
+                        if size_requests >= 10 {
+                            restore_position = None;
+                        }
+                    }
                     if size_requests == 10 {
-                        log::info!("window: settled at {:?}", window.inner_size());
+                        log::info!("window: settled at {:?} pos {:?}", window.inner_size(), window.outer_position());
                     }
                 }
                 let scale = window.scale_factor() as f32 * app.config.ui_scale;

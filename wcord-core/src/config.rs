@@ -136,6 +136,9 @@ pub struct Config {
     /// Last window inner size in physical pixels, restored on startup.
     #[serde(default)]
     pub window_size: Option<(u32, u32)>,
+    /// Restored window position (physical px); validated against the
+    /// primary monitor before use so stale multi-monitor coords are safe.
+    pub window_position: Option<(i32, i32)>,
     /// Test-only config file location. Never serialized; production code
     /// leaves this `None`. Without it, tests calling `save_config` would
     /// clobber the user's real `~/.config/wcord/config.json`.
@@ -193,6 +196,7 @@ impl Default for Config {
             last_guild: None,
             drafts: Vec::new(),
             window_size: None,
+            window_position: None,
             path_override: None,
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),

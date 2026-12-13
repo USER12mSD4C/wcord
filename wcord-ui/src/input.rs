@@ -78,6 +78,11 @@ impl WcordApp {
                                 self.video_drag_to(now);
                             }
                         }
+                        if self.settings_volume_drag {
+                            if let Some(now) = self.mouse {
+                                self.settings_volume_drag_to(now);
+                            }
+                        }
                         if self.viewer_dragging {
                             if let (Some(now), Some(last)) = (self.mouse, self.viewer_drag_last) {
                                 let delta = now - last;
@@ -116,6 +121,7 @@ impl WcordApp {
                         } else if !pressed && self.mouse_down {
                             self.volume_drag_user = None;
                             self.video_drag = None;
+                            self.settings_volume_drag = false;
                             if self.viewer_dragging {
                                 self.viewer_dragging = false;
                                 self.viewer_drag_last = None;
@@ -184,6 +190,27 @@ impl WcordApp {
                 self.dirty = true;
             }
             Event::AboutToWait => {
+                // Persist window geometry (position has no move event in
+                // winit, so poll it on the same 2 s throttle as size).
+                let now = std::time::Instant::now();
+                let due = self
+                    .last_window_save
+                    .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(2))
+                    .unwrap_or(true);
+                if due {
+                    if let Ok(position) = window.outer_position() {
+                        let size = window.inner_size();
+                        let pos = (position.x, position.y);
+                        let changed = self.config.window_position != Some(pos)
+                            || self.config.window_size != Some((size.width, size.height));
+                        if changed && size.width > 0 && size.height > 0 {
+                            self.config.window_position = Some(pos);
+                            self.config.window_size = Some((size.width, size.height));
+                            self.last_window_save = Some(now);
+                            self.save_config();
+                        }
+                    }
+                }
                 self.tick();
                 if self.should_quit {
                     elwt.exit();
@@ -1836,9 +1863,8 @@ impl WcordApp {
                 return;
             }
             if self.hit.settings_volume.w > 0.0 && self.hit.settings_volume.contains(position) {
-                let rect = self.hit.settings_volume;
-                let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
-                self.set_media_volume(fraction);
+                self.settings_volume_drag = true;
+                self.settings_volume_drag_to(position);
                 return;
             }
             if let Some((index, _)) = self.hit.settings_rows.iter().find(|(_, rect)| rect.contains(position)) {
@@ -3425,6 +3451,14 @@ mod tests {
         assert!((app.player.volume() - app.config.media_volume).abs() < 0.001);
         assert!((app.video_player.volume() - app.config.media_volume).abs() < 0.001);
         assert_eq!(app.screen, Screen::Settings, "slider click stays in settings");
+        // The press also starts a drag: moving updates the volume live.
+        assert!(app.settings_volume_drag, "press started a slider drag");
+        app.settings_volume_drag_to(glam::Vec2::new(track.x + track.w * 0.75, track.y + 4.0));
+        assert!(
+            (app.config.media_volume - 0.75).abs() < 0.01,
+            "drag moved volume to 75%: {}",
+            app.config.media_volume
+        );
     }
 
     #[test]

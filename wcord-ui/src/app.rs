@@ -928,6 +928,8 @@ pub struct WcordApp {
     pub user_volumes: std::collections::HashMap<Snowflake, f32>,
     /// User whose volume slider is currently being dragged.
     pub volume_drag_user: Option<Snowflake>,
+    /// Settings media-volume slider drag state.
+    pub settings_volume_drag: bool,
     /// Image-viewer pan drag state.
     pub viewer_dragging: bool,
     pub viewer_drag_last: Option<Vec2>,
@@ -1201,6 +1203,7 @@ impl WcordApp {
             speaking: std::collections::HashMap::new(),
             user_volumes: std::collections::HashMap::new(),
             volume_drag_user: None,
+            settings_volume_drag: false,
             viewer_dragging: false,
             viewer_drag_last: None,
             viewer_drag_moved: false,
@@ -1492,6 +1495,18 @@ impl WcordApp {
         self.auto_selected = true;
         self.state.connection = wcord_core::state::Connection::Online;
         self.dirty = true;
+    }
+
+    /// Settings slider drag update: map pointer x onto the track.
+    pub fn settings_volume_drag_to(&mut self, position: Vec2) {
+        if !self.settings_volume_drag {
+            return;
+        }
+        let rect = self.hit.settings_volume;
+        if rect.w > 0.0 {
+            let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
+            self.set_media_volume(fraction);
+        }
     }
 
     /// Set media playback volume (0.0..=1.0) for both players + persist.
