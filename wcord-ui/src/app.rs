@@ -2058,6 +2058,20 @@ impl WcordApp {
     }
 
     pub fn auto_select(&mut self) {
+        // If the last session ended in DMs (no guild ever picked), reopen
+        // the last DM instead of a guild.
+        if self.config.last_guild.is_none() {
+            if let Some(dm) = self
+                .last_channel
+                .get(&0)
+                .copied()
+                .filter(|id| self.state.channel(*id).map(|c| c.is_dm()).unwrap_or(false))
+            {
+                self.select_channel(dm);
+                self.auto_selected = true;
+                return;
+            }
+        }
         // Prefer the last active guild, then the first guild that has a
         // text channel. Guilds arrive after READY (as GUILD_CREATE), so
         // this also runs again then.

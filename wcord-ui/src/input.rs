@@ -4834,6 +4834,27 @@ mod tests {
     }
 
     #[test]
+    fn startup_restores_last_dm_when_no_guild_was_picked() {
+        use wcord_core::discord::model::Channel;
+
+        let mut app = chat_app();
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1,
+            "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        app.config.last_guild = None;
+        app.last_channel.insert(0, 30);
+        app.active_guild = None;
+        app.active_channel = None;
+        app.auto_selected = false;
+        app.auto_select();
+        assert_eq!(app.active_channel, Some(30), "last DM restored on startup");
+        assert_eq!(app.active_guild, None);
+    }
+
+    #[test]
     fn quick_switcher_can_start_a_dm_with_a_friend() {
         use crate::app::Pending;
         use wcord_core::discord::model::Relationship;
