@@ -1477,6 +1477,8 @@ fn profile_popout_shows_editable_note_field() {
         note_focus: false,
         nick: TextInput::default(),
         nick_focus: false,
+        bio: TextInput::default(),
+        bio_focus: false,
     });
 
     let mut canvas = test_canvas();
@@ -1511,6 +1513,8 @@ fn own_profile_hides_the_note_field() {
         note_focus: false,
         nick: TextInput::default(),
         nick_focus: false,
+        bio: TextInput::default(),
+        bio_focus: false,
     });
 
     let mut canvas = test_canvas();

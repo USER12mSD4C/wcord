@@ -304,6 +304,9 @@ pub struct ProfileView {
     /// Editable guild nickname (only shown when permitted).
     pub nick: TextInput,
     pub nick_focus: bool,
+    /// Own-profile bio editor (only shown on our own profile).
+    pub bio: TextInput,
+    pub bio_focus: bool,
 }
 
 /// Which tab the add-server panel shows.
@@ -605,6 +608,7 @@ pub struct Hitboxes {
     pub friend_actions: Vec<(Snowflake, FriendAction, Rect)>,
     pub profile_close: Rect,
     pub profile_note_field: Rect,
+    pub profile_bio_field: Rect,
     pub profile_nick_field: Rect,
     /// Clickable role pills in the profile popout (role assignment).
     pub profile_role_pills: Vec<(Snowflake, Rect)>,
@@ -2018,6 +2022,12 @@ impl WcordApp {
                             if open.nick.text.is_empty() {
                                 if let Some(nick) = profile.guild_member.as_ref().and_then(|m| m.nick.clone()) {
                                     open.nick = TextInput::new(nick);
+                                }
+                            }
+                            // Seed the bio editor on our own profile.
+                            if Some(user_id) == self.state.me.as_ref().map(|me| me.id) && open.bio.text.is_empty() {
+                                if let Some(bio) = profile.user_profile.as_ref().and_then(|p| p.bio.clone()) {
+                                    open.bio = TextInput::new(bio);
                                 }
                             }
                             open.data = Some(*profile);
@@ -3836,6 +3846,8 @@ impl WcordApp {
             note_focus: false,
             nick: TextInput::new(nick),
             nick_focus: false,
+            bio: TextInput::default(),
+            bio_focus: false,
         });
         self.profile_scroll = 0.0;
         self.request(Pending::Profile { user_id }, RestRequest::FetchUserProfile { user_id });
@@ -4232,6 +4244,23 @@ impl WcordApp {
     }
 
     /// Persist the profile popout's note field for the viewed user.
+    /// Save our own bio from the profile popout editor.
+    pub fn save_own_bio(&mut self) {
+        let Some(view) = &self.profile else { return };
+        let bio = view.bio.text.clone();
+        self.request(Pending::Profile { user_id: view.user_id }, RestRequest::EditOwnBio { bio: bio.clone() });
+        if let Some(view) = &mut self.profile {
+            view.bio_focus = false;
+            if let Some(data) = &mut view.data {
+                if let Some(profile) = &mut data.user_profile {
+                    profile.bio = if bio.is_empty() { None } else { Some(bio.clone()) };
+                }
+            }
+        }
+        self.toast_text("profile updated");
+        self.dirty = true;
+    }
+
     pub fn save_profile_note(&mut self) {
         let Some(view) = &self.profile else { return };
         let user_id = view.user_id;

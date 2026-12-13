@@ -855,6 +855,59 @@ impl WcordApp {
             return;
         }
 
+        // Own-profile bio field has its own key routing while focused.
+        if self.screen == Screen::Main && self.profile.as_ref().map(|p| p.bio_focus).unwrap_or(false) {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    if let Some(view) = &mut self.profile {
+                        view.bio_focus = false;
+                    }
+                }
+                Key::Named(NamedKey::Enter) => self.save_own_bio(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(view) = &mut self.profile {
+                        view.bio.backspace();
+                    }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(view) = &mut self.profile {
+                        view.bio.delete();
+                    }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(view) = &mut self.profile {
+                        view.bio.left();
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(view) = &mut self.profile {
+                        view.bio.right();
+                    }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some(view) = &mut self.profile {
+                        view.bio.home();
+                    }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some(view) = &mut self.profile {
+                        view.bio.end();
+                    }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some(view) = &mut self.profile {
+                                view.bio.insert(text);
+                            }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         // Forum post title field has its own key routing while focused.
         if self.screen == Screen::Main && self.forum_create && self.forum_title_focus {
             match &key.logical_key {
@@ -1284,6 +1337,13 @@ impl WcordApp {
         {
             if let Some(view) = &mut self.profile {
                 view.nick_focus = false;
+            }
+        }
+        if self.profile.as_ref().map(|p| p.bio_focus).unwrap_or(false)
+            && !self.hit.profile_bio_field.contains(position)
+        {
+            if let Some(view) = &mut self.profile {
+                view.bio_focus = false;
             }
         }
         // Group DM rename modal captures clicks while open.
@@ -2049,10 +2109,20 @@ impl WcordApp {
             self.composer_focused = false;
             return;
         }
+        if self.hit.profile_bio_field.w > 0.0 && self.hit.profile_bio_field.contains(position) {
+            if let Some(view) = &mut self.profile {
+                view.bio_focus = true;
+                view.note_focus = false;
+                view.nick_focus = false;
+            }
+            self.composer_focused = false;
+            return;
+        }
         if self.hit.profile_note_field.w > 0.0 && self.hit.profile_note_field.contains(position) {
             if let Some(view) = &mut self.profile {
                 view.note_focus = true;
                 view.nick_focus = false;
+                view.bio_focus = false;
             }
             self.composer_focused = false;
             return;
@@ -3613,6 +3683,27 @@ mod tests {
         app.run_context_action(ContextAction::MarkAllDmsRead);
         assert_eq!(app.state.unread(30), 0);
         assert!(app.pending.values().any(|p| matches!(p, Pending::Ack)));
+    }
+
+    #[test]
+    fn own_bio_editor_saves_via_rest() {
+        use crate::app::Pending;
+
+        let mut app = chat_app();
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "9", "username": "me"}),
+        )
+        .unwrap());
+        app.open_profile(9);
+        if let Some(view) = &mut app.profile {
+            view.bio.insert("fan of myself");
+        }
+        app.save_own_bio();
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Profile { user_id: 9 })),
+            "bio save queued"
+        );
+        assert!(!app.profile.as_ref().unwrap().bio_focus, "editor unfocuses after save");
     }
 
     #[test]

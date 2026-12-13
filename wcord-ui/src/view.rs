@@ -6043,6 +6043,34 @@ impl WcordApp {
             self.hit.profile_note_field = field;
             y += 40.0;
         }
+        } else {
+            // Own profile: editable bio instead of the private note.
+            paint.text_top(area.x + 16.0, y, "BIO", 10.0, self.theme.text_muted, true);
+            y += 16.0;
+            let field = Rect::new(area.x + 16.0, y, area.w - 32.0, 32.0);
+            paint.rounded(
+                field,
+                6.0,
+                if view.bio_focus {
+                    self.theme.background_input
+                } else {
+                    with_alpha(self.theme.background_input, 0.7)
+                },
+            );
+            let shown = display_text(&view.bio.text);
+            if shown.is_empty() {
+                let hint = if view.bio_focus { "Type a bio, Enter saves" } else { "Click to add a bio" };
+                paint.text_top(field.x + 10.0, field.y + 9.0, hint, 12.0, self.theme.text_muted, false);
+            } else {
+                paint.text_clipped(field.x + 10.0, field.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+                if view.bio_focus {
+                    let before: String = shown.chars().take(view.bio.cursor).collect();
+                    let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+                    paint.rounded(Rect::new(cx, field.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+                }
+            }
+            self.hit.profile_bio_field = field;
+            y += 40.0;
         }
 
         let message = Rect::new(area.x + 16.0, (area.bottom() - 46.0).max(y + 6.0), area.w - 32.0, 32.0);
