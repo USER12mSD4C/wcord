@@ -972,6 +972,74 @@ pub struct SelectOption {
     pub default: bool,
 }
 
+/// A bot modal dialog delivered to this client (INTERACTION_MODAL_CREATE,
+/// or an INTERACTION_CREATE whose data carries title + components).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModalOpen {
+    #[serde(default, with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, with = "snowflake")]
+    pub application_id: Snowflake,
+    #[serde(default, with = "snowflake")]
+    pub channel_id: Snowflake,
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(default)]
+    pub data: ModalOpenData,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModalOpenData {
+    #[serde(default)]
+    pub custom_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub components: Vec<ModalRow>,
+}
+
+/// One modal row: an action row (type 1), a label (type 18, its single
+/// field in `component`), or a text display (type 10, `content`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModalRow {
+    #[serde(rename = "type", default)]
+    pub raw_type: u32,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub components: Vec<ModalField>,
+    #[serde(default)]
+    pub component: Option<Box<ModalField>>,
+}
+
+/// One modal input field. Type 4 is a text input; other types (selects,
+/// file upload) are echoed back with their defaults until supported.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModalField {
+    #[serde(rename = "type", default)]
+    pub raw_type: u32,
+    #[serde(default)]
+    pub custom_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub style: u32,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub min_length: Option<u32>,
+    #[serde(default)]
+    pub max_length: Option<u32>,
+    #[serde(default)]
+    pub values: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SelectDefaultValue {
     #[serde(default, with = "snowflake::option")]

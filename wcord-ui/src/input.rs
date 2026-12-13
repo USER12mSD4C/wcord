@@ -353,6 +353,57 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
+        // Bot modal dialog captures keys while open.
+        if self.modal.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.modal = None,
+                Key::Named(NamedKey::Tab) => self.modal_cycle_focus(1),
+                Key::Named(NamedKey::Enter) => {
+                    let paragraph = self
+                        .modal
+                        .as_ref()
+                        .and_then(|modal| modal.fields.get(modal.focus))
+                        .map(|field| field.style == 2)
+                        .unwrap_or(false);
+                    if paragraph {
+                        if let Some(input) = self.modal_focused_input() {
+                            input.insert("\n");
+                        }
+                    } else {
+                        self.submit_modal();
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(input) = self.modal_focused_input() { input.backspace(); }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(input) = self.modal_focused_input() { input.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(input) = self.modal_focused_input() { input.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(input) = self.modal_focused_input() { input.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some(input) = self.modal_focused_input() { input.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some(input) = self.modal_focused_input() { input.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some(input) = self.modal_focused_input() {
+                                input.insert(text);
+                            }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if self.rename_dm.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.rename_dm = None,
@@ -1465,6 +1516,26 @@ impl WcordApp {
             if let Some(view) = &mut self.profile {
                 view.bio_focus = false;
             }
+        }
+        // Bot modal dialog captures clicks while open.
+        if self.modal.is_some() {
+            if self.hit.modal_submit.contains(position) {
+                self.submit_modal();
+            } else if self.hit.modal_cancel.contains(position) {
+                self.modal = None;
+                self.dirty = true;
+            } else if let Some((index, _)) =
+                self.hit.modal_fields.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                if let Some(modal) = &mut self.modal {
+                    modal.focus = index;
+                }
+                self.dirty = true;
+            } else if !self.hit.modal_panel.contains(position) {
+                self.modal = None;
+                self.dirty = true;
+            }
+            return;
         }
         // Group DM rename modal captures clicks while open.
         if self.rename_dm.is_some() {
@@ -6552,5 +6623,53 @@ mod tests {
         app.viewer_zoom_step(1);
         app.viewer_reset_zoom();
         assert_eq!(app.viewer.as_ref().unwrap().zoom, None);
+    }
+
+    #[test]
+    fn bot_modal_opens_fills_and_submits() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::ModalOpen;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let open: ModalOpen = serde_json::from_value(serde_json::json!({
+            "id": "900", "application_id": "9", "channel_id": "11", "guild_id": "10",
+            "data": {
+                "custom_id": "survey",
+                "title": "Quick survey",
+                "components": [
+                    {"type": 10, "content": "Tell us things."},
+                    {"type": 1, "components": [
+                        {"type": 4, "custom_id": "name", "label": "Your name", "style": 1, "required": true}
+                    ]},
+                    {"type": 18, "label": "Why", "component":
+                        {"type": 4, "custom_id": "why", "style": 2, "required": false, "value": "because"}}
+                ]
+            }
+        }))
+        .unwrap();
+        app.open_modal(open.clone());
+        // A duplicate delivery of the same interaction is ignored.
+        app.open_modal(open);
+        let modal = app.modal.as_ref().expect("modal open");
+        assert_eq!(modal.title, "Quick survey");
+        assert_eq!(modal.fields.len(), 2);
+        assert_eq!(modal.focus, 0);
+        assert!(matches!(modal.items.first(), Some(crate::app::ModalItem::Text(_))));
+
+        // Required field blocks submission while empty.
+        app.submit_modal();
+        assert!(app.modal.is_some(), "validation keeps the modal open");
+        assert!(app.toast.is_some());
+
+        app.modal_focused_input().unwrap().insert("Ada");
+        app.modal_cycle_focus(1);
+        assert_eq!(app.modal.as_ref().unwrap().focus, 1);
+        app.submit_modal();
+        assert!(app.modal.is_none(), "valid submit closes the modal");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Component)),
+            "type-5 submit queued"
+        );
     }
 }

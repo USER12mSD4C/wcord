@@ -908,6 +908,7 @@ impl ClientState {
             | GatewayEvent::StreamUpdate(_)
             | GatewayEvent::StreamServerUpdate { .. }
             | GatewayEvent::AutocompleteResult { .. }
+            | GatewayEvent::ModalOpen(_)
             | GatewayEvent::StreamDelete { .. } => {}
             GatewayEvent::VoiceState(voice) => {
                 if let Some(guild_id) = voice.guild_id {

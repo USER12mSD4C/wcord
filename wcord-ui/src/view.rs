@@ -1191,6 +1191,7 @@ impl WcordApp {
         self.draw_update_banner(&mut paint, screen);
         self.draw_emoji_picker(&mut paint, screen);
         self.draw_soundboard_picker(&mut paint, screen);
+        self.draw_modal(&mut paint, screen);
         self.draw_rename_dm(&mut paint, screen);
         self.draw_folder_rename(&mut paint, screen);
         self.draw_forward_picker(&mut paint, screen);
@@ -1276,6 +1277,116 @@ impl WcordApp {
     /// Emoji grid for reactions or composer inserts.
     /// Soundboard picker anchored at the stage sound button.
     /// Forward-message destination picker modal.
+    /// Bot modal dialog: title, static texts and labelled inputs.
+    fn draw_modal(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some(modal) = self.modal.clone() else { return };
+        use crate::app::{ModalItem};
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
+        let w = 460.0f32.min(screen.w - 32.0);
+        let inner_w = w - 32.0;
+        let mut content_h = 0.0f32;
+        for item in &modal.items {
+            match item {
+                ModalItem::Text(text) => {
+                    content_h += wrap_text(text, inner_w, 12.0, false).len() as f32 * 16.0 + 8.0;
+                }
+                ModalItem::Field(index) => {
+                    let field = &modal.fields[*index];
+                    content_h += 20.0 + if field.style == 2 { 76.0 } else { 36.0 } + 12.0;
+                }
+            }
+        }
+        if content_h == 0.0 {
+            content_h = 20.0;
+        }
+        let h = (52.0 + content_h + 44.0).min(screen.h - 32.0);
+        let panel = Rect::new(
+            (screen.w - w) / 2.0,
+            ((screen.h - h) / 2.0).max(16.0),
+            w,
+            h,
+        );
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.modal_panel = panel;
+        self.hit.modal_fields.clear();
+        paint.text_top(panel.x + 16.0, panel.y + 14.0, &modal.title, 16.0, self.theme.text_bright, true);
+        let old_clip = paint.clip;
+        paint.clip = Some(panel.inset(4.0));
+        let mut y = panel.y + 46.0;
+        for item in &modal.items {
+            match item {
+                ModalItem::Text(text) => {
+                    for line in wrap_text(text, inner_w, 12.0, false) {
+                        if y + 16.0 > panel.bottom() - 44.0 { break; }
+                        paint.text_top(panel.x + 16.0, y, &line, 12.0, self.theme.text_muted, false);
+                        y += 16.0;
+                    }
+                    y += 8.0;
+                }
+                ModalItem::Field(index) => {
+                    let field = &modal.fields[*index];
+                    if y + 56.0 > panel.bottom() - 40.0 {
+                        break;
+                    }
+                    let label_w = text_width(&field.label, 13.0, true);
+                    paint.text_top(panel.x + 16.0, y, &field.label, 13.0, self.theme.text_normal, true);
+                    if field.required {
+                        paint.text_top(panel.x + 16.0 + label_w + 2.0, y, "*", 13.0, self.theme.accent, true);
+                    }
+                    y += 20.0;
+                    let field_h = if field.style == 2 { 76.0 } else { 36.0 };
+                    let rect = Rect::new(panel.x + 16.0, y, inner_w, field_h);
+                    if field.supported {
+                        let focused = modal.focus == *index;
+                        paint.rounded(rect, 6.0, self.theme.background_input);
+                        paint.bordered(
+                            rect,
+                            6.0,
+                            [0.0; 4],
+                            1.0,
+                            if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.9) },
+                        );
+                        let shown = display_text(&field.input.text);
+                        if shown.is_empty() {
+                            paint.text_top(rect.x + 10.0, rect.y + 9.0, &field.placeholder, 12.0, self.theme.text_muted, false);
+                        } else if field.style == 2 {
+                            for (line_no, line) in wrap_text(&shown, rect.w - 20.0, 12.0, false).iter().take(4).enumerate() {
+                                paint.text_top(rect.x + 10.0, rect.y + 8.0 + line_no as f32 * 16.0, line, 12.0, self.theme.text_normal, false);
+                            }
+                        } else {
+                            paint.text_clipped(rect.x + 10.0, rect.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, rect.w - 20.0);
+                            if focused {
+                                let before: String = shown.chars().take(field.input.cursor).collect();
+                                let cx = rect.x + 10.0 + text_width(&before, 12.0, false).min(rect.w - 14.0);
+                                paint.rounded(Rect::new(cx, rect.y + 9.0, 2.0, 18.0), 1.0, self.theme.accent);
+                            }
+                        }
+                        self.hit.modal_fields.push((*index, rect));
+                    } else {
+                        paint.rounded(rect, 6.0, self.theme.background_input);
+                        let note = if field.default_value.is_empty() {
+                            "(unsupported field)".to_string()
+                        } else {
+                            field.default_value.clone()
+                        };
+                        paint.text_clipped(rect.x + 10.0, rect.y + 9.0, &note, 12.0, self.theme.text_muted, false, rect.w - 20.0);
+                    }
+                    y += field_h + 12.0;
+                }
+            }
+        }
+        paint.clip = old_clip;
+        let submit = Rect::new(panel.right() - 204.0, panel.bottom() - 48.0, 90.0, 32.0);
+        paint.rounded(submit, 6.0, if hovered(self.mouse, submit) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+        paint.centered_text(submit.x + submit.w / 2.0, submit.y + 9.0, "Submit", 12.0, [1.0; 4], true);
+        self.hit.modal_submit = submit;
+        let cancel = Rect::new(submit.right() + 8.0, submit.y, 90.0, 32.0);
+        paint.rounded(cancel, 6.0, if hovered(self.mouse, cancel) { self.theme.background_hover } else { self.theme.background_selected });
+        paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 9.0, "Cancel", 12.0, self.theme.text_normal, false);
+        self.hit.modal_cancel = cancel;
+    }
+
     fn draw_forward_picker(&mut self, paint: &mut Paint, screen: Rect) {
         let Some((src_channel, src_message, input)) = self.forward_picker.clone() else { return };
         paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);

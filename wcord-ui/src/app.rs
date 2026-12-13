@@ -306,6 +306,50 @@ pub struct ViewerImage {
     pub view_h: f32,
 }
 
+/// One bot modal dialog awaiting input.
+#[derive(Debug, Clone)]
+pub struct ModalForm {
+    pub interaction_id: Snowflake,
+    pub application_id: Snowflake,
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub custom_id: String,
+    pub title: String,
+    /// Display order: static texts and fields interleaved.
+    pub items: Vec<ModalItem>,
+    pub fields: Vec<ModalFieldState>,
+    /// Focused field index (into `fields`).
+    pub focus: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModalItem {
+    Text(String),
+    Field(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct ModalFieldState {
+    pub custom_id: String,
+    pub label: String,
+    /// Original component type (4 = text input; others echoed back).
+    pub raw_type: u32,
+    /// Text input style: 1 short, 2 paragraph.
+    pub style: u32,
+    pub required: bool,
+    pub placeholder: String,
+    pub input: TextInput,
+    pub min_length: Option<u32>,
+    pub max_length: Option<u32>,
+    /// Grouping of the original row, for faithful submit reconstruction.
+    pub row_group: usize,
+    pub row_is_label: bool,
+    pub row_label: String,
+    /// Non-text components submit this prefilled value instead.
+    pub default_value: String,
+    pub supported: bool,
+}
+
 /// User profile shown in the right-hand panel.
 #[derive(Debug, Clone, Default)]
 pub struct ProfileView {
@@ -707,6 +751,11 @@ pub struct Hitboxes {
     pub soundboard_rows: Vec<(Snowflake, Rect)>,
     /// Group DM rename modal controls.
     pub rename_panel: Rect,
+    /// Bot modal dialog hitboxes.
+    pub modal_panel: Rect,
+    pub modal_submit: Rect,
+    pub modal_cancel: Rect,
+    pub modal_fields: Vec<(usize, Rect)>,
     /// Forward picker modal controls.
     pub forward_panel: Rect,
     pub forward_input: Rect,
@@ -856,6 +905,8 @@ pub struct WcordApp {
     pub attachments: Vec<std::path::PathBuf>,
     pub drag_hover: bool,
     pub viewer: Option<ViewerImage>,
+    /// Bot modal dialog currently open, if any.
+    pub modal: Option<ModalForm>,
     pub emoji_picker: Option<EmojiPicker>,
     pub sticker_picker: Option<StickerPicker>,
     pub soundboard_picker: Option<SoundboardPicker>,
@@ -1156,6 +1207,7 @@ impl WcordApp {
             attachments: Vec::new(),
             drag_hover: false,
             viewer: None,
+            modal: None,
             emoji_picker: None,
             sticker_picker: None,
             soundboard_picker: None,
@@ -2094,6 +2146,9 @@ impl WcordApp {
                 }
                 self.request(Pending::Relationships, RestRequest::FetchRelationships);
                 self.maybe_autojoin_voice();
+            }
+            GatewayEvent::ModalOpen(open) => {
+                self.open_modal((**open).clone());
             }
             GatewayEvent::AutocompleteResult { nonce, choices } => {
                 // Only the newest request's answer is wanted; stale
@@ -3521,6 +3576,219 @@ impl WcordApp {
         viewer.pan = (
             (viewer.pan.0 + delta.x).clamp(-max_x, max_x),
             (viewer.pan.1 + delta.y).clamp(-max_y, max_y),
+        );
+        self.dirty = true;
+    }
+
+    /// Open a bot modal dialog (deduped by interaction id; text-display
+    /// rows become static lines, label rows keep their wrapper).
+    pub fn open_modal(&mut self, open: ModalOpen) {
+        if self
+            .modal
+            .as_ref()
+            .map(|modal| modal.interaction_id == open.id)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let mut fields: Vec<ModalFieldState> = Vec::new();
+        let mut items: Vec<ModalItem> = Vec::new();
+        let mut push_field = |field: &ModalField, row_group: usize, row_is_label: bool, row_label: String, fields: &mut Vec<ModalFieldState>, items: &mut Vec<ModalItem>| {
+            let label = field
+                .label
+                .clone()
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| {
+                    if row_label.is_empty() {
+                        field.custom_id.clone()
+                    } else {
+                        row_label.clone()
+                    }
+                });
+            let default_value = field
+                .value
+                .clone()
+                .or_else(|| field.values.first().map(|value| match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }))
+                .unwrap_or_default();
+            let index = fields.len();
+            fields.push(ModalFieldState {
+                custom_id: field.custom_id.clone(),
+                label,
+                raw_type: field.raw_type,
+                style: field.style,
+                required: field.required,
+                placeholder: field.placeholder.clone().unwrap_or_default(),
+                input: TextInput::new(field.value.clone().unwrap_or_default()),
+                min_length: field.min_length,
+                max_length: field.max_length,
+                row_group,
+                row_is_label,
+                row_label,
+                supported: field.raw_type == 4,
+                default_value,
+            });
+            items.push(ModalItem::Field(index));
+        };
+        for (row_index, row) in open.data.components.iter().enumerate() {
+            match row.raw_type {
+                10 => {
+                    if let Some(content) = &row.content {
+                        if !content.trim().is_empty() {
+                            items.push(ModalItem::Text(content.clone()));
+                        }
+                    }
+                }
+                18 => {
+                    if let Some(field) = &row.component {
+                        push_field(field, row_index, true, row.label.clone().unwrap_or_default(), &mut fields, &mut items);
+                    }
+                }
+                _ => {
+                    for field in &row.components {
+                        push_field(field, row_index, false, String::new(), &mut fields, &mut items);
+                    }
+                }
+            }
+        }
+        if fields.is_empty() && items.is_empty() {
+            log::warn!("modal {} had no usable components; ignoring", open.id);
+            return;
+        }
+        let focus = fields.iter().position(|field| field.supported).unwrap_or(0);
+        self.modal = Some(ModalForm {
+            interaction_id: open.id,
+            application_id: open.application_id,
+            channel_id: open.channel_id,
+            guild_id: open.guild_id,
+            custom_id: open.data.custom_id,
+            title: open.data.title,
+            items,
+            fields,
+            focus,
+        });
+        self.dirty = true;
+    }
+
+    /// Focused modal field's text input, if any.
+    pub fn modal_focused_input(&mut self) -> Option<&mut TextInput> {
+        let modal = self.modal.as_mut()?;
+        let index = modal.focus;
+        modal.fields.get_mut(index).filter(|field| field.supported).map(|field| &mut field.input)
+    }
+
+    /// Cycle modal focus across supported fields.
+    pub fn modal_cycle_focus(&mut self, delta: isize) {
+        let Some(modal) = &mut self.modal else { return };
+        let supported: Vec<usize> = modal
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.supported)
+            .map(|(index, _)| index)
+            .collect();
+        if supported.is_empty() {
+            return;
+        }
+        let current = supported.iter().position(|index| *index == modal.focus).unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(supported.len() as isize) as usize;
+        modal.focus = supported[next];
+        self.dirty = true;
+    }
+
+    /// Validate and submit the open modal (type-5 interaction), closing
+    /// it on success. Validation failures keep it open with a toast.
+    pub fn submit_modal(&mut self) {
+        let Some(modal) = &self.modal else { return };
+        for field in &modal.fields {
+            if !field.supported {
+                continue;
+            }
+            let value = &field.input.text;
+            let len = value.chars().count() as u32;
+            if field.required && value.trim().is_empty() {
+                self.toast_text(format!("{} is required", field.label));
+                return;
+            }
+            if let Some(min) = field.min_length {
+                if len < min && !(value.is_empty() && !field.required) {
+                    self.toast_text(format!("{} needs at least {min} characters", field.label));
+                    return;
+                }
+            }
+            if let Some(max) = field.max_length {
+                if len > max {
+                    self.toast_text(format!("{} allows at most {max} characters", field.label));
+                    return;
+                }
+            }
+        }
+        if self.state.gateway_session_id.is_empty() {
+            self.toast_text("not connected yet - cannot submit the form");
+            return;
+        }
+        // Rebuild the original rows: action rows group their fields,
+        // label rows wrap theirs.
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        let mut current_group: Option<usize> = None;
+        for field in &modal.fields {
+            let value = if field.supported {
+                field.input.text.clone()
+            } else {
+                field.default_value.clone()
+            };
+            let field_json = serde_json::json!({
+                "type": field.raw_type,
+                "custom_id": field.custom_id,
+                "value": value,
+            });
+            if current_group != Some(field.row_group) {
+                current_group = Some(field.row_group);
+                if field.row_is_label {
+                    rows.push(serde_json::json!({
+                        "type": 18,
+                        "label": field.row_label,
+                        "component": field_json,
+                    }));
+                } else {
+                    rows.push(serde_json::json!({
+                        "type": 1,
+                        "components": [field_json],
+                    }));
+                }
+            } else if field.row_is_label {
+                // A label row holds exactly one component; extra fields in
+                // the same group fall back to an action row.
+                rows.push(serde_json::json!({
+                    "type": 1,
+                    "components": [field_json],
+                }));
+                current_group = None;
+            } else if let Some(last) = rows.last_mut() {
+                if let Some(components) = last.get_mut("components").and_then(|v| v.as_array_mut()) {
+                    components.push(field_json);
+                }
+            }
+        }
+        let modal = self.modal.take().expect("checked above");
+        let nonce = make_nonce(self.next_request_id);
+        self.next_request_id += 1;
+        let payload = wcord_core::discord::rest::modal_submit_body(
+            modal.channel_id,
+            modal.guild_id,
+            &nonce,
+            &self.state.gateway_session_id.clone(),
+            modal.application_id,
+            modal.interaction_id,
+            &modal.custom_id,
+            serde_json::Value::Array(rows),
+        );
+        log::debug!("submit modal {}: {}", modal.custom_id, payload);
+        self.request(
+            Pending::Component,
+            RestRequest::RunApplicationCommand { payload, files: Vec::new() },
         );
         self.dirty = true;
     }

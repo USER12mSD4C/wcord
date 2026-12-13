@@ -860,6 +860,38 @@ pub fn component_interaction_body(
     body
 }
 
+/// Build the `POST /interactions` body that submits a modal dialog
+/// (`type` 5): `data.id` is the interaction that opened the modal and
+/// `components` carries the entered values in their original rows.
+#[allow(clippy::too_many_arguments)]
+pub fn modal_submit_body(
+    channel_id: Snowflake,
+    guild_id: Option<Snowflake>,
+    nonce: &str,
+    session_id: &str,
+    application_id: Snowflake,
+    interaction_id: Snowflake,
+    custom_id: &str,
+    components: Value,
+) -> Value {
+    let mut body = json!({
+        "type": 5,
+        "nonce": nonce,
+        "application_id": application_id.to_string(),
+        "channel_id": channel_id.to_string(),
+        "session_id": session_id,
+        "data": {
+            "id": interaction_id.to_string(),
+            "custom_id": custom_id,
+            "components": components,
+        },
+    });
+    if let Some(guild_id) = guild_id {
+        body["guild_id"] = json!(guild_id.to_string());
+    }
+    body
+}
+
 fn make_boundary() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1462,6 +1494,29 @@ mod tests {
             threads[0].thread_metadata.as_ref().and_then(|m| m.archive_timestamp.as_deref()),
             Some("2026-01-02T03:04:05+00:00")
         );
+    }
+
+    #[test]
+    fn modal_submit_body_matches_the_client_shape() {
+        let body = modal_submit_body(
+            2,
+            Some(1),
+            "5",
+            "sess",
+            9,
+            900,
+            "survey",
+            json!([{"type": 1, "components": [{"type": 4, "custom_id": "name", "value": "Ada"}]}]),
+        );
+        assert_eq!(body["type"], 5);
+        assert_eq!(body["nonce"], "5");
+        assert_eq!(body["application_id"], "9");
+        assert_eq!(body["guild_id"], "1");
+        assert_eq!(body["channel_id"], "2");
+        assert_eq!(body["session_id"], "sess");
+        assert_eq!(body["data"]["id"], "900");
+        assert_eq!(body["data"]["custom_id"], "survey");
+        assert_eq!(body["data"]["components"][0]["components"][0]["value"], "Ada");
     }
 
     #[test]

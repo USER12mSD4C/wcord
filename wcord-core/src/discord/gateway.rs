@@ -110,6 +110,8 @@ pub enum GatewayEvent {
     /// Answer to one of our type-4 autocomplete interactions, correlated
     /// by the nonce we sent with it.
     AutocompleteResult { nonce: Option<String>, choices: Vec<CommandOptionChoice> },
+    /// A bot opened a modal dialog in response to our interaction.
+    ModalOpen(Box<ModalOpen>),
     PresenceUpdate { guild_id: Option<Snowflake>, presence: Presence },
     SoundboardSoundsUpdate { guild_id: Snowflake, sounds: Vec<SoundboardSound> },
     GuildRoleCreate { guild_id: Snowflake, role: Role },
@@ -833,6 +835,27 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
             }
             return;
         }
+        "INTERACTION_MODAL_CREATE" | "INTERACTION_CREATE" => {
+            // User clients receive modal opens as INTERACTION_MODAL_CREATE;
+            // some builds surface them as INTERACTION_CREATE carrying
+            // title+components. Accept both (the app dedupes by id).
+            if name == "INTERACTION_CREATE" {
+                let has_modal_data = d
+                    .get("data")
+                    .map(|data| {
+                        data.get("custom_id").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                            && data.get("components").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !has_modal_data {
+                    return;
+                }
+            }
+            if let Ok(modal) = serde_json::from_value::<ModalOpen>(d.clone()) {
+                emit(GatewayEvent::ModalOpen(Box::new(modal)));
+            }
+            return;
+        }
         "APPLICATION_COMMAND_AUTOCOMPLETE_RESULT" => {
             let choices = d
                 .get("choices")
@@ -1061,6 +1084,41 @@ mod tests {
             "thread list sync surfaces as channel creates: {:?}",
             events[0]
         );
+    }
+
+    #[test]
+    fn modal_create_events_surface_as_modal_open() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        let payload = json!({
+            "id": "900", "application_id": "9", "type": 9,
+            "channel_id": "2", "guild_id": "1",
+            "data": {
+                "custom_id": "survey",
+                "title": "Quick survey",
+                "components": [
+                    {"type": 1, "components": [
+                        {"type": 4, "custom_id": "name", "label": "Your name", "style": 1, "required": true, "placeholder": "Ada"}
+                    ]},
+                    {"type": 18, "label": "Favorite color", "component":
+                        {"type": 4, "custom_id": "color", "style": 2, "required": false, "value": "blue"}}
+                ]
+            }
+        });
+        dispatch("INTERACTION_MODAL_CREATE", payload.clone(), &emit);
+        dispatch("INTERACTION_CREATE", payload, &emit);
+        // A plain interaction-create without modal data is ignored.
+        dispatch("INTERACTION_CREATE", json!({"id": "901", "type": 3, "data": {"custom_id": "x"}}), &emit);
+        let events = events.into_inner();
+        assert_eq!(events.len(), 2, "both modal spellings surface, plain create ignored");
+        let GatewayEvent::ModalOpen(modal) = &events[0] else { panic!("expected modal open") };
+        assert_eq!(modal.id, 900);
+        assert_eq!(modal.application_id, 9);
+        assert_eq!(modal.data.title, "Quick survey");
+        assert_eq!(modal.data.components.len(), 2);
+        assert_eq!(modal.data.components[0].components[0].custom_id, "name");
+        assert_eq!(modal.data.components[1].component.as_ref().unwrap().value.as_deref(), Some("blue"));
     }
 
     #[test]
