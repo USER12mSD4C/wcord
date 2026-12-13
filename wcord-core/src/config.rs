@@ -126,6 +126,9 @@ pub struct Config {
     /// Composer drafts per channel, restored after a restart.
     #[serde(default)]
     pub drafts: Vec<DraftRecord>,
+    /// Last window inner size in physical pixels, restored on startup.
+    #[serde(default)]
+    pub window_size: Option<(u32, u32)>,
     /// Test-only config file location. Never serialized; production code
     /// leaves this `None`. Without it, tests calling `save_config` would
     /// clobber the user's real `~/.config/wcord/config.json`.
@@ -179,6 +182,7 @@ impl Default for Config {
             last_channels: Vec::new(),
             last_guild: None,
             drafts: Vec::new(),
+            window_size: None,
             path_override: None,
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),
@@ -371,6 +375,9 @@ mod tests {
         let raw = serde_json::to_string(&parsed).unwrap();
         let reparsed: Config = serde_json::from_str(&raw).unwrap();
         assert_eq!(reparsed.last_channels, parsed.last_channels);
+        let sized: Config = serde_json::from_str(r#"{"window_size":[1440,900]}"#).unwrap();
+        assert_eq!(sized.window_size, Some((1440, 900)));
+        assert_eq!(Config::default().window_size, None);
     }
 
     #[test]

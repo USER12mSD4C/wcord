@@ -707,6 +707,8 @@ pub struct WcordApp {
     pub update_dismissed: bool,
     /// The running check was triggered manually (toast its result).
     pub update_manual: bool,
+    /// Last time the window size was persisted (resize save throttle).
+    pub last_window_save: Option<Instant>,
 
     pub active_guild: Option<Snowflake>,
     pub active_channel: Option<Snowflake>,
@@ -965,6 +967,7 @@ impl WcordApp {
             update_status: String::new(),
             update_dismissed: false,
             update_manual: false,
+            last_window_save: None,
             active_guild: None,
             active_channel: None,
             last_channel,

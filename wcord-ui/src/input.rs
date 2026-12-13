@@ -24,6 +24,18 @@ impl WcordApp {
                     if size.width > 0 && size.height > 0 {
                         let _ = backend.resize(size.width, size.height);
                         self.dirty = true;
+                        // Persist the window size (throttled: resizes fire
+                        // in bursts while dragging a corner).
+                        let now = std::time::Instant::now();
+                        let due = self
+                            .last_window_save
+                            .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(2))
+                            .unwrap_or(true);
+                        if due && self.config.window_size != Some((size.width, size.height)) {
+                            self.config.window_size = Some((size.width, size.height));
+                            self.last_window_save = Some(now);
+                            self.save_config();
+                        }
                     }
                 }
                 WindowEvent::ScaleFactorChanged { .. } => {
