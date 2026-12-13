@@ -2424,6 +2424,9 @@ impl WcordApp {
         if !self.try_draw_avatar_image(paint, inner, icon_url, inner.w / 2.0) {
             paint.centered_text(rect.x + size / 2.0, rect.y + size * 0.35, &initials, (size * 0.32).min(16.0), [1.0; 4], false);
         }
+        if self.is_guild_muted(guild_id) {
+            paint.circle(Vec2::new(rect.x + size / 2.0, rect.y + size / 2.0), size / 2.0, [0.0, 0.0, 0.0, 0.35]);
+        }
         if selected {
             paint.rounded(Rect::new(rail.x, rect.y + 12.0, 4.0, 24.0), 2.0, self.theme.text_bright);
         } else if unread > 0 {
@@ -2492,7 +2495,13 @@ impl WcordApp {
                 paint.rounded(Rect::new(rail.x, dm_rect.y + 12.0, 4.0, 24.0), 2.0, self.theme.text_bright);
             }
             // Total mention badge across all DMs/GCs, like Discord's rail.
-            let dm_mentions: u32 = self.state.dm_channels().iter().map(|id| self.state.mentions(*id)).sum();
+            let dm_mentions: u32 = self
+                .state
+                .dm_channels()
+                .iter()
+                .filter(|id| !self.is_channel_muted(**id))
+                .map(|id| self.state.mentions(*id))
+                .sum();
             if dm_mentions > 0 {
                 let badge = Rect::new(dm_rect.right() - 14.0, dm_rect.y - 2.0, 18.0, 16.0);
                 paint.rounded(badge, 8.0, self.theme.danger);
@@ -2618,11 +2627,17 @@ impl WcordApp {
         paint.clip = old_clip;
     }
 
-    fn guild_unread(&self, guild_id: Snowflake) -> (u32, u32) {
+    pub(crate) fn guild_unread(&self, guild_id: Snowflake) -> (u32, u32) {
+        if self.is_guild_muted(guild_id) {
+            return (0, 0);
+        }
         let Some(guild) = self.state.guilds.get(&guild_id) else { return (0, 0) };
         let mut unread = 0;
         let mut mentions = 0;
         for channel in &guild.channels {
+            if self.config.muted_channels.contains(&channel.id) {
+                continue;
+            }
             unread += self.state.unread(channel.id);
             mentions += self.state.mentions(channel.id);
         }
@@ -2781,7 +2796,10 @@ impl WcordApp {
                                 .map(|c| c.kind == wcord_core::discord::model::CHANNEL_FORUM)
                                 .unwrap_or(false);
                             let in_voice = is_voice && self.voice_channel == Some(id);
-                            let color = if unread > 0 || selected {
+                            let muted = self.is_channel_muted(id);
+                            let color = if muted {
+                                self.theme.text_muted
+                            } else if unread > 0 || selected {
                                 self.theme.text_bright
                             } else {
                                 self.theme.text_muted
@@ -2812,15 +2830,15 @@ impl WcordApp {
                                 &name,
                                 14.0,
                                 color,
-                                unread > 0,
+                                unread > 0 && !muted,
                                 row_width - 60.0 - indent,
                             );
-                            if mentions > 0 {
+                            if mentions > 0 && !muted {
                                 let badge_w = ((mentions.min(99).to_string().len() as f32) * 7.0 + 12.0).max(20.0);
                                 let badge = Rect::new(rect.right() - badge_w - 8.0, y + 7.0, badge_w, 16.0);
                                 paint.rounded(badge, 8.0, self.theme.danger);
                                 paint.centered_text(badge.x + badge.w / 2.0, badge.y + 2.0, &mentions.min(99).to_string(), 10.0, [1.0; 4], false);
-                            } else if unread > 0 {
+                            } else if unread > 0 && !muted {
                                 paint.circle(Vec2::new(rect.right() - 16.0, y + ROW_H / 2.0), 4.0, self.theme.text_bright);
                             }
                             if self.dragging_channel && hovered(mouse, rect) {
@@ -2962,7 +2980,14 @@ impl WcordApp {
                     }
                     let name = self.state.channel_name(id);
                     let unread = self.state.unread(id);
-                    let color = if unread > 0 || selected { self.theme.text_bright } else { self.theme.text_normal };
+                    let muted = self.is_channel_muted(id);
+                    let color = if muted {
+                        self.theme.text_muted
+                    } else if unread > 0 || selected {
+                        self.theme.text_bright
+                    } else {
+                        self.theme.text_normal
+                    };
                     let is_group = self
                         .state
                         .channel(id)
@@ -2999,7 +3024,7 @@ impl WcordApp {
                             paint.circle(dot, 4.5, dot_color(&self.theme, &self.state.status_of(recipient.id)));
                         }
                     }
-                    paint.text_in(Rect::new(rect.x + 46.0, rect.y - 4.0, row_width - 60.0, 24.0), &name, 14.0, color, unread > 0, row_width - 60.0);
+                    paint.text_in(Rect::new(rect.x + 46.0, rect.y - 4.0, row_width - 60.0, 24.0), &name, 14.0, color, unread > 0 && !muted, row_width - 60.0);
                     // Second line: group size, live call, or what the
                     // other person is playing, as in real Discord.
                     let subline: Option<(String, Color)> = if is_group {
@@ -3021,7 +3046,7 @@ impl WcordApp {
                     if let Some((sub, sub_color)) = subline {
                         paint.text_clipped(rect.x + 46.0, rect.y + 20.0 + 11.0 * ASCENT, &sub, 11.0, sub_color, false, row_width - 60.0);
                     }
-                    if unread > 0 && !selected {
+                    if unread > 0 && !selected && !muted {
                         paint.circle(Vec2::new(rect.right() - 14.0, rect.y + 20.0), 4.0, self.theme.text_bright);
                     }
                     if self.dragging_dm && hovered(mouse, rect) {

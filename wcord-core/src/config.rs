@@ -89,6 +89,10 @@ pub struct Config {
     /// Screen-share frame rate (30 or 60).
     #[serde(default = "default_share_fps")]
     pub share_fps: u32,
+    /// Locally muted channels (no notifications or mention badges).
+    pub muted_channels: Vec<u64>,
+    /// Locally muted guilds (every channel inside them).
+    pub muted_guilds: Vec<u64>,
     /// Media playback volume 0.0..=1.0 (videos and voice messages).
     #[serde(default = "default_media_volume")]
     pub media_volume: f32,
@@ -174,6 +178,8 @@ impl Default for Config {
             notifications: true,
             ui_scale: 1.15,
             share_fps: 30,
+            muted_channels: Vec::new(),
+            muted_guilds: Vec::new(),
             media_volume: 1.0,
             update_checks: true,
             last_update_check: 0,

@@ -2609,6 +2609,15 @@ impl WcordApp {
                     ContextAction::MarkChannelRead(channel),
                 ));
             }
+            entries.push(ContextEntry::new(
+                if self.config.muted_channels.contains(&channel) {
+                    "Unmute channel"
+                } else {
+                    "Mute channel"
+                },
+                ContextIcon::Volume,
+                ContextAction::ToggleMuteChannel(channel),
+            ));
             if is_dm {
                 if let Some(recipient) = channel_obj.as_ref().and_then(|c| c.recipients.first()) {
                     entries.push(ContextEntry::new(
@@ -2705,6 +2714,11 @@ impl WcordApp {
                 ContextIcon::MarkRead,
                 ContextAction::MarkGuildRead(guild),
             ));
+            entries.push(ContextEntry::new(
+                if self.is_guild_muted(guild) { "Unmute server" } else { "Mute server" },
+                ContextIcon::Volume,
+                ContextAction::ToggleMuteGuild(guild),
+            ));
             // Folder membership from the menu (dragging is the other way).
             if self.folder_index_of(guild).is_some() {
                 entries.push(
@@ -2800,6 +2814,8 @@ impl WcordApp {
             ContextAction::TimeoutMember(_) => {}
             ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
             ContextAction::MarkGuildRead(guild) => self.mark_guild_read(guild),
+            ContextAction::ToggleMuteChannel(channel) => self.toggle_mute_channel(channel),
+            ContextAction::ToggleMuteGuild(guild) => self.toggle_mute_guild(guild),
             ContextAction::MarkAllDmsRead => self.mark_all_dms_read(),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::RenameGroupDm(channel) => self.begin_rename_dm(channel),
@@ -6365,6 +6381,65 @@ mod tests {
         // Any other click still stops playback (modal behavior kept).
         app.on_click(glam::Vec2::new(10.0, 10.0));
         assert!(app.video.is_none(), "click elsewhere stops the video");
+    }
+
+    #[test]
+    fn muting_channels_and_guilds_suppresses_badges_and_notifications() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Channel, Message, User};
+
+        std::env::set_var("WCORD_NO_NOTIFY", "1");
+        let mut app = chat_app();
+        let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+        app.state.me = Some(me);
+        app.state.users.insert(1, app.state.me.clone().unwrap());
+        // An unread message in #random (channel 14) from someone else.
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "60", "channel_id": "14", "content": "hello",
+            "author": {"id": "2", "username": "bob"},
+            "timestamp": "2026-12-08T15:54:20.123000+00:00"
+        }))
+        .unwrap();
+        app.handle_gateway(GatewayEvent::MessageCreate(Box::new(message.clone())));
+        assert_eq!(app.guild_unread(10), (1, 0), "unread counted before muting");
+
+        // Channel mute: badges drop, toggling again restores.
+        app.toggle_mute_channel(14);
+        assert!(app.is_channel_muted(14));
+        assert_eq!(app.guild_unread(10), (0, 0), "muted channel excluded from guild badges");
+        app.toggle_mute_channel(14);
+        assert!(!app.is_channel_muted(14));
+        assert_eq!(app.guild_unread(10), (1, 0));
+
+        // Guild mute covers every channel inside and zeroes the badge.
+        app.toggle_mute_guild(10);
+        assert!(app.is_guild_muted(10));
+        assert!(app.is_channel_muted(11), "guild mute covers its channels");
+        assert_eq!(app.guild_unread(10), (0, 0));
+        app.toggle_mute_guild(10);
+        assert!(!app.is_channel_muted(11));
+
+        // Notifications: a DM from bob fires once, then stays silent muted.
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        let dm_message = |id: &str| {
+            let message: Message = serde_json::from_value(serde_json::json!({
+                "id": id, "channel_id": "30", "content": "ping",
+                "author": {"id": "2", "username": "bob"},
+                "timestamp": "2026-12-08T15:55:20.123000+00:00"
+            }))
+            .unwrap();
+            GatewayEvent::MessageCreate(Box::new(message))
+        };
+        app.handle_gateway(dm_message("61"));
+        assert!(app.last_notification.is_some(), "DM notification fired");
+        app.last_notification = None;
+        app.toggle_mute_channel(30);
+        app.handle_gateway(dm_message("62"));
+        assert!(app.last_notification.is_none(), "muted DM stays silent");
     }
 
     #[test]

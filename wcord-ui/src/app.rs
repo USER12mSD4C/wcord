@@ -173,6 +173,8 @@ pub enum ContextAction {
     ViewPins { channel: Snowflake },
     MarkChannelRead(Snowflake),
     MarkGuildRead(Snowflake),
+    ToggleMuteChannel(Snowflake),
+    ToggleMuteGuild(Snowflake),
     MarkAllDmsRead,
     CloseDm(Snowflake),
     RenameGroupDm(Snowflake),
@@ -2801,6 +2803,9 @@ impl WcordApp {
         if self.active_channel == Some(message.channel_id) {
             return;
         }
+        if self.is_channel_muted(message.channel_id) {
+            return;
+        }
         let is_dm = self.state.channel(message.channel_id).map(|c| c.is_dm()).unwrap_or(false);
         let mentioned = message
             .mentions
@@ -2828,6 +2833,33 @@ impl WcordApp {
             format!("{}: {content}", message.author.display_name())
         };
         desktop_notify(&title, &body);
+    }
+
+    pub fn is_guild_muted(&self, guild_id: Snowflake) -> bool {
+        self.config.muted_guilds.contains(&guild_id)
+    }
+
+    /// Channel muted directly, or via its guild (DMs only via direct mute).
+    pub fn is_channel_muted(&self, channel_id: Snowflake) -> bool {
+        self.config.muted_channels.contains(&channel_id)
+            || self
+                .state
+                .channel(channel_id)
+                .and_then(|channel| channel.guild_id)
+                .map(|guild_id| self.is_guild_muted(guild_id))
+                .unwrap_or(false)
+    }
+
+    pub fn toggle_mute_channel(&mut self, channel_id: Snowflake) {
+        toggle_id(&mut self.config.muted_channels, channel_id);
+        self.save_config();
+        self.dirty = true;
+    }
+
+    pub fn toggle_mute_guild(&mut self, guild_id: Snowflake) {
+        toggle_id(&mut self.config.muted_guilds, guild_id);
+        self.save_config();
+        self.dirty = true;
     }
 
     pub fn mark_read(&mut self, channel_id: Snowflake, message_id: Snowflake) {        self.state.mark_read(channel_id, Some(message_id));
@@ -7498,6 +7530,15 @@ pub fn invite_code(input: &str) -> String {
 /// fingerprint — sequential, non-numeric — and Discord's anti-spam deleted
 /// messages sent with it. Numeric snowflakes also make server-side nonce
 /// de-duplication work when a send is retried after a 5xx.
+/// Toggle an id's membership in a persisted id list (mute lists).
+fn toggle_id(list: &mut Vec<Snowflake>, id: Snowflake) {
+    if let Some(position) = list.iter().position(|existing| *existing == id) {
+        list.remove(position);
+    } else {
+        list.push(id);
+    }
+}
+
 /// Split slash-command arguments on whitespace, keeping double-quoted
 /// runs together (quotes stripped, `\"` and `\\` escape inside).
 pub fn slash_tokens(args: &str) -> Vec<String> {
