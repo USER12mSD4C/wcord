@@ -609,6 +609,8 @@ pub struct Hitboxes {
     pub profile_close: Rect,
     pub profile_note_field: Rect,
     pub profile_bio_field: Rect,
+    /// "Change avatar" button on our own profile popout.
+    pub profile_avatar_btn: Rect,
     pub profile_nick_field: Rect,
     /// Clickable role pills in the profile popout (role assignment).
     pub profile_role_pills: Vec<(Snowflake, Rect)>,
@@ -4259,6 +4261,42 @@ impl WcordApp {
         }
         self.toast_text("profile updated");
         self.dirty = true;
+    }
+
+    /// Set our own avatar from image bytes (size-guarded, queued as one
+    /// PATCH /users/@me; the returned user updates our cached avatar).
+    pub fn set_own_avatar_from_bytes(&mut self, bytes: &[u8], filename: &str) {
+        if bytes.len() > 8 * 1024 * 1024 {
+            self.toast_text("avatar image is too large (max 8 MB)");
+            return;
+        }
+        let Some(me_id) = self.state.me.as_ref().map(|me| me.id) else { return };
+        let avatar = wcord_core::discord::rest::avatar_data_uri(bytes, filename);
+        self.request(
+            Pending::Profile { user_id: me_id },
+            RestRequest::EditOwnAvatar { avatar },
+        );
+        self.toast_text("avatar updated");
+        self.dirty = true;
+    }
+
+    /// File-picker flow behind the own-profile avatar button.
+    pub fn pick_own_avatar(&mut self) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = std::path::PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                dialog = dialog.set_directory(pictures);
+            }
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("avatar.png").to_string();
+                self.set_own_avatar_from_bytes(&bytes, &name);
+            }
+            Err(error) => self.toast_text(format!("could not read avatar file: {error}")),
+        }
     }
 
     pub fn save_profile_note(&mut self) {

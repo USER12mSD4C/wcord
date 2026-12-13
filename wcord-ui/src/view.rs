@@ -5868,6 +5868,21 @@ impl WcordApp {
             paint.circle(Vec2::new(avatar_rect.x + 32.0, avatar_rect.y + 32.0), 32.0, avatar_color(user.id));
             paint.centered_text(avatar_rect.x + 32.0, avatar_rect.y + 24.0, &user.initials(), 18.0, [1.0; 4], false);
         }
+        // Own profile: pencil button over the avatar's corner.
+        if self.state.me.as_ref().map(|me| me.id) == Some(user.id) {
+            let btn = Rect::new(avatar_rect.right() - 10.0, avatar_rect.bottom() - 10.0, 24.0, 24.0);
+            let center = Vec2::new(btn.x + btn.w / 2.0, btn.y + btn.h / 2.0);
+            let bg = if hovered(self.mouse, btn) {
+                lighten(self.theme.accent, 0.1)
+            } else {
+                self.theme.accent
+            };
+            paint.circle(center, 12.0, bg);
+            paint.circle(center, 12.0, self.theme.background_secondary);
+            paint.rounded(Rect::new(center.x - 11.0, center.y - 11.0, 22.0, 22.0), 11.0, bg);
+            icon(paint, Rect::new(center.x - 7.0, center.y - 7.0, 14.0, 14.0), ICON_EDIT, 11.0, [1.0; 4]);
+            self.hit.profile_avatar_btn = btn;
+        }
         let mut y = avatar_rect.bottom() + 6.0;
         paint.text_top(area.x + 16.0, y, user.display_name(), 18.0, self.theme.text_bright, false);
         y += 24.0;

@@ -2134,6 +2134,10 @@ impl WcordApp {
             }
             return;
         }
+        if self.hit.profile_avatar_btn.w > 0.0 && self.hit.profile_avatar_btn.contains(position) {
+            self.pick_own_avatar();
+            return;
+        }
         if self.hit.profile_close.contains(position) {
             self.profile = None;
             self.dirty = true;
@@ -3704,6 +3708,25 @@ mod tests {
             "bio save queued"
         );
         assert!(!app.profile.as_ref().unwrap().bio_focus, "editor unfocuses after save");
+    }
+
+    #[test]
+    fn own_avatar_from_bytes_queues_patch_and_rejects_oversize() {
+        use crate::app::Pending;
+
+        let mut app = chat_app();
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "9", "username": "me"}),
+        )
+        .unwrap());
+        let before = app.pending.len();
+        app.set_own_avatar_from_bytes(&vec![0u8; 9 * 1024 * 1024], "big.png");
+        assert_eq!(app.pending.len(), before, "oversize avatar is rejected before queueing");
+        app.set_own_avatar_from_bytes(b"tiny-png-bytes", "me.png");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Profile { user_id: 9 })),
+            "avatar patch queued"
+        );
     }
 
     #[test]

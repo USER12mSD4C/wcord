@@ -82,6 +82,8 @@ pub enum RestRequest {
     SetUserNote { user_id: Snowflake, note: String },
     /// Update our own profile bio (own-profile popout editor).
     EditOwnBio { bio: String },
+    /// Update our own avatar from a `data:<mime>;base64,...` URI.
+    EditOwnAvatar { avatar: String },
     /// Resolve an invite code to its guild/channel preview.
     ResolveInvite { code: String },
     /// Accept an invite and join the guild.
@@ -219,7 +221,7 @@ impl RestRequest {
             | RestRequest::FetchActiveThreads { .. } => "GET",
             RestRequest::SendMessage { .. } | RestRequest::SendMessageWithFiles { .. } | RestRequest::SendPoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::ForwardMessage { .. } => "POST",
             RestRequest::VotePoll { .. } => "PUT",
-            RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditOwnBio { .. } | RestRequest::EditChannel { .. } => "PATCH",
+            RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
             RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } => "PATCH",
@@ -316,7 +318,7 @@ impl RestRequest {
             RestRequest::SetUserNote { user_id, .. } => {
                 format!("{api_base}/users/@me/notes/{user_id}")
             }
-            RestRequest::EditOwnBio { .. } => {
+            RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } => {
                 format!("{api_base}/users/@me")
             }
             RestRequest::CreateRole { guild_id, .. } => {
@@ -431,7 +433,7 @@ impl RestRequest {
             | RestRequest::RemoveRelationship { .. } => format!("{} /users/@me/relationships", self.method()),
             RestRequest::FetchUserProfile { .. } => "GET /users/@me/profile".into(),
             RestRequest::SetUserNote { user_id, .. } => format!("PATCH /users/@me/notes/{user_id}"),
-            RestRequest::EditOwnBio { .. } => "PATCH /users/@me".into(),
+            RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } => "PATCH /users/@me".into(),
             RestRequest::ResolveInvite { .. } => "GET /invites".into(),
             RestRequest::JoinInvite { .. } => "POST /invites".into(),
             RestRequest::JoinGuild { .. } => "PUT /guilds/members/@me".into(),
@@ -493,6 +495,7 @@ impl RestRequest {
             RestRequest::EditMessage { content, .. } => RequestBody::Json(json!({ "content": content })),
             RestRequest::SetUserNote { note, .. } => RequestBody::Json(json!({ "note": note })),
             RestRequest::EditOwnBio { bio } => RequestBody::Json(json!({ "bio": bio })),
+            RestRequest::EditOwnAvatar { avatar } => RequestBody::Json(json!({ "avatar": avatar })),
             RestRequest::CreateDm { recipient_id } => {
                 RequestBody::Json(json!({ "recipient_id": recipient_id.to_string() }))
             }
@@ -578,6 +581,23 @@ enum RequestBody {
     None,
     Json(Value),
     Multipart { payload: Value, files: Vec<std::path::PathBuf>, boundary: String },
+}
+
+/// Build a `data:<mime>;base64,...` avatar URI from raw image bytes,
+/// choosing the mime type from the file extension.
+pub fn avatar_data_uri(bytes: &[u8], filename: &str) -> String {
+    use base64::Engine;
+    let lower = filename.to_lowercase();
+    let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
+    };
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 fn send_payload(content: &str, nonce: &str, reply_to: Option<Snowflake>) -> Value {
@@ -786,7 +806,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             Ok(relationships) => RestOutcome::Relationships(relationships),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad relationships payload: {e}"), retry_after: None },
         },
-        RestRequest::EditOwnBio { .. } => match serde_json::from_value::<User>(value) {
+        RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } => match serde_json::from_value::<User>(value) {
             Ok(user) => RestOutcome::Me(user),
             Err(e) => RestOutcome::Error { status: None, message: format!("bad user payload: {e}"), retry_after: None },
         },
@@ -1178,6 +1198,16 @@ mod tests {
             RequestBody::Json(body) => assert_eq!(body["bio"], "i like trains"),
             _ => panic!("expected a JSON body"),
         }
+
+        // Avatar data URIs pick the mime type from the extension.
+        assert_eq!(avatar_data_uri(b"hi", "a.jpg"), "data:image/jpeg;base64,aGk=");
+        assert_eq!(avatar_data_uri(b"hi", "a.PNG"), "data:image/png;base64,aGk=");
+        assert!(avatar_data_uri(b"hi", "a.gif").starts_with("data:image/gif;base64,"));
+        assert!(avatar_data_uri(b"hi", "a.webp").starts_with("data:image/webp;base64,"));
+
+        let avatar_req = RestRequest::EditOwnAvatar { avatar: "data:image/png;base64,aGk=".into() };
+        assert_eq!(avatar_req.method(), "PATCH");
+        assert_eq!(avatar_req.path("https://x/api"), "https://x/api/users/@me");
 
         let note = RestRequest::SetUserNote { user_id: 5, note: "cool person".into() };
         assert_eq!(note.method(), "PATCH");
