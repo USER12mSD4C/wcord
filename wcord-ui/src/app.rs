@@ -2219,7 +2219,7 @@ impl WcordApp {
         }
     }
 
-    fn handle_rest(&mut self, id: u64, outcome: RestOutcome) {
+    pub(crate) fn handle_rest(&mut self, id: u64, outcome: RestOutcome) {
         let Some(pending) = self.pending.remove(&id) else { return };
         match outcome {
             RestOutcome::Me(user) => {
@@ -2276,6 +2276,9 @@ impl WcordApp {
             }
             RestOutcome::Threads { channel_id, threads } => {
                 if self.threads_channel == Some(channel_id) {
+                    for thread in &threads {
+                        self.state.insert_channel(thread.clone());
+                    }
                     self.active_threads = threads;
                     self.threads_loading = false;
                 }
@@ -2425,14 +2428,22 @@ impl WcordApp {
                 if matches!(pending, Pending::ArchivedThreads { .. }) {
                     self.archived_loading = false;
                 }
+                if matches!(pending, Pending::Threads { .. }) {
+                    self.threads_loading = false;
+                }
                 if matches!(pending, Pending::Gifs) {
                     if let Some(picker) = &mut self.gif_picker {
                         picker.loading = false;
                     }
                 }
                 // Autocomplete failures are background noise (the app may
-                // simply not implement it); never toast them.
-                if !matches!(pending, Pending::Autocomplete) {
+                // simply not implement it); never toast them. A failed
+                // active-threads refresh is also silent when the browser
+                // already shows the gateway-state list.
+                let silent = matches!(pending, Pending::Autocomplete)
+                    || (matches!(pending, Pending::Threads { .. })
+                        && !self.active_threads.is_empty());
+                if !silent {
                     let text = match status {
                         Some(status) => format!("request failed ({status}): {message}"),
                         None => format!("request failed: {message}"),
@@ -3483,7 +3494,10 @@ impl WcordApp {
         self.threads_channel = Some(channel_id);
         self.threads_show_archived = false;
         self.threads_loading = true;
-        self.active_threads.clear();
+        // Seed instantly from gateway state (THREAD_LIST_SYNC/guild data);
+        // the REST fetch below refreshes counts and any missing threads,
+        // and its failure is silent when this list is non-empty.
+        self.active_threads = self.state.active_threads_for(channel_id);
         self.threads_scroll = 0.0;
         self.request(Pending::Threads { channel_id }, RestRequest::FetchActiveThreads { channel_id });
     }

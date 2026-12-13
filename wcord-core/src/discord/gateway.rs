@@ -1039,6 +1039,31 @@ mod tests {
     }
 
     #[test]
+    fn thread_list_sync_emits_channel_creates() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        dispatch(
+            "THREAD_LIST_SYNC",
+            json!({
+                "guild_id": "10",
+                "channel_ids": ["11"],
+                "threads": [
+                    {"id": "30", "type": 11, "name": "t", "guild_id": "10", "parent_id": "11"}
+                ]
+            }),
+            &emit,
+        );
+        let events = events.into_inner();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0], GatewayEvent::ChannelCreate(channel) if channel.id == 30),
+            "thread list sync surfaces as channel creates: {:?}",
+            events[0]
+        );
+    }
+
+    #[test]
     fn presence_payload_carries_custom_status() {
         let plain = presence_payload("dnd");
         assert_eq!(plain["d"]["status"], "dnd");

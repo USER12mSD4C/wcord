@@ -217,6 +217,25 @@ impl ClientState {
         posts
     }
 
+    /// Active (non-archived) threads of a channel known to the gateway
+    /// state, newest activity first. Lets the threads browser render
+    /// instantly (and survive the deprecated active-threads REST route
+    /// failing) from THREAD_LIST_SYNC / guild-create data.
+    pub fn active_threads_for(&self, parent_id: Snowflake) -> Vec<Channel> {
+        let mut threads: Vec<Channel> = self
+            .channels
+            .values()
+            .filter(|c| {
+                c.is_thread()
+                    && c.parent_id == Some(parent_id)
+                    && !c.thread_metadata.as_ref().map(|m| m.archived).unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        threads.sort_by_key(|c| std::cmp::Reverse(c.last_message_id.unwrap_or(c.id)));
+        threads
+    }
+
     /// Forget a DM entirely (the "Close DM" action): it disappears
     /// from the sidebar until the other person messages again.
     pub fn remove_dm(&mut self, channel_id: Snowflake) {
@@ -1529,6 +1548,27 @@ mod tests {
             .filter(|row| matches!(row, SidebarRow::Channel { id } if *id != 12))
             .count();
         assert_eq!(thread_rows, 50, "sidebar caps threads per channel at 50");
+    }
+
+    #[test]
+    fn active_threads_for_lists_only_open_threads_newest_first() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10", "name": "G",
+            "channels": [{"id": "12", "type": 0, "name": "chat"}],
+            "threads": [
+                {"id": "21", "type": 11, "name": "older", "guild_id": "10", "parent_id": "12", "last_message_id": "100"},
+                {"id": "22", "type": 11, "name": "newest", "guild_id": "10", "parent_id": "12", "last_message_id": "300"},
+                {"id": "23", "type": 11, "name": "archived", "guild_id": "10", "parent_id": "12", "last_message_id": "400",
+                 "thread_metadata": {"archived": true, "locked": false, "auto_archive_duration": 60}},
+                {"id": "24", "type": 11, "name": "elsewhere", "guild_id": "10", "parent_id": "99", "last_message_id": "500"}
+            ]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let ids: Vec<Snowflake> = state.active_threads_for(12).iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![22, 21], "archived and other-parent threads excluded, newest first");
+        assert!(state.active_threads_for(99)[0].id == 24);
     }
 
     #[test]

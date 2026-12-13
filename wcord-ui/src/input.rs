@@ -6042,6 +6042,60 @@ mod tests {
     }
 
     #[test]
+    fn threads_browser_seeds_from_state_and_survives_rest_failure() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::Channel;
+        use wcord_core::discord::rest::RestOutcome;
+
+        let mut app = chat_app();
+        for (id, last, archived) in [("30", "100", false), ("31", "200", false), ("32", "300", true)] {
+            let thread: Channel = serde_json::from_value(serde_json::json!({
+                "id": id, "type": 11, "name": format!("thread {id}"),
+                "guild_id": "10", "parent_id": "11", "last_message_id": last,
+                "thread_metadata": {"archived": archived, "locked": false, "auto_archive_duration": 60}
+            }))
+            .unwrap();
+            app.state.insert_channel(thread);
+        }
+        app.open_threads();
+        let ids: Vec<u64> = app.active_threads.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![31, 30], "seeded from gateway state, newest first, archived excluded");
+        assert!(app.threads_loading, "REST refresh still in flight");
+
+        // The deprecated active-threads route fails: silent, list intact.
+        let request_id = app
+            .pending
+            .iter()
+            .find(|(_, pending)| matches!(pending, Pending::Threads { .. }))
+            .map(|(id, _)| *id)
+            .expect("threads refresh pending");
+        app.handle_rest(
+            request_id,
+            RestOutcome::Error { status: Some(404), message: "Unknown Channel".into(), retry_after: None },
+        );
+        assert!(!app.threads_loading);
+        assert_eq!(app.active_threads.len(), 2, "state list survives the failed refresh");
+        assert!(app.toast.is_none(), "no error toast when state provided the list");
+
+        // With no state threads, the same failure does toast.
+        let mut app = chat_app();
+        app.open_threads();
+        assert!(app.active_threads.is_empty());
+        let request_id = app
+            .pending
+            .iter()
+            .find(|(_, pending)| matches!(pending, Pending::Threads { .. }))
+            .map(|(id, _)| *id)
+            .expect("threads refresh pending");
+        app.handle_rest(
+            request_id,
+            RestOutcome::Error { status: Some(404), message: "Unknown Channel".into(), retry_after: None },
+        );
+        assert!(!app.threads_loading);
+        assert!(app.toast.is_some(), "empty browser surfaces the failure");
+    }
+
+    #[test]
     fn archived_threads_browse_and_paginate() {
         use crate::app::Pending;
         use wcord_core::discord::model::Channel;
