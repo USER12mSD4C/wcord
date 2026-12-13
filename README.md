@@ -31,9 +31,9 @@ Real captures of the app (fictional demo workspace — see
 |---|---|
 | ![Guild view](docs/screenshots/guild.png) | ![DM view](docs/screenshots/dm.png) |
 
-| Voice call |
-|---|
-| ![Call view](docs/screenshots/call.png) |
+| Voice call | Login |
+|---|---|
+| ![Call view](docs/screenshots/call.png) | ![Login view](docs/screenshots/login.png) |
 
 ## Quick start (new here?)
 
