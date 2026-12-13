@@ -3730,6 +3730,23 @@ mod tests {
     }
 
     #[test]
+    fn demo_seed_populates_fictional_workspace() {
+        let mut app = chat_app();
+        app.seed_demo("guild");
+        assert_eq!(app.active_guild, Some(8001));
+        assert_eq!(app.active_channel, Some(8012));
+        assert!(app.state.messages(8012).next().is_some(), "demo messages present");
+        assert_eq!(app.state.dm_channels().len(), 2, "demo DMs present");
+        assert!(!app.relationships.is_empty(), "demo friends present");
+
+        let mut app = chat_app();
+        app.seed_demo("call");
+        assert_eq!(app.voice_channel, Some(9101));
+        assert!(app.call.is_some(), "demo call present");
+        assert!(app.incoming_caller().is_none(), "we are in the demo call, not ringing");
+    }
+
+    #[test]
     fn update_banner_shows_and_dismisses() {
         let mut app = chat_app();
         let mut canvas = test_canvas();

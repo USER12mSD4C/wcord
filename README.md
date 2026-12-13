@@ -22,6 +22,64 @@ thread, one gateway thread, one REST thread, one image thread.
 └───────────────────────────────────────────────────────────────────┘
 ```
 
+## Screenshots
+
+Real captures of the app (fictional demo workspace — see
+`WCORD_DEMO=1` below; no real account data):
+
+| Server view | Direct messages |
+|---|---|
+| ![Guild view](docs/screenshots/guild.png) | ![DM view](docs/screenshots/dm.png) |
+
+| Voice call |
+|---|
+| ![Call view](docs/screenshots/call.png) |
+
+## Quick start (new here?)
+
+**1. Install dependencies.** You need Rust (`rustup`), FFmpeg (with
+libx264 and PipeWire capture support), libopus, libpulse, and a Vulkan or
+OpenGL driver. On Arch: `sudo pacman -S rustup ffmpeg opus libpulse
+vulkan-icd-loader mesa`. On Fedora: `sudo dnf install cargo ffmpeg-free
+opus pulseaudio-libs vulkan-loader mesa-libEGL` (swap `ffmpeg-free` for
+`ffmpeg` from RPM Fusion if you want libx264 screensharing). On Debian:
+`sudo apt install cargo ffmpeg libopus0 libpulse0 libvulkan1 mesa-vulkan-drivers`.
+A font with Material Symbols (the "Material Symbols Rounded" font) makes
+the icon glyphs render; without it the app falls back to system fonts.
+
+**2. Clone both repos side by side** (wcord expects yhandi next to it):
+
+```bash
+git clone https://github.com/USER12mSD4C/wcord
+git clone https://github.com/USER12mSD4C/yhandi
+cd wcord
+cargo build --release -p wcord
+./target/release/wcord
+```
+
+Memory-conscious builds: the release binary idles around 50 MB.
+
+**3. Sign in.** Use the **QR code** tab: open Discord on your phone →
+Settings → Scan QR Code → scan the code wcord shows. Email + password
+(+ MFA code) works too. There is no token field — your session is saved
+in `~/.config/wcord/config.json` (mode 0600), so you only sign in once.
+
+**4. Just looking around?** Run `./target/release/wcord` with
+`WCORD_DEMO=1` to explore a fictional workspace (servers, DMs, a call)
+with no login at all. `WCORD_DEMO_SCREEN=dm|call` picks the first screen.
+
+**5. Keeping up to date:** wcord checks GitHub Releases on startup and
+offers a one-click in-place update when a newer version exists.
+
+**Troubleshooting**
+
+- Black/empty window → try the OpenGL backend: `WCORD_BACKEND=opengl ./target/release/wcord`.
+- Something looks/sounds wrong → check `~/.config/wcord/wcord.log`;
+  voice, screenshare and updates all log their stages there.
+- Want a clean slate → move `~/.config/wcord/config.json` aside and relaunch.
+- Microphone not heard → make sure the right input device is selected in
+  Settings → Voice & Video (device names come from PipeWire/PulseAudio).
+
 ## Signing in
 
 There is **no token field**. Two official login paths are supported:

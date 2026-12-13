@@ -106,6 +106,7 @@ fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) { 
         .unwrap_or((1280, 720));
     window.set_min_inner_size(Some(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(960, 600))));
     let _ = window.request_inner_size(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(init_w, init_h)));
+    log::info!("window: created at {:?}, requested {init_w}x{init_h}", window.inner_size());
 
     let measurer = backend.create_measurer();
     let canvas_measurer = measurer.clone();
@@ -128,15 +129,19 @@ fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) { 
     let scale = window.scale_factor() as f32 * app.config.ui_scale;
     let mut canvas = UiCanvas::new(backend.get_screen_size() / scale, scale, canvas_measurer);
 
-    let mut size_requested = false;
+    let mut size_requests = 0u32;
     event_loop
         .run(move |event, elwt| {
             if let Event::WindowEvent { event: WindowEvent::RedrawRequested, .. } = &event {
-                if !size_requested {
-                    // Pre-map size requests are dropped by winit; ask again
-                    // now that the window exists on screen.
-                    size_requested = true;
+                if size_requests < 10 {
+                    // Pre-map size requests are dropped by winit, and the
+                    // compositor's first configure can override one request;
+                    // keep asking for the first few frames until it sticks.
+                    size_requests += 1;
                     let _ = window.request_inner_size(winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(init_w, init_h)));
+                    if size_requests == 10 {
+                        log::info!("window: settled at {:?}", window.inner_size());
+                    }
                 }
                 let scale = window.scale_factor() as f32 * app.config.ui_scale;
                 app.scale = scale;

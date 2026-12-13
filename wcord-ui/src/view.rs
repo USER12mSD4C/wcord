@@ -1974,7 +1974,7 @@ impl WcordApp {
                 let active = self.config.active_account == Some(index);
                 paint.circle(Vec2::new(row.x + 19.0, row.y + 19.0), 13.0, avatar_color(id.unwrap_or(index as u64 + 1)));
                 let initials: String = label.chars().take(2).collect::<String>().to_uppercase();
-                paint.centered_text(row.x + 19.0, row.y + 14.0, &initials, 10.0, [1.0; 4], false);
+                paint.centered_text(row.x + 19.0, row.y + 16.0, &initials, 10.0, [1.0; 4], false);
                 paint.text_in(Rect::new(row.x + 40.0, row.y, row.w - 90.0, row.h), &label, 13.0, self.theme.text_normal, false, row.w - 90.0);
                 if active {
                     paint.text_top(row.right() - 50.0, row.y + 11.0, "active", 10.0, self.theme.accent, false);
@@ -2924,7 +2924,7 @@ impl WcordApp {
         }
         // In a call the device buttons live in the voice panel, so the
         // user panel only reserves room for the settings gear.
-        let controls_w = if in_call { 52.0 } else { 196.0 };
+        let controls_w = if in_call { 52.0 } else { 132.0 };
         paint.text_in(Rect::new(panel.x + 52.0, panel.y + 8.0, panel.w - controls_w, 20.0), &name, 14.0, self.theme.text_bright, false, panel.w - controls_w);
         paint.circle(Vec2::new(panel.x + 56.0, panel.y + 36.0), 3.0, self.status_color(&self.config.status));
         // Second line: transient notes (rate limits, voice joins, network
@@ -4477,7 +4477,7 @@ impl WcordApp {
             let url = crate::media::avatar_url(&caller, 128);
             if !self.try_draw_avatar_image(paint, avatar_rect, url, d / 2.0) {
                 paint.circle(center, d / 2.0, avatar_color(caller.id));
-                paint.centered_text(center.x, center.y + 4.0, &caller.initials(), 22.0, [1.0; 4], false);
+                paint.centered_text(center.x, center.y - 10.0, &caller.initials(), 22.0, [1.0; 4], false);
             }
             let text_x = avatar_rect.right() + 20.0;
             paint.text_clipped(
@@ -4652,7 +4652,8 @@ impl WcordApp {
                         .and_then(|user| crate::media::avatar_url(user, 128));
                     if !self.try_draw_avatar_image(paint, rect, url, w / 2.0) {
                         paint.circle(center, w / 2.0, avatar_color(*user_id));
-                        paint.centered_text(center.x, center.y + 4.0, initials, (w * 0.32).min(26.0), [1.0; 4], false);
+                        let font = (w * 0.32).min(26.0);
+                        paint.centered_text(center.x, center.y - font * 0.45, initials, font, [1.0; 4], false);
                     }
                     if *mute || *deaf {
                         let badge = Vec2::new(rect.right() - 7.0, rect.bottom() - 7.0);
@@ -4886,7 +4887,7 @@ impl WcordApp {
                     let center = Vec2::new(avatar_rect.x + AVATAR / 2.0, avatar_rect.y + AVATAR / 2.0);
                     if !self.try_draw_avatar_image(paint, avatar_rect, plan.avatar_url.clone(), AVATAR / 2.0) {
                         paint.circle(center, AVATAR / 2.0, plan.avatar);
-                        paint.centered_text(center.x, center.y + 4.0, &plan.initials, 13.0, [1.0; 4], false);
+                        paint.centered_text(center.x, center.y - 6.0, &plan.initials, 13.0, [1.0; 4], false);
                     }
                     let author_x = avatar_x + AVATAR + 12.0;
                     let time_color = if plan.pending {

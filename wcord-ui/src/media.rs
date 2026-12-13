@@ -411,11 +411,20 @@ pub fn url_id(url: &str) -> u32 {
     hash
 }
 
-pub fn avatar_url(user: &User, size: u16) -> Option<String> {    let hash = user.avatar.as_ref()?;
-    Some(format!(
-        "https://cdn.discordapp.com/avatars/{}/{}.png?size={size}",
-        user.id, hash
-    ))
+pub fn avatar_url(user: &User, size: u16) -> Option<String> {
+    if let Some(hash) = user.avatar.as_ref() {
+        return Some(format!(
+            "https://cdn.discordapp.com/avatars/{}/{}.png?size={size}",
+            user.id, hash
+        ));
+    }
+    // Discord's default controller avatar: index by discriminator for
+    // legacy accounts, by snowflake bits for migrated ones.
+    let index = match user.discriminator.as_deref() {
+        Some(d) if d != "0" => d.parse::<u64>().unwrap_or(0) % 5,
+        _ => (user.id >> 22) % 6,
+    };
+    Some(format!("https://cdn.discordapp.com/embed/avatars/{index}.png?size={size}"))
 }
 
 pub fn guild_icon_url(guild: &Guild, size: u16) -> Option<String> {
@@ -568,8 +577,13 @@ mod tests {
 
     #[test]
     fn avatar_url_needs_a_hash() {
+        // No custom avatar: Discord's default controller avatar, indexed by
+        // snowflake bits for migrated accounts ((5 >> 22) % 6 == 0).
         let user: User = serde_json::from_str(r#"{"id":"5","username":"a"}"#).unwrap();
-        assert!(avatar_url(&user, 96).is_none());
+        assert_eq!(avatar_url(&user, 96).unwrap(), "https://cdn.discordapp.com/embed/avatars/0.png?size=96");
+        // Legacy discriminator accounts index by discriminator % 5.
+        let legacy: User = serde_json::from_str(r#"{"id":"5","username":"a","discriminator":"7"}"#).unwrap();
+        assert_eq!(avatar_url(&legacy, 96).unwrap(), "https://cdn.discordapp.com/embed/avatars/2.png?size=96");
         let user: User = serde_json::from_str(r#"{"id":"5","username":"a","avatar":"hash"}"#).unwrap();
         assert_eq!(avatar_url(&user, 96).unwrap(), "https://cdn.discordapp.com/avatars/5/hash.png?size=96");
     }

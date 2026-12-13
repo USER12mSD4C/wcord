@@ -1163,7 +1163,168 @@ impl WcordApp {
 
     /// Start networking for the first time. Kept separate from [`Self::new`]
     /// so the UI can be rendered headlessly in tests.
+    /// Populate a fully fictional workspace for screenshots/demos
+    /// (`WCORD_DEMO=1`, optional `WCORD_DEMO_SCREEN=guild|dm|call`).
+    /// No network is touched and no real account data is involved.
+    pub fn seed_demo(&mut self, screen: &str) {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Call, Channel, Guild, Message, Presence, Relationship, User};
+
+        let me: User = serde_json::from_value(serde_json::json!({
+            "id": "1001", "username": "aria", "global_name": "Aria"
+        }))
+        .unwrap();
+        let user = |id: &str, username: &str, global: &str| -> User {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "username": username, "global_name": global
+            }))
+            .unwrap()
+        };
+        let kai = user("1002", "pilot.kai", "Kai");
+        let mochi = user("1003", "mochi", "Mochi");
+        let devon = user("1004", "devon", "Devon");
+        let sable = user("1005", "sable", "Sable");
+        self.state.me = Some(me.clone());
+        for u in [&me, &kai, &mochi, &devon, &sable] {
+            self.state.users.insert(u.id, u.clone());
+        }
+        let members = |users: &[&User]| -> Vec<serde_json::Value> {
+            users
+                .iter()
+                .map(|u| serde_json::json!({"user": {"id": u.id.to_string(), "username": u.username, "global_name": u.global_name}}))
+                .collect()
+        };
+        let guild1: Guild = serde_json::from_value(serde_json::json!({
+            "id": "8001", "name": "Moonbase Dev",
+            "channels": [
+                {"id": "8010", "type": 4, "name": "Text Channels", "guild_id": "8001", "position": 0},
+                {"id": "8011", "type": 0, "name": "announcements", "guild_id": "8001", "parent_id": "8010", "position": 0},
+                {"id": "8012", "type": 0, "name": "general", "guild_id": "8001", "parent_id": "8010", "position": 1},
+                {"id": "8013", "type": 0, "name": "screenshots", "guild_id": "8001", "parent_id": "8010", "position": 2},
+                {"id": "8020", "type": 4, "name": "Voice", "guild_id": "8001", "position": 1},
+                {"id": "8021", "type": 2, "name": "Lounge", "guild_id": "8001", "parent_id": "8020", "position": 0}
+            ],
+            "members": members(&[&me, &kai, &mochi, &devon, &sable]),
+            "roles": [{"id": "8001", "name": "@everyone", "position": 0, "permissions": "1050624"}]
+        }))
+        .unwrap();
+        self.state.apply(&GatewayEvent::GuildCreate(Box::new(guild1)));
+        let guild2: Guild = serde_json::from_value(serde_json::json!({
+            "id": "8002", "name": "Pixel Forge",
+            "channels": [
+                {"id": "8031", "type": 0, "name": "lobby", "guild_id": "8002", "position": 0}
+            ],
+            "members": members(&[&me, &kai, &mochi]),
+            "roles": [{"id": "8002", "name": "@everyone", "position": 0, "permissions": "1050624"}]
+        }))
+        .unwrap();
+        self.state.apply(&GatewayEvent::GuildCreate(Box::new(guild2)));
+
+        let message = |id: &str, channel: &str, author: &User, content: &str, ts: &str| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "channel_id": channel, "content": content,
+                "author": {"id": author.id.to_string(), "username": author.username, "global_name": author.global_name},
+                "timestamp": ts
+            }))
+            .expect("demo message")
+        };
+        for m in [
+            message("90001", "8011", &kai, "Release day: wcord 0.1.0 is out. Native, fast, no Electron.", "2026-12-13T09:00:00+00:00"),
+            message("90002", "8012", &mochi, "the new build feels instant, window opens immediately", "2026-12-13T09:14:00+00:00"),
+            message("90003", "8012", &me, "right? and it idles at almost no CPU", "2026-12-13T09:15:00+00:00"),
+            message("90004", "8012", &devon, "dropped a folder of servers into the rail and it just worked", "2026-12-13T09:21:00+00:00"),
+            message("90005", "8012", &kai, "voice sounds clean on the new build too, zero crackle", "2026-12-13T09:26:00+00:00"),
+            message("90006", "8031", &mochi, "shipping the new sprite sheet tonight", "2026-12-13T08:40:00+00:00"),
+        ] {
+            self.state.apply(&GatewayEvent::MessageCreate(Box::new(m)));
+        }
+
+        // DMs: one 1:1 and one group conversation.
+        let dm1: Channel = serde_json::from_value(serde_json::json!({
+            "id": "9101", "type": 1,
+            "recipients": [{"id": "1002", "username": "pilot.kai", "global_name": "Kai"}],
+            "last_message_id": "91013"
+        }))
+        .unwrap();
+        self.state.insert_channel(dm1);
+        let dm2: Channel = serde_json::from_value(serde_json::json!({
+            "id": "9102", "type": 3, "name": "Weekend build crew",
+            "recipients": [
+                {"id": "1002", "username": "pilot.kai", "global_name": "Kai"},
+                {"id": "1003", "username": "mochi", "global_name": "Mochi"},
+                {"id": "1005", "username": "sable", "global_name": "Sable"}
+            ],
+            "last_message_id": "91022"
+        }))
+        .unwrap();
+        self.state.insert_channel(dm2);
+        for m in [
+            message("91011", "9101", &kai, "yo, screenshare test later?", "2026-12-13T11:02:00+00:00"),
+            message("91012", "9101", &me, "yes! portal picker should pop right up", "2026-12-13T11:03:00+00:00"),
+            message("91013", "9101", &kai, "perfect, call me when ready", "2026-12-13T11:04:00+00:00"),
+            message("91021", "9102", &mochi, "saturday build session at 18:00", "2026-12-13T10:30:00+00:00"),
+            message("91022", "9102", &sable, "bringing the new assets", "2026-12-13T10:32:00+00:00"),
+        ] {
+            self.state.apply(&GatewayEvent::MessageCreate(Box::new(m)));
+        }
+
+        // Presences + relationships (friends view).
+        for (u, status) in [(&me, "online"), (&kai, "online"), (&mochi, "idle"), (&devon, "dnd")] {
+            let presence: Presence = serde_json::from_value(serde_json::json!({
+                "user": {"id": u.id.to_string(), "username": u.username},
+                "status": status, "activities": []
+            }))
+            .unwrap();
+            self.state.presences.insert((0, u.id), presence);
+        }
+        self.relationships = [(&kai, 1u8), (&mochi, 1), (&sable, 3)]
+            .iter()
+            .map(|(u, kind)| -> Relationship {
+                serde_json::from_value(serde_json::json!({
+                    "id": u.id.to_string(), "type": kind,
+                    "user": {"id": u.id.to_string(), "username": u.username, "global_name": u.global_name}
+                }))
+                .unwrap()
+            })
+            .collect();
+        self.apply_guild_order();
+
+        match screen {
+            "dm" => {
+                self.active_guild = None;
+                self.select_channel(9101);
+            }
+            "call" => {
+                self.active_guild = None;
+                self.select_channel(9101);
+                self.voice_channel = Some(9101);
+                self.voice_connected = true;
+                self.call = Some(serde_json::from_value::<Call>(serde_json::json!({
+                    "channel_id": "9101",
+                    "voice_states": [
+                        {"user": {"id": "1001", "username": "aria", "global_name": "Aria"}, "session_id": "demo-me"},
+                        {"user": {"id": "1002", "username": "pilot.kai", "global_name": "Kai"}, "session_id": "demo-kai"}
+                    ]
+                })).unwrap());
+                self.call_dismissed = false;
+            }
+            _ => {
+                self.active_guild = Some(8001);
+                self.select_channel(8012);
+            }
+        }
+        self.screen = Screen::Main;
+        self.auto_selected = true;
+        self.state.connection = wcord_core::state::Connection::Online;
+        self.dirty = true;
+    }
+
     pub fn bootstrap(&mut self) {
+        if std::env::var_os("WCORD_DEMO").is_some() {
+            let screen = std::env::var("WCORD_DEMO_SCREEN").unwrap_or_else(|_| "guild".into());
+            self.seed_demo(&screen);
+            return;
+        }
         if let Some(index) = self.config.active_account {
             self.connect_account(index);
         } else {
@@ -1270,6 +1431,11 @@ impl WcordApp {
     // ------------------------------------------------------------- helpers
 
     pub fn toast_text(&mut self, text: impl Into<String>) {
+        // Demo mode has no session: request-failure toasts would only
+        // pollute screenshots.
+        if std::env::var_os("WCORD_DEMO").is_some() {
+            return;
+        }
         self.toast = Some(Toast { text: text.into(), until: Instant::now() + Duration::from_secs(6) });
         self.dirty = true;
     }
