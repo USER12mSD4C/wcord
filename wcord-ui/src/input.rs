@@ -371,18 +371,30 @@ impl WcordApp {
         if self.gif_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.gif_picker = None,
-                Key::Named(NamedKey::Enter) => self.search_gifs(),
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(url) = self.gif_chosen_url() {
+                        self.send_gif(url);
+                    } else {
+                        self.search_gifs();
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => self.gif_move_selection(0, 1),
+                Key::Named(NamedKey::ArrowUp) => self.gif_move_selection(0, -1),
                 Key::Named(NamedKey::Backspace) => {
-                    if let Some(picker) = &mut self.gif_picker { picker.query.backspace(); }
+                    if let Some(picker) = &mut self.gif_picker { picker.query.backspace(); picker.nav_active = false; }
                 }
                 Key::Named(NamedKey::Delete) => {
-                    if let Some(picker) = &mut self.gif_picker { picker.query.delete(); }
+                    if let Some(picker) = &mut self.gif_picker { picker.query.delete(); picker.nav_active = false; }
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
-                    if let Some(picker) = &mut self.gif_picker { picker.query.left(); }
+                    if self.gif_picker.as_ref().map(|p| p.nav_active).unwrap_or(false) {
+                        self.gif_move_selection(-1, 0);
+                    } else if let Some(picker) = &mut self.gif_picker { picker.query.left(); }
                 }
                 Key::Named(NamedKey::ArrowRight) => {
-                    if let Some(picker) = &mut self.gif_picker { picker.query.right(); }
+                    if self.gif_picker.as_ref().map(|p| p.nav_active).unwrap_or(false) {
+                        self.gif_move_selection(1, 0);
+                    } else if let Some(picker) = &mut self.gif_picker { picker.query.right(); }
                 }
                 Key::Named(NamedKey::PageUp) => {
                     if let Some(picker) = &mut self.gif_picker { picker.scroll = (picker.scroll - 160.0).max(0.0); }
@@ -393,7 +405,7 @@ impl WcordApp {
                 _ => {
                     if let Some(text) = &key.text {
                         if !text.chars().any(|c| c.is_control()) {
-                            if let Some(picker) = &mut self.gif_picker { picker.query.insert(text); }
+                            if let Some(picker) = &mut self.gif_picker { picker.query.insert(text); picker.nav_active = false; }
                         }
                     }
                 }

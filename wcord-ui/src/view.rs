@@ -1570,6 +1570,9 @@ impl WcordApp {
             if hovered(self.mouse, rect) {
                 paint.rounded(rect, 6.0, self.theme.background_hover);
             }
+            if picker.nav_active && picker.selected == index {
+                paint.bordered(rect, 6.0, [0.0; 4], 2.0, self.theme.accent);
+            }
             let id = crate::media::url_id(gif.media_url());
             self.media.request(id, gif.media_url().to_string(), 200);
             if let Some(image) = self.media.get(id) {

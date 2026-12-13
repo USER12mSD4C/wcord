@@ -334,6 +334,9 @@ pub struct GifPicker {
     pub scroll: f32,
     /// Show the locally saved GIFs instead of the trending/search results.
     pub saved: bool,
+    /// Keyboard-navigation cursor (arrow keys; Enter sends when active).
+    pub selected: usize,
+    pub nav_active: bool,
 }
 
 /// Small emoji grid, either reacting to a message or inserting into the
@@ -2012,6 +2015,8 @@ impl WcordApp {
                     picker.results = gifs;
                     picker.loading = false;
                     picker.scroll = 0.0;
+                    picker.selected = 0;
+                    picker.nav_active = false;
                 }
             }
             RestOutcome::DmCreated(channel) => {
@@ -4988,6 +4993,49 @@ impl WcordApp {
         self.gif_picker = Some(GifPicker { loading: true, ..Default::default() });
         self.request(Pending::Gifs, RestRequest::SearchGifs { query: String::new() });
         self.dirty = true;
+    }
+
+    /// The GIFs currently shown (saved tab or search results).
+    pub fn gif_shown(&self) -> Vec<GifResult> {
+        match &self.gif_picker {
+            Some(picker) if picker.saved => self.config.saved_gifs.clone(),
+            Some(picker) => picker.results.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Move the GIF picker's keyboard cursor over the grid (3 columns).
+    pub fn gif_move_selection(&mut self, dx: isize, dy: isize) {
+        let len = self.gif_shown().len();
+        let Some(picker) = &mut self.gif_picker else { return };
+        if len == 0 {
+            return;
+        }
+        picker.nav_active = true;
+        let cols = 3isize;
+        let cur = picker.selected as isize;
+        let row = cur.div_euclid(cols);
+        let col = cur.rem_euclid(cols);
+        let new_row = (row + dy).clamp(0, ((len as isize - 1).div_euclid(cols)).max(0));
+        let new_col = (col + dx).clamp(0, cols - 1);
+        let next = (new_row * cols + new_col).min(len as isize - 1).max(0);
+        picker.selected = next as usize;
+        // Keep the selected cell scrolled into view (cell 78 + gap 6).
+        let top = picker.selected / 3 * 84;
+        if (top as f32) < picker.scroll {
+            picker.scroll = top as f32;
+        } else if (top as f32) + 78.0 > picker.scroll + 200.0 {
+            picker.scroll = (top as f32) + 78.0 - 200.0;
+        }
+    }
+
+    /// URL of the keyboard-selected GIF, if any.
+    pub fn gif_chosen_url(&self) -> Option<String> {
+        let picker = self.gif_picker.as_ref()?;
+        if !picker.nav_active {
+            return None;
+        }
+        self.gif_shown().get(picker.selected).map(|gif| gif.media_url().to_string())
     }
 
     /// Re-run the GIF search with the current query.

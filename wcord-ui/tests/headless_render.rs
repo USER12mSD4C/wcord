@@ -436,6 +436,29 @@ fn voice_channel_is_listed_and_mute_toggles() {
 }
 
 #[test]
+fn gif_picker_keyboard_navigation_selects_and_chooses() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let results: Vec<GifResult> = (0..5)
+        .map(|i| GifResult {
+            id: format!("{i}"),
+            src: format!("https://example.com/{i}.gif"),
+            ..Default::default()
+        })
+        .collect();
+    app.gif_picker = Some(GifPicker { results, loading: false, ..Default::default() });
+    assert_eq!(app.gif_chosen_url(), None, "no selection until navigation starts");
+    app.gif_move_selection(1, 0);
+    assert_eq!(app.gif_chosen_url().as_deref(), Some("https://example.com/1.gif"));
+    app.gif_move_selection(0, 1);
+    assert_eq!(app.gif_chosen_url().as_deref(), Some("https://example.com/4.gif"));
+    app.gif_move_selection(10, 10);
+    assert_eq!(app.gif_chosen_url().as_deref(), Some("https://example.com/4.gif"), "clamped to last");
+    app.gif_move_selection(0, -10);
+    assert_eq!(app.gif_chosen_url().as_deref(), Some("https://example.com/1.gif"), "clamped to first row");
+}
+
+#[test]
 fn embed_video_renders_as_playable_attachment() {
     let mut app = test_app();
     app.screen = Screen::Main;
@@ -478,6 +501,7 @@ fn gif_picker_draws_results() {
         loading: false,
         scroll: 0.0,
         saved: false,
+        ..Default::default()
     });
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
