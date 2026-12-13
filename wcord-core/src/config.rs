@@ -34,6 +34,20 @@ impl Account {
     }
 }
 
+/// One persisted composer draft (restored after a restart).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftRecord {
+    pub channel_id: u64,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub reply_to: Option<u64>,
+    #[serde(default)]
+    pub reply_author: String,
+    #[serde(default)]
+    pub attachments: Vec<PathBuf>,
+}
+
 /// A server folder in the guild rail: a named group of guilds shown as one
 /// stacked icon that expands to reveal its members.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -109,6 +123,9 @@ pub struct Config {
     /// Last active guild, preferred by startup auto-selection.
     #[serde(default)]
     pub last_guild: Option<u64>,
+    /// Composer drafts per channel, restored after a restart.
+    #[serde(default)]
+    pub drafts: Vec<DraftRecord>,
     /// Test-only config file location. Never serialized; production code
     /// leaves this `None`. Without it, tests calling `save_config` would
     /// clobber the user's real `~/.config/wcord/config.json`.
@@ -161,6 +178,7 @@ impl Default for Config {
             category_order: Vec::new(),
             last_channels: Vec::new(),
             last_guild: None,
+            drafts: Vec::new(),
             path_override: None,
             server_folders: Vec::new(),
             open_server_folders: Vec::new(),

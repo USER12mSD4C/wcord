@@ -4855,6 +4855,47 @@ mod tests {
     }
 
     #[test]
+    fn drafts_persist_to_config_and_restore_on_startup() {
+        use std::sync::Arc;
+        use wcord_core::discord::model::Message;
+        use wcord_core::{Config, Network};
+        use yhandi_engine::ui::TextMeasurer;
+
+        // Parking a draft syncs it into config.
+        let mut app = chat_app();
+        app.select_channel(11);
+        app.composer.set("half-typed thought");
+        let target: Message = app.state.messages(11).next().unwrap().clone();
+        app.reply_to = Some(crate::app::ReplyTarget {
+            channel_id: 11,
+            message_id: target.id,
+            author: target.author.display_name().to_string(),
+        });
+        app.select_channel(14);
+        assert_eq!(app.config.drafts.len(), 1, "draft persisted: {:?}", app.config.drafts);
+        assert_eq!(app.config.drafts[0].channel_id, 11);
+        assert_eq!(app.config.drafts[0].text, "half-typed thought");
+        assert_eq!(app.config.drafts[0].reply_to, Some(target.id));
+
+        // A fresh app built from that config restores the draft.
+        let waker: wcord_core::Waker = Arc::new(|| {});
+        let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
+        let mut config = test_config();
+        config.drafts = app.config.drafts.clone();
+        let mut app2 = crate::app::WcordApp::new(network, config, TextMeasurer::new(7.5, 9.6), waker);
+        app2.state.apply(&wcord_core::discord::gateway::GatewayEvent::GuildCreate(Box::new(
+            app.state.guilds.get(&10).unwrap().clone(),
+        )));
+        app2.select_channel(11);
+        assert_eq!(app2.composer.text, "half-typed thought", "draft restored into the composer");
+        assert_eq!(app2.reply_to.as_ref().map(|r| r.message_id), Some(target.id));
+
+        // Sending clears the persisted draft.
+        app2.send_composer();
+        assert!(app2.config.drafts.is_empty(), "sent draft no longer persisted");
+    }
+
+    #[test]
     fn quick_switcher_can_start_a_dm_with_a_friend() {
         use crate::app::Pending;
         use wcord_core::discord::model::Relationship;

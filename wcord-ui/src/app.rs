@@ -904,6 +904,25 @@ impl WcordApp {
         let collapsed_categories: std::collections::HashSet<Snowflake> =
             config.collapsed_categories.iter().copied().collect();
         let last_channel: HashMap<Snowflake, Snowflake> = config.last_channels.iter().copied().collect();
+        let restored_drafts: HashMap<Snowflake, Draft> = config
+            .drafts
+            .iter()
+            .map(|record| {
+                (
+                    record.channel_id,
+                    Draft {
+                        text: crate::widgets::TextInput::new(record.text.clone()),
+                        reply: record.reply_to.map(|message_id| ReplyTarget {
+                            channel_id: record.channel_id,
+                            message_id,
+                            author: record.reply_author.clone(),
+                        }),
+                        editing: None,
+                        attachments: record.attachments.clone(),
+                    },
+                )
+            })
+            .collect();
         // Layout uses the same glyph advances the renderer draws with.
         crate::widgets::set_global_measurer(measurer.clone());
         let themes = theme::discover(&themes_dir());
@@ -998,7 +1017,7 @@ impl WcordApp {
             quick_results: Vec::new(),
             quick_selected: 0,
             collapsed_categories,
-            drafts: std::collections::HashMap::new(),
+            drafts: restored_drafts,
             speaking: std::collections::HashMap::new(),
             user_volumes: std::collections::HashMap::new(),
             volume_drag_user: None,
@@ -2548,6 +2567,7 @@ impl WcordApp {
                 RestRequest::CreateForumPost { channel_id, name, content },
             );
             self.composer.clear();
+            self.clear_persisted_draft(channel_id);
             self.forum_title.clear();
             self.forum_create = false;
             self.forum_title_focus = false;
@@ -2632,6 +2652,7 @@ impl WcordApp {
                     .insert(channel_id, Instant::now() + std::time::Duration::from_secs(rate as u64));
             }
             self.composer.clear();
+            self.clear_persisted_draft(channel_id);
             self.poll_question.clear();
             for answer in &mut self.poll_answers {
                 answer.clear();
@@ -2726,6 +2747,7 @@ impl WcordApp {
         }
         self.composer.clear();
         self.reply_to = None;
+        self.clear_persisted_draft(channel_id);
         self.scroll.insert(channel_id, 0.0);
         self.dirty = true;
     }
@@ -3111,9 +3133,36 @@ impl WcordApp {
         };
         if draft.is_empty() {
             self.drafts.remove(&channel);
+            self.sync_persisted_draft(channel, None);
         } else {
+            let record = wcord_core::config::DraftRecord {
+                channel_id: channel,
+                text: draft.text.text.clone(),
+                reply_to: draft.reply.as_ref().map(|r| r.message_id),
+                reply_author: draft.reply.as_ref().map(|r| r.author.clone()).unwrap_or_default(),
+                attachments: draft.attachments.clone(),
+            };
             self.drafts.insert(channel, draft);
+            self.sync_persisted_draft(channel, Some(record));
         }
+    }
+
+    /// Mirror one channel's draft into config (writing only on change).
+    fn sync_persisted_draft(&mut self, channel: Snowflake, record: Option<wcord_core::config::DraftRecord>) {
+        let before = self.config.drafts.clone();
+        self.config.drafts.retain(|d| d.channel_id != channel);
+        if let Some(record) = record {
+            self.config.drafts.push(record);
+        }
+        if self.config.drafts != before {
+            self.save_config();
+        }
+    }
+
+    /// Drop any persisted draft for a channel (after its message sent).
+    fn clear_persisted_draft(&mut self, channel: Snowflake) {
+        self.drafts.remove(&channel);
+        self.sync_persisted_draft(channel, None);
     }
 
     /// Show or hide the sticker picker above the composer.
