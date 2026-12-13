@@ -2430,6 +2430,22 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Cycle the active guild by `delta` along the rail order (Alt+arrows).
+    pub fn cycle_guild(&mut self, delta: isize) {
+        let order = &self.state.guild_order;
+        if order.is_empty() {
+            return;
+        }
+        let cur = self
+            .active_guild
+            .and_then(|active| order.iter().position(|id| *id == active))
+            .map(|i| i as isize)
+            .unwrap_or(if delta >= 0 { -1 } else { 0 });
+        let next = (cur + delta).rem_euclid(order.len() as isize) as usize;
+        let guild_id = order[next];
+        self.select_guild(Some(guild_id));
+    }
+
     pub fn select_guild(&mut self, guild_id: Option<Snowflake>) {
         self.friends_open = false;
         self.active_guild = guild_id;

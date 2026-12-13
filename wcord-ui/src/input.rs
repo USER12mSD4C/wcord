@@ -181,6 +181,7 @@ impl WcordApp {
     fn on_key(&mut self, key: &KeyEvent) {
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
+        let alt = self.modifiers.alt_key();
 
         // A right-click menu is the topmost surface: Esc closes it.
         if self.context_menu.is_some() {
@@ -462,6 +463,21 @@ impl WcordApp {
             }
             self.dirty = true;
             return;
+        }
+
+        // Alt+arrows cycle servers, like Discord.
+        if alt && self.screen == Screen::Main {
+            match &key.logical_key {
+                Key::Named(NamedKey::ArrowRight) => {
+                    self.cycle_guild(1);
+                    return;
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    self.cycle_guild(-1);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         if ctrl {
@@ -3744,6 +3760,28 @@ mod tests {
         assert_eq!(app.voice_channel, Some(9101));
         assert!(app.call.is_some(), "demo call present");
         assert!(app.incoming_caller().is_none(), "we are in the demo call, not ringing");
+    }
+
+    #[test]
+    fn cycle_guild_wraps_around_the_rail() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let guild2: Guild = serde_json::from_value(serde_json::json!({
+            "id": "20", "name": "Other",
+            "channels": [{"id": "24", "type": 0, "name": "general", "guild_id": "20", "position": 0}],
+            "members": [], "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild2)));
+        app.active_guild = Some(10);
+        app.cycle_guild(1);
+        assert_eq!(app.active_guild, Some(20));
+        app.cycle_guild(1);
+        assert_eq!(app.active_guild, Some(10), "wraps forward");
+        app.cycle_guild(-1);
+        assert_eq!(app.active_guild, Some(20), "wraps backward");
     }
 
     #[test]
