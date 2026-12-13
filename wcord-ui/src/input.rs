@@ -2429,6 +2429,15 @@ impl WcordApp {
                 )
                 .danger(),
             );
+        } else if let Some((None, _)) =
+            self.hit.guild_buttons.iter().find(|(id, rect)| id.is_none() && rect.contains(position)).cloned()
+        {
+            use crate::app::{ContextAction, ContextEntry, ContextIcon};
+            entries.push(ContextEntry::new(
+                "Mark all DMs as read",
+                ContextIcon::MarkRead,
+                ContextAction::MarkAllDmsRead,
+            ));
         } else if let Some((Some(guild), _)) =
             self.hit.guild_buttons.iter().find(|(_, rect)| rect.contains(position)).cloned()
         {
@@ -2543,6 +2552,7 @@ impl WcordApp {
             ContextAction::TimeoutMember(_) => {}
             ContextAction::MarkChannelRead(channel) => self.mark_channel_read(channel),
             ContextAction::MarkGuildRead(guild) => self.mark_guild_read(guild),
+            ContextAction::MarkAllDmsRead => self.mark_all_dms_read(),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::RenameGroupDm(channel) => self.begin_rename_dm(channel),
             ContextAction::ForwardMessage { channel, message } => self.begin_forward(channel, message),
@@ -3578,6 +3588,31 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::Ack)),
             "an ack request was queued for the server"
         );
+    }
+
+    #[test]
+    fn mark_all_dms_read_clears_unread_and_acks() {
+        use crate::app::{ContextAction, Pending};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Channel, Message};
+
+        let mut app = chat_app();
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "31", "channel_id": "30", "content": "hey",
+            "author": {"id": "2", "username": "bob"},
+            "timestamp": "2026-12-08T15:52:20.123000+00:00"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        assert!(app.state.unread(30) > 0, "DM starts unread");
+        app.run_context_action(ContextAction::MarkAllDmsRead);
+        assert_eq!(app.state.unread(30), 0);
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Ack)));
     }
 
     #[test]

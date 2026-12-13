@@ -173,6 +173,7 @@ pub enum ContextAction {
     ViewPins { channel: Snowflake },
     MarkChannelRead(Snowflake),
     MarkGuildRead(Snowflake),
+    MarkAllDmsRead,
     CloseDm(Snowflake),
     RenameGroupDm(Snowflake),
     ForwardMessage { channel: Snowflake, message: Snowflake },
@@ -2437,8 +2438,19 @@ impl WcordApp {
     /// Mark every unread channel in a guild read, acknowledging each on
     /// the server (bypassing the single-channel ack throttle).
     pub fn mark_guild_read(&mut self, guild_id: Snowflake) {
+        let channels = self.state.guild_channels(guild_id);
+        self.mark_channels_read(&channels);
+    }
+
+    /// Mark every unread DM/GC read, acknowledging each on the server.
+    pub fn mark_all_dms_read(&mut self) {
+        let channels = self.state.dm_channels();
+        self.mark_channels_read(&channels);
+    }
+
+    fn mark_channels_read(&mut self, channels: &[Snowflake]) {
         let mut acked = 0;
-        for channel_id in self.state.guild_channels(guild_id) {
+        for &channel_id in channels {
             let Some(channel) = self.state.channel(channel_id) else { continue };
             if !channel.is_text_like() || self.state.unread(channel_id) == 0 && self.state.mentions(channel_id) == 0 {
                 continue;
