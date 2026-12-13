@@ -1225,13 +1225,16 @@ impl WcordApp {
             paint.text_top(list.x + 8.0, list.y + 10.0, "No matching channels.", 12.0, self.theme.text_muted, false);
         }
         let mut ry = list.y;
-        for (dest_id, label, sublabel) in &destinations {
+        for (index, (dest_id, label, sublabel)) in destinations.iter().enumerate() {
             if ry + 38.0 > list.bottom() {
                 break;
             }
             let row = Rect::new(list.x, ry, list.w, 34.0);
             if hovered(self.mouse, row) {
                 paint.rounded(row, 6.0, self.theme.background_hover);
+            }
+            if self.forward_nav && self.forward_selected == index {
+                paint.bordered(row, 6.0, [0.0; 4], 2.0, self.theme.accent);
             }
             paint.text_clipped(row.x + 10.0, row.y + 9.0 + 13.0 * ASCENT, label, 13.0, self.theme.text_normal, false, row.w - 20.0);
             paint.text_top(row.right() - 150.0, row.y + 10.0, sublabel, 10.0, self.theme.text_muted, false);

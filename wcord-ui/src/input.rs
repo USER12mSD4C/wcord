@@ -221,11 +221,22 @@ impl WcordApp {
         if self.forward_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.forward_picker = None,
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(dest) = self.forward_chosen_id() {
+                        self.send_forward(dest);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => self.forward_move_selection(1),
+                Key::Named(NamedKey::ArrowUp) => self.forward_move_selection(-1),
                 Key::Named(NamedKey::Backspace) => {
                     if let Some((_, _, input)) = &mut self.forward_picker { input.backspace(); }
+                    self.forward_nav = false;
+                    self.forward_selected = 0;
                 }
                 Key::Named(NamedKey::Delete) => {
                     if let Some((_, _, input)) = &mut self.forward_picker { input.delete(); }
+                    self.forward_nav = false;
+                    self.forward_selected = 0;
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
                     if let Some((_, _, input)) = &mut self.forward_picker { input.left(); }
@@ -243,6 +254,8 @@ impl WcordApp {
                     if let Some(text) = &key.text {
                         if !text.chars().any(|c| c.is_control()) {
                             if let Some((_, _, input)) = &mut self.forward_picker { input.insert(text); }
+                            self.forward_nav = false;
+                            self.forward_selected = 0;
                         }
                     }
                 }
@@ -4707,6 +4720,30 @@ mod tests {
         let btn30 = app.hit.share_fps30;
         app.on_click(glam::Vec2::new(btn30.x + 10.0, btn30.y + 10.0));
         assert_eq!(app.config.share_fps, 30);
+    }
+
+    #[test]
+    fn forward_picker_keyboard_navigation_chooses_destination() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::Channel;
+
+        let mut app = chat_app();
+        let dm: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 1, "recipients": [{"id": "2", "username": "bob"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(dm);
+        app.begin_forward(11, 20);
+        assert_eq!(app.forward_chosen_id(), None, "no choice before navigation");
+        app.forward_move_selection(1);
+        let dests = app.forward_destinations("");
+        assert_eq!(app.forward_chosen_id(), Some(dests[1].0));
+        app.forward_move_selection(-1);
+        assert_eq!(app.forward_chosen_id(), Some(dests[0].0));
+        let chosen = app.forward_chosen_id().unwrap();
+        app.send_forward(chosen);
+        assert!(app.forward_picker.is_none());
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)));
     }
 
     #[test]

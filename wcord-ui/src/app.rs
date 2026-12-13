@@ -737,6 +737,9 @@ pub struct WcordApp {
     pub folder_rename: Option<(usize, TextInput)>,
     /// Forward-message picker: (source channel, message, search input).
     pub forward_picker: Option<(Snowflake, Snowflake, TextInput)>,
+    /// Keyboard-navigation cursor for the forward picker.
+    pub forward_selected: usize,
+    pub forward_nav: bool,
     pub gif_picker: Option<GifPicker>,
     /// Add-server dialog (invite join or server discovery).
     pub add_server: Option<AddServer>,
@@ -991,6 +994,8 @@ impl WcordApp {
             rename_dm: None,
             folder_rename: None,
             forward_picker: None,
+            forward_selected: 0,
+            forward_nav: false,
             gif_picker: None,
             add_server: None,
             voice_channel: None,
@@ -3999,7 +4004,33 @@ impl WcordApp {
     /// Open the forward picker for a message.
     pub fn begin_forward(&mut self, channel_id: Snowflake, message_id: Snowflake) {
         self.forward_picker = Some((channel_id, message_id, TextInput::default()));
+        self.forward_selected = 0;
+        self.forward_nav = false;
         self.dirty = true;
+    }
+
+    /// Move the forward picker's keyboard cursor by `dy` rows.
+    pub fn forward_move_selection(&mut self, dy: isize) {
+        let Some((_, _, input)) = &self.forward_picker else { return };
+        let len = self.forward_destinations(&input.text).len();
+        if len == 0 {
+            return;
+        }
+        self.forward_nav = true;
+        let cur = (self.forward_selected as isize + dy).clamp(0, len as isize - 1);
+        self.forward_selected = cur as usize;
+        self.dirty = true;
+    }
+
+    /// Destination under the keyboard cursor, if navigation is active.
+    pub fn forward_chosen_id(&self) -> Option<Snowflake> {
+        if !self.forward_nav {
+            return None;
+        }
+        let (_, _, input) = self.forward_picker.as_ref()?;
+        self.forward_destinations(&input.text)
+            .get(self.forward_selected)
+            .map(|(id, _, _)| *id)
     }
 
     /// Forward the picked message into `dest_channel_id`.
