@@ -10,6 +10,7 @@ use std::ffi::{c_void, CString};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -422,6 +423,9 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
             audio_stream: None,
             audio_tb: AVRational { num: 0, den: 0 },
             audio_first_duration: 0,
+            play_started: None,
+            video_base: None,
+            audio_base: None,
         };
         if avcodec_parameters_to_context(context, (*stream).codecpar) < 0 {
             return Err("could not copy codec parameters".into());
@@ -463,6 +467,12 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
         let started = Instant::now();
         let mut next_frame_at = started;
         let mut generation = 0u64;
+        // Packet timestamps in presentation order, attributed to decoded
+        // frames FIFO (frames emerge in PTS order; one packet = one frame
+        // for the codecs we play). libavutil 60 dropped
+        // av_frame_get_best_effort_timestamp, so packet PTS is the source.
+        let mut video_pts: VecDeque<f64> = VecDeque::new();
+        let mut audio_pts: VecDeque<f64> = VecDeque::new();
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -473,10 +483,16 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                 break;
             }
             if (*packet).stream_index == index {
+                if let Some(sec) = pts_seconds((*packet).pts, (*stream).time_base) {
+                    video_pts.push_back(sec);
+                }
                 avcodec_send_packet(context, packet);
             } else if cleanup.audio_context.is_some() && (*packet).stream_index == audio_index {
                 if cleanup.audio_first_duration == 0 {
                     cleanup.audio_first_duration = (*packet).duration;
+                }
+                if let Some(sec) = pts_seconds((*packet).pts, cleanup.audio_tb) {
+                    audio_pts.push_back(sec);
                 }
                 let audio_context = cleanup.audio_context.unwrap();
                 avcodec_send_packet(audio_context, packet);
@@ -484,7 +500,8 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Err(error) = play_audio_frame(&mut cleanup, audio_frame) {
+                    let sec = audio_pts.pop_front();
+                    if let Err(error) = play_audio_frame(&mut cleanup, audio_frame, sec, &stop) {
                         // A broken audio track must never kill the video:
                         // drop it and keep decoding frames silently.
                         log::warn!("video audio disabled: {error}");
@@ -532,6 +549,20 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                 sws_freeContext(scale);
                 let _ = &mut destination;
                 generation += 1;
+                // Pace by PTS when the stream carries timestamps (the
+                // common case); fall back to frame-rate pacing below.
+                let frame_sec = video_pts.pop_front();
+                if let Some(sec) = frame_sec {
+                    if cleanup.video_base.is_none() {
+                        cleanup.video_base = Some(sec);
+                    }
+                    if cleanup.play_started.is_none() {
+                        cleanup.play_started = Some(Instant::now());
+                    }
+                    let base = timeline_base(cleanup.video_base, cleanup.audio_base);
+                    let clock = cleanup.play_started.as_mut().expect("just set");
+                    pace_to(clock, sec, base, Duration::ZERO, &stop);
+                }
                 if let Ok(mut shared) = slot.lock() {
                     if stop.load(Ordering::Relaxed) {
                         return Ok(());
@@ -544,13 +575,15 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                     });
                 }
                 waker();
-                // Pace to the stream's frame rate, but never fall behind.
-                next_frame_at += interval;
-                let now = Instant::now();
-                if next_frame_at > now {
-                    std::thread::sleep(next_frame_at - now);
-                } else if now - next_frame_at > Duration::from_millis(500) {
-                    next_frame_at = now;
+                if frame_sec.is_none() {
+                    // No timestamps: pace to the stream's frame rate.
+                    next_frame_at += interval;
+                    let now = Instant::now();
+                    if next_frame_at > now {
+                        std::thread::sleep(next_frame_at - now);
+                    } else if now - next_frame_at > Duration::from_millis(500) {
+                        next_frame_at = now;
+                    }
                 }
             }
         }
@@ -567,7 +600,8 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if play_audio_frame(&mut cleanup, audio_frame).is_err() {
+                let sec = audio_pts.pop_front();
+                if play_audio_frame(&mut cleanup, audio_frame, sec, &stop).is_err() {
                     break;
                 }
             }
@@ -724,6 +758,11 @@ struct DecoderCleanup {
     /// input sample rate of the resampler.
     audio_tb: AVRational,
     audio_first_duration: i64,
+    /// A/V sync state: playback clock origin and each stream's first
+    /// timestamp (seconds), established by whichever stream arrives first.
+    play_started: Option<Instant>,
+    video_base: Option<f64>,
+    audio_base: Option<f64>,
 }
 
 /// Decode and play any audio file with libavformat/libavcodec: voice
@@ -749,6 +788,9 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
             audio_stream: None,
             audio_tb: AVRational { num: 0, den: 0 },
             audio_first_duration: 0,
+            play_started: None,
+            video_base: None,
+            audio_base: None,
         };
         if avformat_find_stream_info(format, std::ptr::null_mut()) < 0 {
             return Err("could not read audio info".into());
@@ -777,6 +819,7 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
         }
         cleanup.audio_frame = Some(frame);
         cleanup.packet = Some(packet);
+        let mut audio_pts: VecDeque<f64> = VecDeque::new();
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -789,19 +832,24 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
                 if cleanup.audio_first_duration == 0 {
                     cleanup.audio_first_duration = (*packet).duration;
                 }
+                if let Some(sec) = pts_seconds((*packet).pts, cleanup.audio_tb) {
+                    audio_pts.push_back(sec);
+                }
                 avcodec_send_packet(context, packet);
                 while avcodec_receive_frame(context, frame) >= 0 {
                     if stop.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    play_audio_frame(&mut cleanup, frame)?;
+                    let sec = audio_pts.pop_front();
+                    play_audio_frame(&mut cleanup, frame, sec, stop)?;
                 }
             }
             av_packet_unref(packet);
         }
         avcodec_send_packet(context, std::ptr::null());
         while avcodec_receive_frame(context, frame) >= 0 {
-            play_audio_frame(&mut cleanup, frame)?;
+            let sec = audio_pts.pop_front();
+            play_audio_frame(&mut cleanup, frame, sec, stop)?;
         }
         Ok(())
     }
@@ -838,6 +886,50 @@ fn stream_rate(time_base: AVRational, first_duration: i64, nb_samples: i32) -> i
         return time_base.den;
     }
     48_000
+}
+
+/// Frame timestamp in seconds, or None for AV_NOPTS_VALUE / bad time_base.
+fn pts_seconds(pts: i64, time_base: AVRational) -> Option<f64> {
+    if pts == i64::MIN || time_base.num <= 0 || time_base.den <= 0 {
+        return None;
+    }
+    Some(pts as f64 * time_base.num as f64 / time_base.den as f64)
+}
+
+/// Common timeline origin for A/V sync: the earlier of the two streams'
+/// first timestamps (both are normally ~0 in an MP4).
+fn timeline_base(video_base: Option<f64>, audio_base: Option<f64>) -> f64 {
+    match (video_base, audio_base) {
+        (Some(v), Some(a)) => v.min(a),
+        (Some(v), None) => v,
+        (None, Some(a)) => a,
+        (None, None) => 0.0,
+    }
+}
+
+/// Sleep until the playback clock reaches `sec` (minus `lead`, used to
+/// keep audio slightly ahead of the display). Falls badly behind
+/// (>500 ms) or faces a >2 s gap: resync the clock instead of sleeping.
+fn pace_to(started: &mut Instant, sec: f64, base: f64, lead: Duration, stop: &AtomicBool) {
+    let offset = Duration::from_secs_f64((sec - base).clamp(0.0, 86_400.0)).saturating_sub(lead);
+    loop {
+        let now = Instant::now();
+        let target = started.checked_add(offset).unwrap_or(now);
+        if target <= now {
+            if now.duration_since(target) > Duration::from_millis(500) {
+                *started = now.checked_sub(offset).unwrap_or(now);
+            }
+            return;
+        }
+        if target.duration_since(now) > Duration::from_secs(2) {
+            *started = now.checked_sub(offset).unwrap_or(now);
+            return;
+        }
+        std::thread::sleep((target - now).min(Duration::from_millis(10)));
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+    }
 }
 
 /// Configure a resampler for this frame: source format/channels from the
@@ -976,6 +1068,9 @@ pub fn decode_audio_track_pcm(path: &std::path::Path, stop: &AtomicBool) -> Resu
             audio_stream: None,
             audio_tb: AVRational { num: 0, den: 0 },
             audio_first_duration: 0,
+            play_started: None,
+            video_base: None,
+            audio_base: None,
         };
         if cleanup.audio_frame == Some(std::ptr::null_mut()) || cleanup.packet == Some(std::ptr::null_mut()) {
             return Err("could not allocate audio buffers".into());
@@ -1017,8 +1112,26 @@ pub fn decode_audio_track_pcm(path: &std::path::Path, stop: &AtomicBool) -> Resu
 
 /// Decode one audio frame, resample it to 48 kHz stereo S16 and write it to
 /// PulseAudio. The stream is opened on the first frame.
-fn play_audio_frame(cleanup: &mut DecoderCleanup, frame: *mut AVFrame) -> Result<(), String> {
+fn play_audio_frame(
+    cleanup: &mut DecoderCleanup,
+    frame: *mut AVFrame,
+    frame_sec: Option<f64>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
     unsafe {
+        // Pace by PTS (250 ms of lead keeps the PulseAudio buffer fed
+        // without letting audio drift ahead of the picture).
+        if let Some(sec) = frame_sec {
+            if cleanup.audio_base.is_none() {
+                cleanup.audio_base = Some(sec);
+            }
+            if cleanup.play_started.is_none() {
+                cleanup.play_started = Some(Instant::now());
+            }
+            let base = timeline_base(cleanup.video_base, cleanup.audio_base);
+            let started = cleanup.play_started.as_mut().expect("just set");
+            pace_to(started, sec, base, Duration::from_millis(250), stop);
+        }
         if cleanup.audio_stream.is_none() {
             let mut error = 0i32;
             let spec = crate::pulse::PaSampleSpec { format: 3 /* S16LE */, rate: 48_000, channels: 2 };
@@ -1106,6 +1219,41 @@ mod tests {
         // No usable timing information: assume 48 kHz.
         assert_eq!(stream_rate(AVRational { num: 0, den: 0 }, 0, 0), 48_000);
         assert_eq!(stream_rate(tb, 0, 1024), 44_100, "unit time_base falls back to den");
+    }
+
+    #[test]
+    fn pts_and_timeline_helpers() {
+        let tb = AVRational { num: 1, den: 44_100 };
+        assert!((pts_seconds(1024, tb).unwrap() - 0.02322).abs() < 0.0001);
+        assert_eq!(pts_seconds(i64::MIN, tb), None, "AV_NOPTS_VALUE");
+        assert_eq!(pts_seconds(1024, AVRational { num: 0, den: 0 }), None);
+        assert_eq!(timeline_base(Some(0.03), Some(0.01)), 0.01);
+        assert_eq!(timeline_base(Some(0.03), None), 0.03);
+        assert_eq!(timeline_base(None, None), 0.0);
+    }
+
+    #[test]
+    fn pace_to_resyncs_instead_of_sleeping_forever() {
+        let stop = AtomicBool::new(false);
+        // Clock started 20 s ago but frame is only at 10 s: way behind.
+        let mut started = Instant::now() - Duration::from_secs(20);
+        pace_to(&mut started, 10.0, 0.0, Duration::ZERO, &stop);
+        let drift = Instant::now().duration_since(started);
+        assert!(
+            drift > Duration::from_secs(9) && drift < Duration::from_secs(11),
+            "clock resynced so the target is now, drift = {drift:?}"
+        );
+        // A >2 s gap ahead resyncs instead of sleeping through it: the
+        // call itself returns immediately (clock origin shifts so the
+        // target becomes now).
+        let mut started = Instant::now();
+        let called_at = Instant::now();
+        pace_to(&mut started, 3600.0, 0.0, Duration::ZERO, &stop);
+        assert!(
+            called_at.elapsed() < Duration::from_secs(2),
+            "far-future target resyncs immediately, took {:?}",
+            called_at.elapsed()
+        );
     }
 
     #[test]
