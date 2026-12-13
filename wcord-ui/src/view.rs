@@ -388,6 +388,12 @@ struct ImagePlan {
 
 /// Layout height for an inline image: fit width 360 by aspect ratio when
 /// the server told us the dimensions, clamped to a sane range.
+/// `m:ss` for the video progress readout.
+fn fmt_elapsed(sec: f64) -> String {
+    let total = sec.max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
 fn image_slot_h(width: Option<u32>, height: Option<u32>) -> f32 {
     match (width, height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => (360.0 * h as f32 / w as f32).clamp(56.0, 300.0) + 4.0,
@@ -1913,10 +1919,19 @@ impl WcordApp {
     /// that is re-uploaded whenever the decoder publishes a new generation.
     fn draw_video(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(video) = &self.video else { return };
-        let (texture_id, name) = (video.texture_id, video.name.clone());
-        let frame = video.slot.lock().ok().and_then(|shared| shared.frame.clone());
+        let (texture_id, name, paused) = (video.texture_id, video.name.clone(), video.paused);
+        let (frame, position_sec, duration_sec, finished) = match video.slot.lock() {
+            Ok(shared) => (
+                shared.frame.clone(),
+                shared.position_sec,
+                shared.duration_sec,
+                shared.finished,
+            ),
+            Err(_) => (None, 0.0, 0.0, false),
+        };
         paint.rect(screen, [0.0, 0.0, 0.0, 0.92]);
-        if let Some(frame) = frame {
+        let mut bar_area: Option<Rect> = None;
+        if let Some(frame) = &frame {
             let area = screen.inset(56.0);
             let scale = (area.w / frame.width as f32).min(area.h / frame.height as f32);
             let draw = Rect::new(
@@ -1932,11 +1947,12 @@ impl WcordApp {
                 draw,
                 frame.width,
                 frame.height,
-                frame.rgba,
+                frame.rgba.clone(),
                 [1.0; 4],
                 4.0,
                 frame.generation,
             );
+            bar_area = Some(draw);
             if let Some(video) = &mut self.video {
                 video.generation = frame.generation;
             }
@@ -1944,10 +1960,46 @@ impl WcordApp {
             paint.centered_text(screen.x + screen.w / 2.0, screen.y + screen.h / 2.0, "loading video...", 14.0, [1.0; 4], false);
         }
         paint.text_top(16.0, 14.0, &name, 13.0, [1.0; 4], false);
+        if duration_sec > 0.0 {
+            let time = format!("{} / {}", fmt_elapsed(position_sec), fmt_elapsed(duration_sec));
+            paint.text_top(16.0, 36.0, &time, 11.0, self.theme.text_muted, false);
+        }
         let stop = Rect::new(screen.right() - 96.0, 14.0, 82.0, 26.0);
         paint.rounded(stop, 5.0, with_alpha(self.theme.danger, 0.85));
         paint.text_in(stop, "stop", 11.0, [1.0; 4], false, stop.w);
         self.hit.video_stop = stop;
+        let pause = Rect::new(screen.right() - 96.0 - 90.0, 14.0, 82.0, 26.0);
+        paint.rounded(pause, 5.0, self.theme.background_tertiary);
+        let pause_label = if finished {
+            "replay"
+        } else if paused {
+            "play"
+        } else {
+            "pause"
+        };
+        paint.text_in(pause, pause_label, 11.0, [1.0; 4], false, pause.w);
+        self.hit.video_pause = pause;
+        self.hit.video_seek = Rect::default();
+        if let Some(area) = bar_area {
+            if duration_sec > 0.0 {
+                let bar = Rect::new(area.x, area.bottom() + 12.0, area.w, 6.0);
+                paint.rounded(bar, 3.0, self.theme.background_tertiary);
+                let frac = (position_sec / duration_sec).clamp(0.0, 1.0) as f32;
+                if frac > 0.0 {
+                    paint.rounded(
+                        Rect::new(bar.x, bar.y, bar.w * frac, bar.h),
+                        3.0,
+                        self.theme.accent,
+                    );
+                }
+                paint.circle(
+                    Vec2::new(bar.x + bar.w * frac, bar.y + 3.0),
+                    5.0,
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+                self.hit.video_seek = Rect::new(bar.x, bar.y - 6.0, bar.w, 18.0);
+            }
+        }
     }
 
     /// Highlight the whole window while files are dragged over it.

@@ -837,8 +837,10 @@ fn video_overlay_publishes_frames_as_textures() {
         }),
         finished: false,
         error: None,
+        position_sec: 0.0,
+        duration_sec: 0.0,
     }));
-    app.video = Some(VideoView { name: "clip.mp4".into(), slot, texture_id: 777, generation: 0 });
+    app.video = Some(VideoView { name: "clip.mp4".into(), slot, texture_id: 777, generation: 0, paused: false });
     let mut canvas = test_canvas();
     app.draw(&mut canvas);
     assert!(

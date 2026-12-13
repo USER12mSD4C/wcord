@@ -1687,8 +1687,19 @@ impl WcordApp {
         self.dragging_category = false;
         self.drag_folder = None;
         self.dragging_folder = false;
-        // Video playback is modal: any click stops it.
+        // Video playback is modal: pause/seek clicks are handled, any
+        // other click stops it.
         if self.video.is_some() {
+            if self.hit.video_pause.w > 0.0 && self.hit.video_pause.contains(position) {
+                self.toggle_video_pause();
+                return;
+            }
+            if self.hit.video_seek.w > 0.0 && self.hit.video_seek.contains(position) {
+                let rect = self.hit.video_seek;
+                let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
+                self.seek_video(fraction);
+                return;
+            }
             self.stop_video();
             return;
         }
@@ -6161,5 +6172,53 @@ mod tests {
         let ids: Vec<u64> = app.archived_threads.iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![40, 41], "pages appended, duplicates dropped");
         assert!(!app.archived_has_more);
+    }
+
+    #[test]
+    fn video_controls_pause_and_seek() {
+        use crate::app::VideoView;
+        use std::sync::{Arc, Mutex};
+        use wcord_core::video::{VideoFrame, VideoShared, VideoSlot};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let slot: VideoSlot = Arc::new(Mutex::new(VideoShared {
+            frame: Some(VideoFrame {
+                width: 320,
+                height: 240,
+                rgba: Arc::from(vec![128u8; 320 * 240 * 4].into_boxed_slice()),
+                generation: 3,
+            }),
+            position_sec: 25.0,
+            duration_sec: 100.0,
+            ..VideoShared::default()
+        }));
+        app.video = Some(VideoView {
+            name: "clip.mp4".into(),
+            slot,
+            texture_id: 7,
+            generation: 0,
+            paused: false,
+        });
+        app.draw(&mut canvas);
+        assert!(app.hit.video_pause.w > 0.0, "pause button drawn");
+        assert!(app.hit.video_seek.w > 0.0, "progress bar drawn");
+
+        // Pause toggles instead of stopping the modal playback.
+        let pause = app.hit.video_pause;
+        app.on_click(glam::Vec2::new(pause.x + 4.0, pause.y + 4.0));
+        assert!(app.video.is_some(), "still playing (paused), not stopped");
+        assert!(app.video.as_ref().unwrap().paused);
+        assert!(app.video_player.is_paused());
+
+        // Clicking the bar at 75% seeks to 75 s of 100 s.
+        let bar = app.hit.video_seek;
+        app.on_click(glam::Vec2::new(bar.x + bar.w * 0.75, bar.y + 4.0));
+        let seek = app.video_player.peek_seek().expect("seek queued");
+        assert!((seek - 75.0).abs() < 0.01, "seek target ≈75s, got {seek}");
+
+        // Any other click still stops playback (modal behavior kept).
+        app.on_click(glam::Vec2::new(10.0, 10.0));
+        assert!(app.video.is_none(), "click elsewhere stops the video");
     }
 }

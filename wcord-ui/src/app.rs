@@ -525,6 +525,7 @@ pub struct VideoView {
     pub texture_id: u32,
     /// Last frame generation handed to the renderer.
     pub generation: u64,
+    pub paused: bool,
 }
 
 /// What a button on a friend-list entry does.
@@ -667,6 +668,8 @@ pub struct Hitboxes {
     pub attachment_buttons: Vec<(String, String, MediaKind, Rect)>,
     pub audio_stop: Rect,
     pub video_stop: Rect,
+    pub video_pause: Rect,
+    pub video_seek: Rect,
     pub call_button: Rect,
     pub call_accept: Rect,
     pub call_decline: Rect,
@@ -3381,6 +3384,7 @@ impl WcordApp {
             slot,
             texture_id: crate::media::url_id(&format!("video:{url}")),
             generation: 0,
+            paused: false,
         });
         self.dirty = true;
     }
@@ -3389,6 +3393,31 @@ impl WcordApp {
         self.video_player.stop();
         self.video = None;
         self.dirty = true;
+    }
+
+    /// Pause/resume playback; on a finished video this replays from 0.
+    pub fn toggle_video_pause(&mut self) {
+        let Some(video) = &mut self.video else { return };
+        let finished = video.slot.lock().map(|shared| shared.finished).unwrap_or(false);
+        if finished {
+            self.video_player.seek_to(0.0);
+            video.paused = false;
+            self.video_player.set_paused(false);
+        } else {
+            video.paused = !video.paused;
+            self.video_player.set_paused(video.paused);
+        }
+        self.dirty = true;
+    }
+
+    /// Seek to a fraction (0..1) of the video's duration.
+    pub fn seek_video(&mut self, fraction: f32) {
+        let Some(video) = &self.video else { return };
+        let duration = video.slot.lock().map(|shared| shared.duration_sec).unwrap_or(0.0);
+        if duration > 0.0 {
+            self.video_player.seek_to(duration * fraction.clamp(0.0, 1.0) as f64);
+            self.dirty = true;
+        }
     }
 
     /// Drain decoder events.

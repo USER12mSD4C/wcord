@@ -40,6 +40,17 @@ struct AVFormatContext {
     ctx_flags: i32,
     nb_streams: u32,
     streams: *mut *mut AVStream,
+    // Fields between streams and url vary across libavformat versions;
+    // the offsets below match libavformat 62 (probed: duration holds
+    // 2_000_000 for a 2 s fixture at +104, followed by bit_rate).
+    _between0: *mut c_void,
+    _between1: *mut c_void,
+    _between2: *mut c_void,
+    _between3: *mut c_void,
+    url: *const i8,
+    start_time: i64,
+    /// In AV_TIME_BASE units (microseconds); AV_NOPTS_VALUE when unknown.
+    duration: i64,
 }
 
 #[repr(C)]
@@ -125,6 +136,14 @@ extern "C" {
         flags: i32,
     ) -> i32;
     fn av_read_frame(context: *mut AVFormatContext, packet: *mut AVPacket) -> i32;
+    fn avformat_seek_file(
+        context: *mut AVFormatContext,
+        stream_index: i32,
+        min_ts: i64,
+        ts: i64,
+        max_ts: i64,
+        flags: i32,
+    ) -> i32;
     fn avformat_close_input(context: *mut *mut AVFormatContext);
     fn av_guess_frame_rate(context: *mut AVFormatContext, stream: *mut AVStream, frame: *mut AVFrame) -> AVRational;
 }
@@ -137,6 +156,7 @@ extern "C" {
     fn avcodec_send_packet(context: *mut AVCodecContext, packet: *const AVPacket) -> i32;
     fn avcodec_receive_frame(context: *mut AVCodecContext, frame: *mut AVFrame) -> i32;
     fn avcodec_free_context(context: *mut *mut AVCodecContext);
+    fn avcodec_flush_buffers(context: *mut AVCodecContext);
     fn av_packet_alloc() -> *mut AVPacket;
     fn av_packet_free(packet: *mut *mut AVPacket);
     fn av_packet_unref(packet: *mut AVPacket);
@@ -234,6 +254,10 @@ pub struct VideoShared {
     pub frame: Option<VideoFrame>,
     pub finished: bool,
     pub error: Option<String>,
+    /// Playback position of the latest frame, seconds from the start.
+    pub position_sec: f64,
+    /// Container duration in seconds (0 when unknown).
+    pub duration_sec: f64,
 }
 
 pub type VideoSlot = Arc<Mutex<VideoShared>>;
@@ -256,6 +280,8 @@ pub struct VideoPlayer {
     commands: Sender<VideoCommand>,
     events: Receiver<VideoEvent>,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    seek: Arc<Mutex<Option<f64>>>,
 }
 
 impl VideoPlayer {
@@ -264,16 +290,24 @@ impl VideoPlayer {
         let (event_tx, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let worker_paused = paused.clone();
+        let seek = Arc::new(Mutex::new(None));
+        let worker_seek = seek.clone();
         std::thread::Builder::new()
             .name("wcord-video".into())
-            .spawn(move || run_worker(command_rx, event_tx, worker_stop, waker))
+            .spawn(move || run_worker(command_rx, event_tx, worker_stop, worker_paused, worker_seek, waker))
             .expect("spawn video thread");
-        Self { commands, events, stop }
+        Self { commands, events, stop, paused, seek }
     }
 
     /// Start a video; returns the slot the decoder publishes frames into.
     pub fn play(&self, url: String, name: String) -> VideoSlot {
         self.stop.store(true, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Relaxed);
+        if let Ok(mut seek) = self.seek.lock() {
+            *seek = None;
+        }
         let slot: VideoSlot = Arc::new(Mutex::new(VideoShared::default()));
         let _ = self.commands.send(VideoCommand::Play { url, name, slot: slot.clone() });
         slot
@@ -281,6 +315,27 @@ impl VideoPlayer {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Ask the decoder to jump to `target_sec` (applied at the next
+    /// packet boundary; queues and the sync clock reset).
+    pub fn seek_to(&self, target_sec: f64) {
+        if let Ok(mut seek) = self.seek.lock() {
+            *seek = Some(target_sec.max(0.0));
+        }
+    }
+
+    /// The pending (not yet applied) seek target, if any.
+    pub fn peek_seek(&self) -> Option<f64> {
+        self.seek.lock().ok().and_then(|seek| *seek)
     }
 
     pub fn events(&self) -> Vec<VideoEvent> {
@@ -306,6 +361,8 @@ fn run_worker(
     commands: Receiver<VideoCommand>,
     events: Sender<VideoEvent>,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    seek: Arc<Mutex<Option<f64>>>,
     waker: Waker,
 ) {
     while let Ok(command) = commands.recv() {
@@ -315,7 +372,7 @@ fn run_worker(
                 let _ = events.send(VideoEvent::Started { name });
                 waker();
                 let result = download(&url).and_then(|path| {
-                    let result = decode_file(&path, &stop, &slot, &waker);
+                    let result = decode_file(&path, &stop, &paused, &seek, &slot, &waker);
                     let _ = std::fs::remove_file(&path);
                     result
                 });
@@ -375,7 +432,14 @@ fn fit_dimensions(width: u32, height: u32) -> (u32, u32) {
     (((width as f32 * scale) as u32).max(1), ((height as f32 * scale) as u32).max(1))
 }
 
-fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, waker: &Waker) -> Result<(), String> {
+fn decode_file(
+    path: &std::path::Path,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    seek: &Mutex<Option<f64>>,
+    slot: &VideoSlot,
+    waker: &Waker,
+) -> Result<(), String> {
     unsafe {
         let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "bad path".to_string())?;
         let mut format: *mut AVFormatContext = std::ptr::null_mut();
@@ -386,6 +450,15 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
         if avformat_find_stream_info(format, std::ptr::null_mut()) < 0 {
             avformat_close_input(&mut format);
             return Err("could not read video stream info".into());
+        }
+        let duration_sec = if (*format).duration > 0 {
+            let sec = (*format).duration as f64 / 1_000_000.0;
+            if sec < 86_400.0 { sec } else { 0.0 }
+        } else {
+            0.0
+        };
+        if let Ok(mut shared) = slot.lock() {
+            shared.duration_sec = duration_sec;
         }
         let mut codec: *const AVCodec = std::ptr::null();
         let index = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, &mut codec, 0);
@@ -474,10 +547,42 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
         // av_frame_get_best_effort_timestamp, so packet PTS is the source.
         let mut video_pts: VecDeque<f64> = VecDeque::new();
         let mut audio_pts: VecDeque<f64> = VecDeque::new();
+        // After a seek: decode-and-drop frames until each stream reaches
+        // the target (container seek lands on the preceding keyframe).
+        let mut video_discard_until: Option<f64> = None;
+        let mut audio_discard_until: Option<f64> = None;
 
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if let Some(target) = seek.lock().ok().and_then(|mut guard| guard.take()) {
+                let target_us = (target * 1_000_000.0) as i64;
+                if avformat_seek_file(format, -1, i64::MIN, target_us, i64::MAX, 0) >= 0 {
+                    avcodec_flush_buffers(context);
+                    if let Some(audio_context) = cleanup.audio_context {
+                        avcodec_flush_buffers(audio_context);
+                    }
+                    video_pts.clear();
+                    audio_pts.clear();
+                    video_discard_until = Some(target);
+                    audio_discard_until = Some(target);
+                    cleanup.video_base = None;
+                    cleanup.audio_base = None;
+                    cleanup.play_started = None;
+                    if let Some(mut swr) = cleanup.swr.take() {
+                        swr_free(&mut swr);
+                    }
+                    log::debug!("video seek to {target:.2}s");
+                } else {
+                    log::warn!("video seek to {target:.2}s failed");
+                }
             }
             let read = av_read_frame(format, packet);
             if read < 0 {
@@ -502,7 +607,13 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                         break;
                     }
                     let sec = audio_pts.pop_front();
-                    if let Err(error) = play_audio_frame(&mut cleanup, audio_frame, sec, &stop) {
+                    if let Some(until) = audio_discard_until {
+                        if sec.map(|value| value < until - 0.001).unwrap_or(false) {
+                            continue;
+                        }
+                        audio_discard_until = None;
+                    }
+                    if let Err(error) = play_audio_frame(&mut cleanup, audio_frame, sec, &stop, paused) {
                         // A broken audio track must never kill the video:
                         // drop it and keep decoding frames silently.
                         log::warn!("video audio disabled: {error}");
@@ -516,6 +627,13 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                 let received = avcodec_receive_frame(context, frame);
                 if received < 0 {
                     break;
+                }
+                let frame_sec = pop_min_pts(&mut video_pts);
+                if let Some(until) = video_discard_until {
+                    if frame_sec.map(|sec| sec < until - 0.001).unwrap_or(false) {
+                        continue;
+                    }
+                    video_discard_until = None;
                 }
                 let (source_w, source_h) = ((*frame).width.max(1), (*frame).height.max(1));
                 let (target_w, target_h) = fit_dimensions(source_w as u32, source_h as u32);
@@ -552,7 +670,6 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                 generation += 1;
                 // Pace by PTS when the stream carries timestamps (the
                 // common case); fall back to frame-rate pacing below.
-                let frame_sec = pop_min_pts(&mut video_pts);
                 if let Some(sec) = frame_sec {
                     if cleanup.video_base.is_none() {
                         cleanup.video_base = Some(sec);
@@ -562,7 +679,7 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                     }
                     let base = timeline_base(cleanup.video_base, cleanup.audio_base);
                     let clock = cleanup.play_started.as_mut().expect("just set");
-                    pace_to(clock, sec, base, Duration::ZERO, &stop);
+                    pace_to(clock, sec, base, Duration::ZERO, &stop, paused);
                 }
                 if let Ok(mut shared) = slot.lock() {
                     if stop.load(Ordering::Relaxed) {
@@ -574,6 +691,10 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                         rgba: Arc::from(rgba),
                         generation,
                     });
+                    if let Some(sec) = frame_sec {
+                        let base = timeline_base(cleanup.video_base, cleanup.audio_base);
+                        shared.position_sec = (sec - base).max(0.0);
+                    }
                 }
                 waker();
                 if frame_sec.is_none() {
@@ -602,7 +723,7 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                     break;
                 }
                 let sec = audio_pts.pop_front();
-                if play_audio_frame(&mut cleanup, audio_frame, sec, &stop).is_err() {
+                if play_audio_frame(&mut cleanup, audio_frame, sec, &stop, paused).is_err() {
                     break;
                 }
             }
@@ -821,6 +942,7 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
         cleanup.audio_frame = Some(frame);
         cleanup.packet = Some(packet);
         let mut audio_pts: VecDeque<f64> = VecDeque::new();
+        let paused = AtomicBool::new(false);
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -842,7 +964,7 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
                         return Ok(());
                     }
                     let sec = audio_pts.pop_front();
-                    play_audio_frame(&mut cleanup, frame, sec, stop)?;
+                    play_audio_frame(&mut cleanup, frame, sec, stop, &paused)?;
                 }
             }
             av_packet_unref(packet);
@@ -850,7 +972,7 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
         avcodec_send_packet(context, std::ptr::null());
         while avcodec_receive_frame(context, frame) >= 0 {
             let sec = audio_pts.pop_front();
-            play_audio_frame(&mut cleanup, frame, sec, stop)?;
+            play_audio_frame(&mut cleanup, frame, sec, stop, &paused)?;
         }
         Ok(())
     }
@@ -922,9 +1044,29 @@ fn timeline_base(video_base: Option<f64>, audio_base: Option<f64>) -> f64 {
 /// Sleep until the playback clock reaches `sec` (minus `lead`, used to
 /// keep audio slightly ahead of the display). Falls badly behind
 /// (>500 ms) or faces a >2 s gap: resync the clock instead of sleeping.
-fn pace_to(started: &mut Instant, sec: f64, base: f64, lead: Duration, stop: &AtomicBool) {
+fn pace_to(
+    started: &mut Instant,
+    sec: f64,
+    base: f64,
+    lead: Duration,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+) {
     let offset = Duration::from_secs_f64((sec - base).clamp(0.0, 86_400.0)).saturating_sub(lead);
     loop {
+        if paused.load(Ordering::Relaxed) {
+            // Freeze the clock while paused so resume continues in sync.
+            let pause_begin = Instant::now();
+            while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(shifted) = started.checked_add(pause_begin.elapsed()) {
+                *started = shifted;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+        }
         let now = Instant::now();
         let target = started.checked_add(offset).unwrap_or(now);
         if target <= now {
@@ -1129,6 +1271,7 @@ fn play_audio_frame(
     frame: *mut AVFrame,
     frame_sec: Option<f64>,
     stop: &AtomicBool,
+    paused: &AtomicBool,
 ) -> Result<(), String> {
     unsafe {
         // Pace by PTS (250 ms of lead keeps the PulseAudio buffer fed
@@ -1142,7 +1285,7 @@ fn play_audio_frame(
             }
             let base = timeline_base(cleanup.video_base, cleanup.audio_base);
             let started = cleanup.play_started.as_mut().expect("just set");
-            pace_to(started, sec, base, Duration::from_millis(250), stop);
+            pace_to(started, sec, base, Duration::from_millis(250), stop, paused);
         }
         if cleanup.audio_stream.is_none() {
             let mut error = 0i32;
@@ -1256,9 +1399,10 @@ mod tests {
     #[test]
     fn pace_to_resyncs_instead_of_sleeping_forever() {
         let stop = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
         // Clock started 20 s ago but frame is only at 10 s: way behind.
         let mut started = Instant::now() - Duration::from_secs(20);
-        pace_to(&mut started, 10.0, 0.0, Duration::ZERO, &stop);
+        pace_to(&mut started, 10.0, 0.0, Duration::ZERO, &stop, &paused);
         let drift = Instant::now().duration_since(started);
         assert!(
             drift > Duration::from_secs(9) && drift < Duration::from_secs(11),
@@ -1269,11 +1413,27 @@ mod tests {
         // target becomes now).
         let mut started = Instant::now();
         let called_at = Instant::now();
-        pace_to(&mut started, 3600.0, 0.0, Duration::ZERO, &stop);
+        pace_to(&mut started, 3600.0, 0.0, Duration::ZERO, &stop, &paused);
         assert!(
             called_at.elapsed() < Duration::from_secs(2),
             "far-future target resyncs immediately, took {:?}",
             called_at.elapsed()
+        );
+        // Pausing freezes the clock: unpausing shifts the origin forward
+        // by the paused span instead of jumping ahead.
+        let paused = Arc::new(AtomicBool::new(true));
+        let flip = paused.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            flip.store(false, Ordering::Relaxed);
+        });
+        let mut started = Instant::now();
+        let origin = started;
+        pace_to(&mut started, 0.0, 0.0, Duration::ZERO, &stop, &paused);
+        let shift = started.duration_since(origin);
+        assert!(
+            shift >= Duration::from_millis(50) && shift < Duration::from_secs(2),
+            "clock shifted by the paused span, shift = {shift:?}"
         );
     }
 
@@ -1337,12 +1497,47 @@ mod tests {
         let path = std::env::var("WCORD_VIDEO_FILE").expect("WCORD_VIDEO_FILE");
         let slot: VideoSlot = Arc::new(Mutex::new(VideoShared::default()));
         let stop = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+        let seek: Mutex<Option<f64>> = Mutex::new(None);
         let waker: Waker = Arc::new(|| {});
-        decode_file(std::path::Path::new(&path), &stop, &slot, &waker).expect("decode");
+        decode_file(std::path::Path::new(&path), &stop, &paused, &seek, &slot, &waker).expect("decode");
         let shared = slot.lock().unwrap();
         let frame = shared.frame.as_ref().expect("at least one frame");
         assert!(frame.width > 0 && frame.height > 0);
         assert_eq!(frame.rgba.len(), frame.width as usize * frame.height as usize * 4);
         assert!(frame.generation >= 1);
+        assert!(
+            (1.5..=2.6).contains(&shared.duration_sec),
+            "container duration published, got {}s",
+            shared.duration_sec
+        );
+        assert!(shared.position_sec > 1.5, "played to the end, position {}", shared.position_sec);
+    }
+
+    /// Seeking to 1 s before decoding a 2 s / 15 fps fixture yields
+    /// roughly half the frames of a full decode.
+    /// `WCORD_VIDEO_FILE=clip44.mp4 cargo test -p wcord-core seeks_in_a_real_mp4 -- --ignored`
+    #[test]
+    #[ignore = "needs WCORD_VIDEO_FILE with a real MP4 (2s, 15fps)"]
+    fn seeks_in_a_real_mp4() {
+        let path = std::env::var("WCORD_VIDEO_FILE").expect("WCORD_VIDEO_FILE");
+        let slot: VideoSlot = Arc::new(Mutex::new(VideoShared::default()));
+        let stop = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+        let seek: Mutex<Option<f64>> = Mutex::new(Some(1.0));
+        let waker: Waker = Arc::new(|| {});
+        decode_file(std::path::Path::new(&path), &stop, &paused, &seek, &slot, &waker).expect("decode");
+        let shared = slot.lock().unwrap();
+        let frame = shared.frame.as_ref().expect("at least one frame");
+        assert!(
+            frame.generation < 25,
+            "seek skipped the first second of frames, decoded {} total",
+            frame.generation
+        );
+        assert!(
+            (0.5..=1.6).contains(&shared.position_sec),
+            "position counts from the seek landing point: {}",
+            shared.position_sec
+        );
     }
 }
