@@ -1694,6 +1694,12 @@ impl WcordApp {
                 self.toggle_video_pause();
                 return;
             }
+            if self.hit.video_volume.w > 0.0 && self.hit.video_volume.contains(position) {
+                let rect = self.hit.video_volume;
+                let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
+                self.set_media_volume(fraction);
+                return;
+            }
             if self.hit.video_seek.w > 0.0 && self.hit.video_seek.contains(position) {
                 let rect = self.hit.video_seek;
                 let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
@@ -6216,6 +6222,15 @@ mod tests {
         app.on_click(glam::Vec2::new(bar.x + bar.w * 0.75, bar.y + 4.0));
         let seek = app.video_player.peek_seek().expect("seek queued");
         assert!((seek - 75.0).abs() < 0.01, "seek target ≈75s, got {seek}");
+
+        // The volume slider sets shared media volume on both players.
+        assert!(app.hit.video_volume.w > 0.0, "volume slider drawn");
+        let vol = app.hit.video_volume;
+        app.on_click(glam::Vec2::new(vol.x + vol.w * 0.5, vol.y + 4.0));
+        assert!(app.video.is_some(), "volume click does not stop playback");
+        assert!((app.config.media_volume - 0.5).abs() < 0.01, "volume persisted: {}", app.config.media_volume);
+        assert!((app.player.volume() - app.config.media_volume).abs() < 0.001);
+        assert!((app.video_player.volume() - app.config.media_volume).abs() < 0.001);
 
         // Any other click still stops playback (modal behavior kept).
         app.on_click(glam::Vec2::new(10.0, 10.0));

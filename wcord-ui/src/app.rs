@@ -670,6 +670,7 @@ pub struct Hitboxes {
     pub video_stop: Rect,
     pub video_pause: Rect,
     pub video_seek: Rect,
+    pub video_volume: Rect,
     pub call_button: Rect,
     pub call_accept: Rect,
     pub call_decline: Rect,
@@ -1460,7 +1461,19 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Set media playback volume (0.0..=1.0) for both players + persist.
+    pub fn set_media_volume(&mut self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.config.media_volume = volume;
+        self.player.set_volume(volume);
+        self.video_player.set_volume(volume);
+        self.save_config();
+        self.dirty = true;
+    }
+
     pub fn bootstrap(&mut self) {
+        self.player.set_volume(self.config.media_volume);
+        self.video_player.set_volume(self.config.media_volume);
         if std::env::var_os("WCORD_DEMO").is_some() {
             let screen = std::env::var("WCORD_DEMO_SCREEN").unwrap_or_else(|_| "guild".into());
             self.seed_demo(&screen);

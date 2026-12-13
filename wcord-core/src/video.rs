@@ -8,7 +8,7 @@
 use crate::Waker;
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -275,6 +275,19 @@ pub enum VideoEvent {
     Error(String),
 }
 
+/// Scale little-endian S16 PCM by `milli / 1000`, saturating. A trailing
+/// odd byte (never valid S16) is left untouched.
+pub fn scale_pcm16(bytes: &mut [u8], milli: u32) {
+    if milli == 1000 {
+        return;
+    }
+    for chunk in bytes.chunks_exact_mut(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+        let scaled = ((sample * milli as i32) / 1000).clamp(i16::MIN as i32, i16::MAX as i32);
+        chunk.copy_from_slice(&(scaled as i16).to_le_bytes());
+    }
+}
+
 /// Handle to the video decoding worker.
 pub struct VideoPlayer {
     commands: Sender<VideoCommand>,
@@ -282,6 +295,7 @@ pub struct VideoPlayer {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     seek: Arc<Mutex<Option<f64>>>,
+    volume: Arc<AtomicU32>,
 }
 
 impl VideoPlayer {
@@ -294,11 +308,13 @@ impl VideoPlayer {
         let worker_paused = paused.clone();
         let seek = Arc::new(Mutex::new(None));
         let worker_seek = seek.clone();
+        let volume = Arc::new(AtomicU32::new(1000));
+        let worker_volume = volume.clone();
         std::thread::Builder::new()
             .name("wcord-video".into())
-            .spawn(move || run_worker(command_rx, event_tx, worker_stop, worker_paused, worker_seek, waker))
+            .spawn(move || run_worker(command_rx, event_tx, worker_stop, worker_paused, worker_seek, worker_volume, waker))
             .expect("spawn video thread");
-        Self { commands, events, stop, paused, seek }
+        Self { commands, events, stop, paused, seek, volume }
     }
 
     /// Start a video; returns the slot the decoder publishes frames into.
@@ -338,6 +354,16 @@ impl VideoPlayer {
         self.seek.lock().ok().and_then(|seek| *seek)
     }
 
+    /// Media volume 0.0..=1.0 applied to the audio track at write time.
+    pub fn set_volume(&self, volume: f32) {
+        let milli = (volume.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        self.volume.store(milli, Ordering::Relaxed);
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+
     pub fn events(&self) -> Vec<VideoEvent> {
         let mut out = Vec::new();
         loop {
@@ -363,6 +389,7 @@ fn run_worker(
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     seek: Arc<Mutex<Option<f64>>>,
+    volume: Arc<AtomicU32>,
     waker: Waker,
 ) {
     while let Ok(command) = commands.recv() {
@@ -372,7 +399,7 @@ fn run_worker(
                 let _ = events.send(VideoEvent::Started { name });
                 waker();
                 let result = download(&url).and_then(|path| {
-                    let result = decode_file(&path, &stop, &paused, &seek, &slot, &waker);
+                    let result = decode_file(&path, &stop, &paused, &seek, &volume, &slot, &waker);
                     let _ = std::fs::remove_file(&path);
                     result
                 });
@@ -437,6 +464,7 @@ fn decode_file(
     stop: &AtomicBool,
     paused: &AtomicBool,
     seek: &Mutex<Option<f64>>,
+    volume: &AtomicU32,
     slot: &VideoSlot,
     waker: &Waker,
 ) -> Result<(), String> {
@@ -613,7 +641,7 @@ fn decode_file(
                         }
                         audio_discard_until = None;
                     }
-                    if let Err(error) = play_audio_frame(&mut cleanup, audio_frame, sec, &stop, paused) {
+                    if let Err(error) = play_audio_frame(&mut cleanup, audio_frame, sec, &stop, paused, volume) {
                         // A broken audio track must never kill the video:
                         // drop it and keep decoding frames silently.
                         log::warn!("video audio disabled: {error}");
@@ -723,7 +751,7 @@ fn decode_file(
                     break;
                 }
                 let sec = audio_pts.pop_front();
-                if play_audio_frame(&mut cleanup, audio_frame, sec, &stop, paused).is_err() {
+                if play_audio_frame(&mut cleanup, audio_frame, sec, &stop, paused, volume).is_err() {
                     break;
                 }
             }
@@ -890,7 +918,7 @@ struct DecoderCleanup {
 /// Decode and play any audio file with libavformat/libavcodec: voice
 /// messages, ogg, wav, m4a, flac - whatever ffmpeg can decode. Returns when
 /// the file ends or `stop` is set.
-pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), String> {
+pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool, volume: &AtomicU32) -> Result<(), String> {
     unsafe {
         let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "bad path".to_string())?;
         let mut format: *mut AVFormatContext = std::ptr::null_mut();
@@ -964,7 +992,7 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
                         return Ok(());
                     }
                     let sec = audio_pts.pop_front();
-                    play_audio_frame(&mut cleanup, frame, sec, stop, &paused)?;
+                    play_audio_frame(&mut cleanup, frame, sec, stop, &paused, volume)?;
                 }
             }
             av_packet_unref(packet);
@@ -972,7 +1000,7 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
         avcodec_send_packet(context, std::ptr::null());
         while avcodec_receive_frame(context, frame) >= 0 {
             let sec = audio_pts.pop_front();
-            play_audio_frame(&mut cleanup, frame, sec, stop, &paused)?;
+            play_audio_frame(&mut cleanup, frame, sec, stop, &paused, volume)?;
         }
         Ok(())
     }
@@ -1272,6 +1300,7 @@ fn play_audio_frame(
     frame_sec: Option<f64>,
     stop: &AtomicBool,
     paused: &AtomicBool,
+    volume: &AtomicU32,
 ) -> Result<(), String> {
     unsafe {
         // Pace by PTS (250 ms of lead keeps the PulseAudio buffer fed
@@ -1313,7 +1342,8 @@ fn play_audio_frame(
             let in_rate = stream_rate(cleanup.audio_tb, cleanup.audio_first_duration, (*frame).nb_samples);
             cleanup.swr = Some(init_swr(frame, in_rate)?);
         }
-        let pcm = resample_frame(cleanup.swr.unwrap(), frame);
+        let mut pcm = resample_frame(cleanup.swr.unwrap(), frame);
+        scale_pcm16(&mut pcm, volume.load(Ordering::Relaxed));
         if !pcm.is_empty() {
             let mut error = 0i32;
             if crate::pulse::pa_simple_write(cleanup.audio_stream.unwrap(), pcm.as_ptr(), pcm.len(), &mut error) < 0 {
@@ -1438,6 +1468,26 @@ mod tests {
     }
 
     #[test]
+    fn scale_pcm16_applies_gain_with_saturation() {
+        let mut pcm: Vec<u8> = [1000i16, -1000, 30_000, -30_000]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        scale_pcm16(&mut pcm, 500);
+        let out: Vec<i16> = pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(out, vec![500, -500, 15_000, -15_000]);
+        scale_pcm16(&mut pcm, 0);
+        assert!(pcm.iter().all(|b| *b == 0), "zero gain silences");
+        let mut hot: Vec<u8> = [30_000i16, -30_000].iter().flat_map(|s| s.to_le_bytes()).collect();
+        scale_pcm16(&mut hot, 2000);
+        let out: Vec<i16> = hot.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(out, vec![i16::MAX, i16::MIN], "gain saturates instead of wrapping");
+        let mut unity = vec![1u8, 2, 3];
+        scale_pcm16(&mut unity, 1000);
+        assert_eq!(unity, vec![1, 2, 3], "unity gain is a no-op (odd tail byte untouched)");
+    }
+
+    #[test]
     fn frames_fit_the_texture_budget() {
         assert_eq!(fit_dimensions(1920, 1080), (1280, 720));
         assert_eq!(fit_dimensions(640, 480), (640, 480));
@@ -1500,7 +1550,7 @@ mod tests {
         let paused = AtomicBool::new(false);
         let seek: Mutex<Option<f64>> = Mutex::new(None);
         let waker: Waker = Arc::new(|| {});
-        decode_file(std::path::Path::new(&path), &stop, &paused, &seek, &slot, &waker).expect("decode");
+        decode_file(std::path::Path::new(&path), &stop, &paused, &seek, &AtomicU32::new(1000), &slot, &waker).expect("decode");
         let shared = slot.lock().unwrap();
         let frame = shared.frame.as_ref().expect("at least one frame");
         assert!(frame.width > 0 && frame.height > 0);
@@ -1526,7 +1576,7 @@ mod tests {
         let paused = AtomicBool::new(false);
         let seek: Mutex<Option<f64>> = Mutex::new(Some(1.0));
         let waker: Waker = Arc::new(|| {});
-        decode_file(std::path::Path::new(&path), &stop, &paused, &seek, &slot, &waker).expect("decode");
+        decode_file(std::path::Path::new(&path), &stop, &paused, &seek, &AtomicU32::new(1000), &slot, &waker).expect("decode");
         let shared = slot.lock().unwrap();
         let frame = shared.frame.as_ref().expect("at least one frame");
         assert!(

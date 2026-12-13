@@ -7,7 +7,7 @@
 use crate::Waker;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,6 +57,7 @@ pub struct AudioPlayer {
     commands: Sender<PlayerCommand>,
     events: Receiver<PlayerEvent>,
     stop: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
 }
 
 impl AudioPlayer {
@@ -65,11 +66,23 @@ impl AudioPlayer {
         let (event_tx, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let volume = Arc::new(AtomicU32::new(1000));
+        let worker_volume = volume.clone();
         std::thread::Builder::new()
             .name("wcord-audio".into())
-            .spawn(move || run_worker(command_rx, event_tx, worker_stop, waker))
+            .spawn(move || run_worker(command_rx, event_tx, worker_stop, worker_volume, waker))
             .expect("spawn audio thread");
-        Self { commands, events, stop }
+        Self { commands, events, stop, volume }
+    }
+
+    /// Playback volume 0.0..=1.0, applied per chunk (live-adjustable).
+    pub fn set_volume(&self, volume: f32) {
+        let milli = (volume.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        self.volume.store(milli, Ordering::Relaxed);
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
     pub fn play(&self, url: String, name: String) {
@@ -106,6 +119,7 @@ fn run_worker(
     commands: Receiver<PlayerCommand>,
     events: Sender<PlayerEvent>,
     stop: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
     waker: Waker,
 ) {
     while let Ok(command) = commands.recv() {
@@ -117,11 +131,11 @@ fn run_worker(
                 let result = download(&url).and_then(|path| {
                     // mpg123 is the light path for MP3; voice messages, ogg,
                     // wav and m4a go through the ffmpeg decoder.
-                    let result = play_mp3(&path, &stop).or_else(|_| {
+                    let result = play_mp3(&path, &stop, &volume).or_else(|_| {
                         if stop.load(Ordering::Relaxed) {
                             Ok(())
                         } else {
-                            crate::video::play_audio_file(&path, &stop)
+                            crate::video::play_audio_file(&path, &stop, &volume)
                         }
                     });
                     let _ = std::fs::remove_file(&path);
@@ -167,7 +181,7 @@ fn download(url: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn play_mp3(path: &std::path::Path, stop: &AtomicBool) -> Result<(), String> {
+fn play_mp3(path: &std::path::Path, stop: &AtomicBool, volume: &AtomicU32) -> Result<(), String> {
     unsafe {
         mpg123_init();
         let mut error = 0i32;
@@ -222,6 +236,7 @@ fn play_mp3(path: &std::path::Path, stop: &AtomicBool) -> Result<(), String> {
             let mut done = 0usize;
             let status = mpg123_read(handle, buffer.as_mut_ptr(), buffer.len(), &mut done);
             if done > 0 {
+                crate::video::scale_pcm16(&mut buffer[..done], volume.load(Ordering::Relaxed));
                 let mut write_error = 0i32;
                 if pa_simple_write(stream, buffer.as_ptr(), done, &mut write_error) < 0 {
                     result = Err(format!("audio write failed ({write_error})"));
@@ -260,7 +275,7 @@ mod tests {
     fn plays_a_real_mp3() {
         let path = std::env::var("WCORD_AUDIO_FILE").expect("WCORD_AUDIO_FILE");
         let stop = AtomicBool::new(false);
-        play_mp3(std::path::Path::new(&path), &stop).expect("playback");
+        play_mp3(std::path::Path::new(&path), &stop, &AtomicU32::new(1000)).expect("playback");
     }
 
     /// `WCORD_AUDIO_FILE=voice.ogg cargo test -p wcord-core plays_a_real_audio_file -- --ignored`
@@ -269,7 +284,7 @@ mod tests {
     fn plays_a_real_audio_file() {
         let path = std::env::var("WCORD_AUDIO_FILE").expect("WCORD_AUDIO_FILE");
         let stop = AtomicBool::new(false);
-        crate::video::play_audio_file(std::path::Path::new(&path), &stop).expect("audio playback");
+        crate::video::play_audio_file(std::path::Path::new(&path), &stop, &AtomicU32::new(1000)).expect("audio playback");
     }
 
     #[test]

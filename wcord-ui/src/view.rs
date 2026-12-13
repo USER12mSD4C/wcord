@@ -1979,6 +1979,24 @@ impl WcordApp {
         };
         paint.text_in(pause, pause_label, 11.0, [1.0; 4], false, pause.w);
         self.hit.video_pause = pause;
+        // Volume slider for media playback (shared with voice messages).
+        let vol_bar = Rect::new(screen.right() - 276.0, 24.0, 90.0, 6.0);
+        paint.text_top(vol_bar.x - 30.0, 20.0, "vol", 11.0, self.theme.text_muted, false);
+        paint.rounded(vol_bar, 3.0, self.theme.background_tertiary);
+        let vol_frac = self.config.media_volume.clamp(0.0, 1.0);
+        if vol_frac > 0.0 {
+            paint.rounded(
+                Rect::new(vol_bar.x, vol_bar.y, vol_bar.w * vol_frac, vol_bar.h),
+                3.0,
+                self.theme.accent,
+            );
+        }
+        paint.circle(
+            Vec2::new(vol_bar.x + vol_bar.w * vol_frac, vol_bar.y + 3.0),
+            5.0,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        self.hit.video_volume = Rect::new(vol_bar.x, vol_bar.y - 6.0, vol_bar.w, 18.0);
         self.hit.video_seek = Rect::default();
         if let Some(area) = bar_area {
             if duration_sec > 0.0 {

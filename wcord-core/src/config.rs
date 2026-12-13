@@ -89,6 +89,9 @@ pub struct Config {
     /// Screen-share frame rate (30 or 60).
     #[serde(default = "default_share_fps")]
     pub share_fps: u32,
+    /// Media playback volume 0.0..=1.0 (videos and voice messages).
+    #[serde(default = "default_media_volume")]
+    pub media_volume: f32,
     /// Check GitHub Releases for a newer wcord on startup (default on).
     #[serde(default = "default_true")]
     pub update_checks: bool,
@@ -171,6 +174,7 @@ impl Default for Config {
             notifications: true,
             ui_scale: 1.15,
             share_fps: 30,
+            media_volume: 1.0,
             update_checks: true,
             last_update_check: 0,
             saved_gifs: Vec::new(),
@@ -196,6 +200,10 @@ impl Default for Config {
 
 fn default_share_fps() -> u32 {
     30
+}
+
+fn default_media_volume() -> f32 {
+    1.0
 }
 
 fn default_true() -> bool {
