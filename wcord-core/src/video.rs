@@ -85,6 +85,7 @@ struct AVPacket {
     data: *mut u8,
     size: i32,
     stream_index: i32,
+    duration: i64,
 }
 
 #[repr(C)]
@@ -419,6 +420,8 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
             sws: None,
             swr: None,
             audio_stream: None,
+            audio_tb: AVRational { num: 0, den: 0 },
+            audio_first_duration: 0,
         };
         if avcodec_parameters_to_context(context, (*stream).codecpar) < 0 {
             return Err("could not copy codec parameters".into());
@@ -427,6 +430,7 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
             return Err("could not open the video decoder".into());
         }
         if let Some(audio_stream) = audio_stream {
+            cleanup.audio_tb = (*audio_stream).time_base;
             let audio_context = avcodec_alloc_context3(audio_codec);
             if audio_context.is_null()
                 || avcodec_parameters_to_context(audio_context, (*audio_stream).codecpar) < 0
@@ -471,12 +475,22 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
             if (*packet).stream_index == index {
                 avcodec_send_packet(context, packet);
             } else if cleanup.audio_context.is_some() && (*packet).stream_index == audio_index {
-                avcodec_send_packet(cleanup.audio_context.unwrap(), packet);
-                while avcodec_receive_frame(cleanup.audio_context.unwrap(), audio_frame) >= 0 {
+                if cleanup.audio_first_duration == 0 {
+                    cleanup.audio_first_duration = (*packet).duration;
+                }
+                let audio_context = cleanup.audio_context.unwrap();
+                avcodec_send_packet(audio_context, packet);
+                while avcodec_receive_frame(audio_context, audio_frame) >= 0 {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    play_audio_frame(&mut cleanup, audio_frame)?;
+                    if let Err(error) = play_audio_frame(&mut cleanup, audio_frame) {
+                        // A broken audio track must never kill the video:
+                        // drop it and keep decoding frames silently.
+                        log::warn!("video audio disabled: {error}");
+                        disable_audio_track(&mut cleanup);
+                        break;
+                    }
                 }
             }
             av_packet_unref(packet);
@@ -540,11 +554,22 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                 }
             }
         }
-        // Flush the decoder.
+        // Flush the decoders.
         avcodec_send_packet(context, std::ptr::null());
         loop {
             if avcodec_receive_frame(context, frame) < 0 {
                 break;
+            }
+        }
+        if let Some(audio_context) = cleanup.audio_context {
+            avcodec_send_packet(audio_context, std::ptr::null());
+            while avcodec_receive_frame(audio_context, audio_frame) >= 0 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if play_audio_frame(&mut cleanup, audio_frame).is_err() {
+                    break;
+                }
             }
         }
         Ok(())
@@ -695,6 +720,10 @@ struct DecoderCleanup {
     sws: Option<*mut SwsContext>,
     swr: Option<*mut SwrContext>,
     audio_stream: Option<*mut crate::pulse::PaSimple>,
+    /// Audio stream time_base + first packet duration, for deriving the
+    /// input sample rate of the resampler.
+    audio_tb: AVRational,
+    audio_first_duration: i64,
 }
 
 /// Decode and play any audio file with libavformat/libavcodec: voice
@@ -718,6 +747,8 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
             sws: None,
             swr: None,
             audio_stream: None,
+            audio_tb: AVRational { num: 0, den: 0 },
+            audio_first_duration: 0,
         };
         if avformat_find_stream_info(format, std::ptr::null_mut()) < 0 {
             return Err("could not read audio info".into());
@@ -738,6 +769,7 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
         {
             return Err("could not open the audio decoder".into());
         }
+        cleanup.audio_tb = (*stream).time_base;
         let frame = av_frame_alloc();
         let packet = av_packet_alloc();
         if frame.is_null() || packet.is_null() {
@@ -754,6 +786,9 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
                 break;
             }
             if (*packet).stream_index == index {
+                if cleanup.audio_first_duration == 0 {
+                    cleanup.audio_first_duration = (*packet).duration;
+                }
                 avcodec_send_packet(context, packet);
                 while avcodec_receive_frame(context, frame) >= 0 {
                     if stop.load(Ordering::Relaxed) {
@@ -769,6 +804,214 @@ pub fn play_audio_file(path: &std::path::Path, stop: &AtomicBool) -> Result<(), 
             play_audio_frame(&mut cleanup, frame)?;
         }
         Ok(())
+    }
+}
+
+/// Tear down a failed/disabled audio track: decoder, resampler and the
+/// PulseAudio stream, so playback continues video-only.
+fn disable_audio_track(cleanup: &mut DecoderCleanup) {
+    unsafe {
+        if let Some(mut context) = cleanup.audio_context.take() {
+            avcodec_free_context(&mut context);
+        }
+        if let Some(mut swr) = cleanup.swr.take() {
+            swr_free(&mut swr);
+        }
+        if let Some(stream) = cleanup.audio_stream.take() {
+            crate::pulse::pa_simple_free(stream);
+        }
+    }
+}
+
+/// Input sample rate derived from the stream time_base and the first
+/// packet's duration: `rate = nb_samples * den / (duration * num)`.
+/// (struct-offset and AVOption sample_rate lookups proved unreliable
+/// across libavutil versions; time_base/duration are stable.)
+fn stream_rate(time_base: AVRational, first_duration: i64, nb_samples: i32) -> i32 {
+    if time_base.num > 0 && time_base.den > 0 && first_duration > 0 && nb_samples > 0 {
+        let rate = nb_samples as i64 * time_base.den as i64 / (first_duration * time_base.num as i64);
+        if (8_000..=384_000).contains(&rate) {
+            return rate as i32;
+        }
+    }
+    if time_base.num == 1 && time_base.den > 0 {
+        return time_base.den;
+    }
+    48_000
+}
+
+/// Configure a resampler for this frame: source format/channels from the
+/// frame, sample rate from the decoder context (a 44.1 kHz track must not
+/// be told it is 48 kHz), to 48 kHz stereo S16.
+fn init_swr(frame: *mut AVFrame, in_rate: i32) -> Result<*mut SwrContext, String> {
+    unsafe {
+        let swr = swr_alloc();
+        if swr.is_null() {
+            return Err("could not allocate the resampler".into());
+        }
+        let format = (*frame).format;
+        let bytes = av_get_bytes_per_sample(format);
+        let planar = av_sample_fmt_is_planar(format) != 0;
+        let channels = if planar {
+            (0..8).filter(|index| !(*frame).data[*index].is_null()).count().max(1)
+        } else if bytes > 0 && (*frame).nb_samples > 0 && (*frame).linesize[0] > 0 {
+            ((*frame).linesize[0] / (bytes * (*frame).nb_samples)).max(1) as usize
+        } else {
+            2
+        };
+        let in_rate = if in_rate > 0 { in_rate } else { 48_000 };
+        let input_layout = AVChannelLayout { order: 0, nb_channels: channels as i32, mask: 0, opaque: std::ptr::null_mut() };
+        let output_layout = AVChannelLayout { order: 0, nb_channels: 2, mask: 0, opaque: std::ptr::null_mut() };
+        av_opt_set_chlayout(swr as *mut c_void, b"in_chlayout\0".as_ptr() as *const i8, &input_layout, 0);
+        av_opt_set_chlayout(swr as *mut c_void, b"out_chlayout\0".as_ptr() as *const i8, &output_layout, 0);
+        av_opt_set_int(swr as *mut c_void, b"in_sample_rate\0".as_ptr() as *const i8, in_rate as i64, 0);
+        av_opt_set_int(swr as *mut c_void, b"out_sample_rate\0".as_ptr() as *const i8, 48_000, 0);
+        av_opt_set_sample_fmt(swr as *mut c_void, b"in_sample_fmt\0".as_ptr() as *const i8, format, 0);
+        av_opt_set_sample_fmt(swr as *mut c_void, b"out_sample_fmt\0".as_ptr() as *const i8, AV_SAMPLE_FMT_S16, 0);
+        if swr_init(swr) < 0 {
+            swr_free(&mut { swr });
+            return Err("could not configure the audio resampler".into());
+        }
+        Ok(swr)
+    }
+}
+
+/// Resample one decoded frame to 48 kHz stereo S16 bytes.
+fn resample_frame(swr: *mut SwrContext, frame: *mut AVFrame) -> Vec<u8> {
+    unsafe {
+        let capacity = ((*frame).nb_samples.max(1) as usize * 2 + 64) * 2 * 2;
+        let mut output = vec![0u8; capacity];
+        let mut output_ptr = output.as_mut_ptr();
+        let converted = swr_convert(
+            swr,
+            &mut output_ptr,
+            (capacity / 4) as i32,
+            (*frame).extended_data as *const *const u8,
+            (*frame).nb_samples,
+        );
+        if converted > 0 {
+            output.truncate(converted as usize * 2 * 2);
+            output
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Drain any samples still held inside the resampler.
+fn flush_swr(swr: *mut SwrContext) -> Vec<u8> {
+    unsafe {
+        let mut output = vec![0u8; 8192 * 2 * 2];
+        let mut output_ptr = output.as_mut_ptr();
+        let converted = swr_convert(swr, &mut output_ptr, 8192, std::ptr::null(), 0);
+        if converted > 0 {
+            output.truncate(converted as usize * 2 * 2);
+            output
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Drain every decoded frame currently available into `pcm`, creating
+/// the resampler (at the stream-derived input rate) on the first frame.
+fn pump_audio_frames(
+    context: *mut AVCodecContext,
+    frame: *mut AVFrame,
+    swr: &mut *mut SwrContext,
+    tb: AVRational,
+    first_duration: i64,
+    pcm: &mut Vec<u8>,
+) -> Result<(), String> {
+    unsafe {
+        loop {
+            if avcodec_receive_frame(context, frame) < 0 {
+                break;
+            }
+            if swr.is_null() {
+                let in_rate = stream_rate(tb, first_duration, (*frame).nb_samples);
+                *swr = init_swr(frame, in_rate)?;
+            }
+            pcm.extend_from_slice(&resample_frame(*swr, frame));
+        }
+        Ok(())
+    }
+}
+
+/// Decode a media file's audio track to 48 kHz stereo S16 PCM without
+/// touching an audio server (used by tests; playback streams instead).
+pub fn decode_audio_track_pcm(path: &std::path::Path, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+    unsafe {
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "bad path".to_string())?;
+        let mut format: *mut AVFormatContext = std::ptr::null_mut();
+        let opened = avformat_open_input(&mut format, c_path.as_ptr(), std::ptr::null(), std::ptr::null_mut());
+        if opened < 0 || format.is_null() {
+            return Err(format!("could not open media: {}", error_text(opened)));
+        }
+        if avformat_find_stream_info(format, std::ptr::null_mut()) < 0 {
+            avformat_close_input(&mut format);
+            return Err("could not read media info".into());
+        }
+        let mut codec: *const AVCodec = std::ptr::null();
+        let index = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, &mut codec, 0);
+        if index < 0 || codec.is_null() {
+            avformat_close_input(&mut format);
+            return Err("no audio stream found".into());
+        }
+        let stream = *(*format).streams.add(index as usize);
+        let context = avcodec_alloc_context3(codec);
+        if context.is_null() {
+            avformat_close_input(&mut format);
+            return Err("could not allocate the audio decoder".into());
+        }
+        let mut cleanup = DecoderCleanup {
+            format: Some(format),
+            context: None,
+            audio_context: Some(context),
+            frame: None,
+            audio_frame: Some(av_frame_alloc()),
+            packet: Some(av_packet_alloc()),
+            sws: None,
+            swr: None,
+            audio_stream: None,
+            audio_tb: AVRational { num: 0, den: 0 },
+            audio_first_duration: 0,
+        };
+        if cleanup.audio_frame == Some(std::ptr::null_mut()) || cleanup.packet == Some(std::ptr::null_mut()) {
+            return Err("could not allocate audio buffers".into());
+        }
+        if avcodec_parameters_to_context(context, (*stream).codecpar) < 0
+            || avcodec_open2(context, codec, std::ptr::null_mut()) < 0
+        {
+            return Err("could not open the audio decoder".into());
+        }
+        let frame = cleanup.audio_frame.unwrap();
+        let packet = cleanup.packet.unwrap();
+        let tb = (*stream).time_base;
+        let mut first_duration: i64 = 0;
+        let mut swr: *mut SwrContext = std::ptr::null_mut();
+        let mut pcm: Vec<u8> = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            if av_read_frame(format, packet) < 0 {
+                break;
+            }
+            if (*packet).stream_index == index {
+                if first_duration == 0 {
+                    first_duration = (*packet).duration;
+                }
+                avcodec_send_packet(context, packet);
+                pump_audio_frames(context, frame, &mut swr, tb, first_duration, &mut pcm)?;
+            }
+            av_packet_unref(packet);
+        }
+        avcodec_send_packet(context, std::ptr::null());
+        pump_audio_frames(context, frame, &mut swr, tb, first_duration, &mut pcm)?;
+        if !swr.is_null() {
+            // Flush the resampler's tail so the last samples are not lost.
+            pcm.extend_from_slice(&flush_swr(swr));
+            swr_free(&mut swr);
+        }
+        Ok(pcm)
     }
 }
 
@@ -799,46 +1042,13 @@ fn play_audio_frame(cleanup: &mut DecoderCleanup, frame: *mut AVFrame) -> Result
             cleanup.audio_stream = Some(stream);
         }
         if cleanup.swr.is_none() {
-            let swr = swr_alloc();
-            if swr.is_null() {
-                return Err("could not allocate the resampler".into());
-            }
-            cleanup.swr = Some(swr);
-            let format = (*frame).format;
-            let bytes = av_get_bytes_per_sample(format);
-            let planar = av_sample_fmt_is_planar(format) != 0;
-            let channels = if planar {
-                (0..8).filter(|index| !(*frame).data[*index].is_null()).count().max(1)
-            } else if bytes > 0 && (*frame).nb_samples > 0 && (*frame).linesize[0] > 0 {
-                ((*frame).linesize[0] / (bytes * (*frame).nb_samples)).max(1) as usize
-            } else {
-                2
-            };
-            let input_layout = AVChannelLayout { order: 0, nb_channels: channels as i32, mask: 0, opaque: std::ptr::null_mut() };
-            let output_layout = AVChannelLayout { order: 0, nb_channels: 2, mask: 0, opaque: std::ptr::null_mut() };
-            av_opt_set_chlayout(swr as *mut c_void, b"in_chlayout\0".as_ptr() as *const i8, &input_layout, 0);
-            av_opt_set_chlayout(swr as *mut c_void, b"out_chlayout\0".as_ptr() as *const i8, &output_layout, 0);
-            av_opt_set_int(swr as *mut c_void, b"in_sample_rate\0".as_ptr() as *const i8, 48_000, 0);
-            av_opt_set_int(swr as *mut c_void, b"out_sample_rate\0".as_ptr() as *const i8, 48_000, 0);
-            av_opt_set_sample_fmt(swr as *mut c_void, b"in_sample_fmt\0".as_ptr() as *const i8, format, 0);
-            av_opt_set_sample_fmt(swr as *mut c_void, b"out_sample_fmt\0".as_ptr() as *const i8, AV_SAMPLE_FMT_S16, 0);
-            if swr_init(swr) < 0 {
-                return Err("could not configure the audio resampler".into());
-            }
+            let in_rate = stream_rate(cleanup.audio_tb, cleanup.audio_first_duration, (*frame).nb_samples);
+            cleanup.swr = Some(init_swr(frame, in_rate)?);
         }
-        let mut output = vec![0u8; 4096 * 2 * 2];
-        let mut output_ptr = output.as_mut_ptr();
-        let converted = swr_convert(
-            cleanup.swr.unwrap(),
-            &mut output_ptr,
-            4096,
-            (*frame).extended_data as *const *const u8,
-            (*frame).nb_samples,
-        );
-        if converted > 0 {
+        let pcm = resample_frame(cleanup.swr.unwrap(), frame);
+        if !pcm.is_empty() {
             let mut error = 0i32;
-            let bytes = converted as usize * 2 * 2;
-            if crate::pulse::pa_simple_write(cleanup.audio_stream.unwrap(), output.as_ptr(), bytes, &mut error) < 0 {
+            if crate::pulse::pa_simple_write(cleanup.audio_stream.unwrap(), pcm.as_ptr(), pcm.len(), &mut error) < 0 {
                 return Err(format!("audio write failed ({error})"));
             }
         }
@@ -885,6 +1095,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stream_rate_derives_from_time_base_and_duration() {
+        let tb = AVRational { num: 1, den: 44_100 };
+        assert_eq!(stream_rate(tb, 1024, 1024), 44_100);
+        let tb48 = AVRational { num: 1, den: 48_000 };
+        assert_eq!(stream_rate(tb48, 1024, 1024), 48_000);
+        // Millisecond movie timescale: 1024 samples over 23 units.
+        let tb_ms = AVRational { num: 1, den: 1000 };
+        assert_eq!(stream_rate(tb_ms, 23, 1024), 44_521);
+        // No usable timing information: assume 48 kHz.
+        assert_eq!(stream_rate(AVRational { num: 0, den: 0 }, 0, 0), 48_000);
+        assert_eq!(stream_rate(tb, 0, 1024), 44_100, "unit time_base falls back to den");
+    }
+
+    #[test]
     fn frames_fit_the_texture_budget() {
         assert_eq!(fit_dimensions(1920, 1080), (1280, 720));
         assert_eq!(fit_dimensions(640, 480), (640, 480));
@@ -907,6 +1131,34 @@ mod tests {
         assert!(frame.width > 0 && frame.height > 0);
         assert_eq!(frame.rgba.len(), frame.width as usize * frame.height as usize * 4);
         assert!(frame.generation >= 1);
+    }
+
+    /// Audio track of a real MP4 decodes to 48 kHz stereo S16 at the
+    /// right duration and is not silent. Fixture used for development:
+    /// 2 s of testsrc + 440 Hz sine at 44.1 kHz AAC in MP4 (the sample
+    /// rate bug only shows when the input rate is not already 48 kHz).
+    /// `WCORD_VIDEO_FILE=clip44.mp4 cargo test -p wcord-core decodes_mp4_audio_track -- --ignored`
+    #[test]
+    #[ignore = "needs WCORD_VIDEO_FILE with a real MP4 (2s, with audio)"]
+    fn decodes_mp4_audio_track() {
+        let path = std::env::var("WCORD_VIDEO_FILE").expect("WCORD_VIDEO_FILE");
+        let stop = AtomicBool::new(false);
+        let pcm = decode_audio_track_pcm(std::path::Path::new(&path), &stop).expect("decode audio track");
+        assert!(!pcm.is_empty(), "audio track produced samples");
+        // Stereo S16 at 48 kHz = 4 bytes per frame; 2 s ~= 96000 frames.
+        let frames = pcm.len() / 4;
+        // The pre-fix resampler was told the source was already 48 kHz,
+        // which would yield 88200 frames for this 44.1 kHz fixture.
+        assert!(
+            (90_000..=102_000).contains(&frames),
+            "resampled duration roughly 2s at 48 kHz, got {frames} frames"
+        );
+        let peak = pcm
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 1000, "decoded audio is not silent (peak {peak})");
     }
 
     /// `WCORD_VIDEO_FILE=clip.mp4 cargo test -p wcord-core decodes_a_real_mp4 -- --ignored`

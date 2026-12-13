@@ -294,7 +294,9 @@ primitives and text.
 ## Known limitations
 
 - Voice calls work (DAVE-encrypted audio, camera video, PipeWire/X11
-  screensharing, soundboard). MP4 playback is video-only (no audio track).
+  screensharing, soundboard). MP4 playback includes the audio track
+  (resampled to 48 kHz; A/V sync is approximate, and a broken or missing
+  audio device falls back to silent video instead of failing playback).
 - Discord's own saved GIFs live in account settings that the public API does
   not expose; the Saved tab is local to wcord. Trending GIFs come from
   Discord's proxy and can be sparse depending on region/account.
