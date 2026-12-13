@@ -467,9 +467,10 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
         let started = Instant::now();
         let mut next_frame_at = started;
         let mut generation = 0u64;
-        // Packet timestamps in presentation order, attributed to decoded
-        // frames FIFO (frames emerge in PTS order; one packet = one frame
-        // for the codecs we play). libavutil 60 dropped
+        // Packet timestamps attributed to decoded frames by ascending
+        // PTS: frames emerge in presentation order while packets arrive
+        // in decode order (B-frames reorder), so the next frame out owns
+        // the smallest queued PTS. libavutil 60 dropped
         // av_frame_get_best_effort_timestamp, so packet PTS is the source.
         let mut video_pts: VecDeque<f64> = VecDeque::new();
         let mut audio_pts: VecDeque<f64> = VecDeque::new();
@@ -551,7 +552,7 @@ fn decode_file(path: &std::path::Path, stop: &AtomicBool, slot: &VideoSlot, wake
                 generation += 1;
                 // Pace by PTS when the stream carries timestamps (the
                 // common case); fall back to frame-rate pacing below.
-                let frame_sec = video_pts.pop_front();
+                let frame_sec = pop_min_pts(&mut video_pts);
                 if let Some(sec) = frame_sec {
                     if cleanup.video_base.is_none() {
                         cleanup.video_base = Some(sec);
@@ -886,6 +887,17 @@ fn stream_rate(time_base: AVRational, first_duration: i64, nb_samples: i32) -> i
         return time_base.den;
     }
     48_000
+}
+
+/// Remove and return the smallest queued timestamp: the next frame the
+/// decoder emits is the earliest presentation frame among those sent.
+fn pop_min_pts(queue: &mut VecDeque<f64>) -> Option<f64> {
+    let index = queue
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(index, _)| index)?;
+    queue.remove(index)
 }
 
 /// Frame timestamp in seconds, or None for AV_NOPTS_VALUE / bad time_base.
@@ -1230,6 +1242,15 @@ mod tests {
         assert_eq!(timeline_base(Some(0.03), Some(0.01)), 0.01);
         assert_eq!(timeline_base(Some(0.03), None), 0.03);
         assert_eq!(timeline_base(None, None), 0.0);
+    }
+
+    #[test]
+    fn pop_min_pts_yields_presentation_order() {
+        // Decode order with B-frame reordering: I(0) P(3) B(1) B(2).
+        let mut queue: VecDeque<f64> = [0.0, 3.0, 1.0, 2.0].into_iter().collect();
+        let out: Vec<f64> = (0..4).map(|_| pop_min_pts(&mut queue).unwrap()).collect();
+        assert_eq!(out, vec![0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(pop_min_pts(&mut queue), None);
     }
 
     #[test]
