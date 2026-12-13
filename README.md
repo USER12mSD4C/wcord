@@ -299,8 +299,9 @@ primitives and text.
   not expose; the Saved tab is local to wcord. Trending GIFs come from
   Discord's proxy and can be sparse depending on region/account.
 - Threads show only active (non-archived) threads, capped at 12 per channel.
-  Slash commands work from the command index (with a `/` completion popup);
-  server-driven autocomplete choices are not fetched yet.
+  Slash commands work from the command index (with a `/` completion popup
+  covering commands, subcommands, static choices and live server-driven
+  autocomplete choices).
 - Login is email/password/MFA or QR; both can be captcha-challenged by
   Discord. Google sign-in has no third-party API.
 - Member-list sorting is O(n log n) per frame for very large guilds.
