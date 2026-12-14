@@ -1602,6 +1602,17 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
+        // Collapsible headers toggle their item's expanded state.
+        // Expanded state resolves at plan-build time, so evict the
+        // message's cached plan to rebuild it with the new state.
+        if let Some((key, _)) = self.hit.collapsible_headers.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            if !self.collapsible_toggles.insert(key) {
+                self.collapsible_toggles.remove(&key);
+            }
+            self.plan_cache.borrow_mut().retain(|(channel, message, _, _), _| *channel != key.0 || *message != key.1);
+            self.dirty = true;
+            return;
+        }
         // Forward picker modal captures clicks while open.
         if self.forward_picker.is_some() {
             if let Some((dest, _)) = self.hit.forward_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
@@ -5934,6 +5945,56 @@ mod tests {
         assert!(app.hit.component_buttons.iter().any(|b| b.custom_id == "inner"), "revealed buttons become clickable");
         assert_eq!(app.hit.spoiler_blocks.len(), 1, "the file spoiler is still hidden");
         assert!(!text.contains("report.pdf"), "file still hidden after container reveal");
+    }
+
+    #[test]
+    fn collapsible_items_expand_and_collapse_on_header_click() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Message;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "61", "channel_id": "11", "content": "", "flags": 32768,
+            "author": {"id": "9", "username": "robot", "bot": true},
+            "timestamp": "2026-12-08T15:53:20.123000+00:00",
+            "application_id": "9",
+            "components": [
+                {"type": 24, "items": [
+                    {"label": "Hidden item", "description": "tap to open",
+                     "components": [{"type": 10, "content": "hidden treasure"}]},
+                    {"label": "Open item", "expanded": true,
+                     "components": [{"type": 10, "content": "already visible"}]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+        let mut canvas = test_canvas();
+        let draw_text = |app: &mut WcordApp, canvas: &mut yhandi_engine::ui::UiCanvas| -> String {
+            canvas.texts.clear();
+            app.draw(canvas);
+            canvas.texts.iter().flat_map(|c| c.spans.iter().map(|s| s.text.clone())).collect::<Vec<_>>().join("\n")
+        };
+        let text = draw_text(&mut app, &mut canvas);
+        assert!(text.contains("Hidden item") && text.contains("tap to open"), "collapsed header + description drawn:\n{text}");
+        assert!(!text.contains("hidden treasure"), "collapsed children stay hidden");
+        assert!(text.contains("already visible"), "expanded-by-default item shows children");
+        assert_eq!(app.hit.collapsible_headers.len(), 2);
+
+        // Clicking the first header expands it.
+        let rect = app.hit.collapsible_headers[0].1;
+        app.on_click(glam::Vec2::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
+        let text = draw_text(&mut app, &mut canvas);
+        assert!(text.contains("hidden treasure"), "click expands the item");
+
+        // Clicking the second (expanded) header collapses it.
+        let rect = app.hit.collapsible_headers[1].1;
+        app.on_click(glam::Vec2::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
+        let text = draw_text(&mut app, &mut canvas);
+        assert!(!text.contains("already visible"), "click collapses the open item");
+        assert!(text.contains("hidden treasure"), "first item stays expanded");
     }
 
     #[test]

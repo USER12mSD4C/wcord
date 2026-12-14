@@ -833,6 +833,8 @@ pub struct Hitboxes {
     pub modal_file_clears: Vec<(usize, Rect)>,
     /// Hidden Components V2 spoiler blocks: ((channel, message, ordinal), rect).
     pub spoiler_blocks: Vec<((Snowflake, Snowflake, u32), Rect)>,
+    /// Collapsible item headers: ((channel, message, ordinal), rect).
+    pub collapsible_headers: Vec<((Snowflake, Snowflake, u32), Rect)>,
     /// Forward picker modal controls.
     pub forward_panel: Rect,
     pub forward_input: Rect,
@@ -1199,6 +1201,9 @@ pub struct WcordApp {
     /// Spoiler blocks (Components V2) the user has clicked to reveal,
     /// keyed by (channel, message, per-message spoiler ordinal).
     pub revealed_spoilers: HashSet<(Snowflake, Snowflake, u32)>,
+    /// Collapsible (24) items the user has toggled from their default
+    /// expanded state, keyed like `revealed_spoilers` (build-time ordinal).
+    pub collapsible_toggles: HashSet<(Snowflake, Snowflake, u32)>,
     pub auto_selected: bool,
     pub dirty: bool,
     pub should_quit: bool,
@@ -1442,6 +1447,7 @@ impl WcordApp {
             message_overrides: HashMap::new(),
             message_highlights: HashMap::new(),
             revealed_spoilers: HashSet::new(),
+            collapsible_toggles: HashSet::new(),
             auto_selected: false,
             dirty: true,
             should_quit: false,

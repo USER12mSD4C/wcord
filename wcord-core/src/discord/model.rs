@@ -950,8 +950,25 @@ pub struct MessageComponentRow {
     pub media: Option<UnfurledMedia>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<UnfurledMedia>,
+    /// Gallery (12) item media / collapsible (24) items, kept raw:
+    /// both share the `items` key with different element shapes, so
+    /// the view parses per row type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub items: Vec<UnfurledMedia>,
+    pub items: Vec<serde_json::Value>,
+}
+
+/// One item in a collapsible (24): a labelled, optionally initially
+/// expanded group of child components.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CollapsibleItem {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expanded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<MessageComponent>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1421,6 +1438,35 @@ mod tests {
         let row = &container.components[5];
         assert_eq!(row.raw_type, 1);
         assert_eq!(row.components[0].label.as_deref(), Some("Approve"));
+    }
+
+    #[test]
+    fn collapsible_component_parses() {
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "1", "channel_id": "2", "content": "", "flags": 32768,
+            "author": {"id": "9", "username": "bot"},
+            "timestamp": "2026-12-13T12:00:00+00:00",
+            "components": [
+                {"type": 24, "items": [
+                    {"label": "Details", "description": "more info", "expanded": true,
+                     "components": [{"type": 10, "content": "treasure"}]},
+                    {"label": "Closed", "components": [{"type": 10, "content": "shut"}]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let row = &message.components[0];
+        assert_eq!(row.raw_type, 24);
+        // Row items stay raw (gallery shares the key); the view parses
+        // them as collapsible items for type-24 rows.
+        let items: Vec<CollapsibleItem> =
+            serde_json::from_value(serde_json::Value::Array(row.items.clone())).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "Details");
+        assert_eq!(items[0].description.as_deref(), Some("more info"));
+        assert!(items[0].expanded);
+        assert!(!items[1].expanded, "expanded defaults to false");
+        assert_eq!(items[0].components[0].content.as_deref(), Some("treasure"));
     }
 
     #[test]

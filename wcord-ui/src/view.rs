@@ -401,6 +401,16 @@ enum BlockPlan {
     /// A spoiler-hidden block: drawn covered until clicked. Height is
     /// the inner block's, so revealing never shifts layout.
     Spoiler(Box<BlockPlan>),
+    /// A collapsible (24) item: header always drawn; `children` holds
+    /// the resolved-expanded content (empty when collapsed), with
+    /// `expanded` recording the state at plan-build time.
+    Collapsible {
+        id: u32,
+        label: String,
+        description: Option<String>,
+        expanded: bool,
+        children: Vec<BlockPlan>,
+    },
 }
 
 /// A container's 0xRRGGBB accent color as a paint color.
@@ -441,6 +451,20 @@ fn block_height(block: &BlockPlan, width: f32) -> f32 {
             h
         }
         BlockPlan::Spoiler(inner) => block_height(inner, width),
+        BlockPlan::Collapsible { description, children, .. } => {
+            let mut h = 24.0 + if description.is_some() { 16.0 } else { 0.0 };
+            if !children.is_empty() {
+                let inner = (width - 16.0).max(40.0);
+                h += 8.0;
+                for (i, child) in children.iter().enumerate() {
+                    if i > 0 {
+                        h += 8.0;
+                    }
+                    h += block_height(child, inner);
+                }
+            }
+            h
+        }
     }
 }
 
@@ -754,7 +778,7 @@ impl WcordApp {
 
     /// Blocks for one component inside a container (or a section-less
     /// top-level equivalent).
-    fn blocks_from_component(&self, message: &Message, component: &MessageComponent, width: f32) -> Vec<BlockPlan> {
+    fn blocks_from_component(&self, message: &Message, component: &MessageComponent, width: f32, next_collapsible: &mut u32) -> Vec<BlockPlan> {
         match component.raw_type {
             // Action rows nested in containers (or sections' siblings).
             1 => {
@@ -797,7 +821,7 @@ impl WcordApp {
                 let children = component
                     .components
                     .iter()
-                    .flat_map(|child| self.blocks_from_component(message, child, inner))
+                    .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible))
                     .collect();
                 Self::maybe_spoil(
                     vec![BlockPlan::Container { accent: component.accent_color.map(accent_color), children }],
@@ -809,7 +833,7 @@ impl WcordApp {
     }
 
     /// Blocks for one top-level message component entry.
-    fn blocks_from_row(&self, message: &Message, row: &MessageComponentRow, width: f32) -> Vec<BlockPlan> {
+    fn blocks_from_row(&self, message: &Message, row: &MessageComponentRow, width: f32, next_collapsible: &mut u32) -> Vec<BlockPlan> {
         match row.raw_type {
             // Legacy action row.
             1 => {
@@ -821,7 +845,7 @@ impl WcordApp {
                 let children = row
                     .components
                     .iter()
-                    .flat_map(|child| self.blocks_from_component(message, child, inner))
+                    .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible))
                     .collect();
                 Self::maybe_spoil(
                     vec![BlockPlan::Container { accent: row.accent_color.map(accent_color), children }],
@@ -847,17 +871,48 @@ impl WcordApp {
                     raw_type: row.raw_type,
                     media: row.media.clone(),
                     file: row.file.clone(),
-                    items: row.items.clone(),
+                    items: serde_json::from_value(serde_json::Value::Array(row.items.clone())).unwrap_or_default(),
                     spoiler: row.spoiler,
                     ..Default::default()
                 };
-                self.blocks_from_component(message, &pseudo, width)
+                self.blocks_from_component(message, &pseudo, width, &mut *next_collapsible)
+            }
+            // Collapsible (24): items expand/collapse around their
+            // children; expanded state resolves against the user's
+            // toggles at plan-build time.
+            24 => {
+                let items: Vec<wcord_core::discord::model::CollapsibleItem> =
+                    serde_json::from_value(serde_json::Value::Array(row.items.clone())).unwrap_or_default();
+                let mut blocks = Vec::new();
+                for item in &items {
+                    let id = *next_collapsible;
+                    *next_collapsible += 1;
+                    let toggled = self.collapsible_toggles.contains(&(message.channel_id, message.id, id));
+                    let expanded = item.expanded ^ toggled;
+                    let children = if expanded {
+                        let inner = (width - 16.0).max(40.0);
+                        item.components
+                            .iter()
+                            .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    blocks.push(BlockPlan::Collapsible {
+                        id,
+                        label: item.label.clone(),
+                        description: item.description.clone(),
+                        expanded,
+                        children,
+                    });
+                }
+                blocks
             }
             // Unknown top-level entries: keep any recognizable children.
             _ => row
                 .components
                 .iter()
-                .flat_map(|child| self.blocks_from_component(message, child, width))
+                .flat_map(|child| self.blocks_from_component(message, child, width, &mut *next_collapsible))
                 .collect(),
         }
     }
@@ -1155,11 +1210,12 @@ impl WcordApp {
 
         // Bot-message components: legacy action rows and Components V2
         // layout alike, flattened into draw blocks in payload order.
+        let mut next_collapsible = 0u32;
         let blocks: Vec<BlockPlan> = message
             .components
             .iter()
             .take(40)
-            .flat_map(|row| self.blocks_from_row(message, row, width))
+            .flat_map(|row| self.blocks_from_row(message, row, width, &mut next_collapsible))
             .collect();
         let v2_texts = collect_v2_texts(message);
 
@@ -6370,6 +6426,30 @@ impl WcordApp {
                         true,
                     );
                     self.hit.spoiler_blocks.push((key, cover));
+                }
+            }
+            BlockPlan::Collapsible { id, label, description, expanded, children } => {
+                let header_h = 24.0 + if description.is_some() { 16.0 } else { 0.0 };
+                if visible(y, header_h) {
+                    let chevron = if *expanded { "▼" } else { "▶" };
+                    paint.text_top(x + 2.0, y + 5.0, chevron, 11.0, self.theme.text_muted, false);
+                    paint.text_clipped(x + 20.0, y + 4.0, label, 13.0, self.theme.text_normal, true, width - 24.0);
+                    if let Some(description) = description {
+                        paint.text_clipped(x + 20.0, y + 24.0, description, 11.0, self.theme.text_muted, false, width - 24.0);
+                    }
+                    self.hit.collapsible_headers.push(((channel_id, plan.id, *id), Rect::new(x, y, width, header_h)));
+                }
+                if !children.is_empty() {
+                    let inner_w = (width - 16.0).max(40.0);
+                    let mut cy = y + header_h + 8.0;
+                    for (i, child) in children.iter().enumerate() {
+                        if i > 0 {
+                            cy += 8.0;
+                        }
+                        let child_h = block_height(child, inner_w);
+                        self.draw_block(paint, channel_id, plan, child, x + 16.0, cy, inner_w, area, spoiler_ord);
+                        cy += child_h;
+                    }
                 }
             }
         }
