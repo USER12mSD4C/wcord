@@ -354,6 +354,60 @@ pub struct ModalFieldState {
     pub selected: Vec<String>,
     pub min_values: u32,
     pub max_values: u32,
+    /// File upload (19) only: local paths picked for this field, in
+    /// pick order. Staged by the REST worker at submit time.
+    pub files: Vec<std::path::PathBuf>,
+    /// File upload (19) only: accepted categories/extensions from the
+    /// bot (`image`, `video`, `audio`, `.pdf`, ...).
+    pub file_types: Vec<String>,
+}
+
+/// Extensions belonging to a media category in a file-upload field's
+/// `file_types` filter.
+fn media_extensions(category: &str) -> Option<&'static [&'static str]> {
+    Some(match category {
+        "image" => &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic", "heif", "avif"],
+        "video" => &["mp4", "webm", "mov", "mkv", "avi"],
+        "audio" => &["mp3", "ogg", "wav", "flac", "opus", "m4a"],
+        _ => return None,
+    })
+}
+
+/// Whether `filename` satisfies a file-upload field's type filter
+/// (empty filter accepts everything). Categories match by extension,
+/// dot-prefixed entries match that exact extension.
+pub(crate) fn modal_file_accepted(file_types: &[String], filename: &str) -> bool {
+    if file_types.is_empty() {
+        return true;
+    }
+    let ext = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if ext.is_empty() || ext == filename.to_ascii_lowercase() {
+        return false;
+    }
+    file_types.iter().any(|kind| {
+        let kind = kind.to_ascii_lowercase();
+        match media_extensions(&kind) {
+            Some(extensions) => extensions.contains(&ext.as_str()),
+            None => kind.strip_prefix('.').map(|e| e == ext).unwrap_or(false),
+        }
+    })
+}
+
+/// (name, extensions) filter sets for the system file chooser, derived
+/// from a file-upload field's type list.
+fn modal_file_filters(file_types: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut filters = Vec::new();
+    for kind in file_types {
+        let kind = kind.to_ascii_lowercase();
+        if let Some(extensions) = media_extensions(&kind) {
+            filters.push((kind, extensions.iter().map(|e| e.to_string()).collect()));
+        } else if let Some(ext) = kind.strip_prefix('.') {
+            if !ext.is_empty() {
+                filters.push((ext.to_string(), vec![ext.to_string()]));
+            }
+        }
+    }
+    filters
 }
 
 /// User profile shown in the right-hand panel.
@@ -763,6 +817,8 @@ pub struct Hitboxes {
     pub modal_cancel: Rect,
     pub modal_fields: Vec<(usize, Rect)>,
     pub modal_option_rows: Vec<(usize, String, Rect)>,
+    /// "Clear" (×) buttons on modal file-upload fields: (field index, rect).
+    pub modal_file_clears: Vec<(usize, Rect)>,
     /// Forward picker modal controls.
     pub forward_panel: Rect,
     pub forward_input: Rect,
@@ -3779,7 +3835,9 @@ impl WcordApp {
                 row_group,
                 row_is_label,
                 row_label,
-                supported: matches!(field.raw_type, 3 | 4 | 5 | 6 | 7 | 8 | 21 | 22 | 23),
+                supported: matches!(field.raw_type, 3 | 4 | 5 | 6 | 7 | 8 | 19 | 21 | 22 | 23),
+                files: Vec::new(),
+                file_types: field.file_types.clone(),
                 default_value,
                 options,
                 selected,
@@ -3842,6 +3900,62 @@ impl WcordApp {
             .get_mut(index)
             .filter(|field| field.supported && field.raw_type == 4)
             .map(|field| &mut field.input)
+    }
+
+    /// Open the system file chooser for a file-upload field and append
+    /// the picks (respecting the field's max count and type filter).
+    pub fn pick_modal_files(&mut self, index: usize) {
+        let file_types = match self.modal.as_ref().and_then(|m| m.fields.get(index)) {
+            Some(field) if field.raw_type == 19 => field.file_types.clone(),
+            _ => return,
+        };
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = std::path::PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                dialog = dialog.set_directory(pictures);
+            }
+        }
+        for filter in modal_file_filters(&file_types) {
+            dialog = dialog.add_filter(&filter.0, &filter.1);
+        }
+        let Some(picked) = dialog.pick_files() else { return };
+        // Collect the outcome first so the toast can be shown after the
+        // borrow of self.modal ends.
+        let toast: Option<String> = {
+            let Some(modal) = &mut self.modal else { return };
+            let Some(field) = modal.fields.get_mut(index) else { return };
+            modal.focus = index;
+            let label = field.label.clone();
+            let mut toast = None;
+            for path in picked {
+                if (field.files.len() as u32) >= field.max_values.max(1) {
+                    toast = Some(format!("{} allows at most {} files", label, field.max_values.max(1)));
+                    break;
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !modal_file_accepted(&file_types, name) {
+                    toast = Some(format!("{name} does not match the accepted file types"));
+                    continue;
+                }
+                field.files.push(path);
+            }
+            toast
+        };
+        if let Some(message) = toast {
+            self.toast_text(message);
+        }
+        self.dirty = true;
+    }
+
+    /// Remove every picked file from a file-upload field.
+    pub fn clear_modal_files(&mut self, index: usize) {
+        if let Some(modal) = &mut self.modal {
+            if let Some(field) = modal.fields.get_mut(index) {
+                field.files.clear();
+            }
+        }
+        self.dirty = true;
     }
 
     /// Open/close the dropdown for a select field (also focuses it).
@@ -3912,9 +4026,11 @@ impl WcordApp {
     /// The submit-shaped JSON for one modal field, per component type:
     /// radio groups send a single `value` (or null), checkbox groups and
     /// selects send `values`, a lone checkbox sends a boolean `value`,
-    /// text inputs send their text, and unsupported fields (file
-    /// upload) echo their defaults in the same shape.
-    pub(crate) fn modal_field_json(field: &ModalFieldState) -> serde_json::Value {
+    /// text inputs send their text, and unsupported fields echo their
+    /// defaults in the same shape. File uploads send the global staged
+    /// indices ("0", "1", ...) assigned from `next_file`, which the
+    /// caller advances field by field in submit order.
+    pub(crate) fn modal_field_json(field: &ModalFieldState, next_file: &mut usize) -> serde_json::Value {
         match field.raw_type {
             21 => serde_json::json!({
                 "type": field.raw_type,
@@ -3926,7 +4042,16 @@ impl WcordApp {
                 "custom_id": field.custom_id,
                 "value": field.selected.iter().any(|v| v == "true"),
             }),
-            3 | 5 | 6 | 7 | 8 | 19 | 22 => serde_json::json!({
+            19 => {
+                let start = *next_file;
+                *next_file += field.files.len();
+                serde_json::json!({
+                    "type": field.raw_type,
+                    "custom_id": field.custom_id,
+                    "values": (start..start + field.files.len()).map(|i| i.to_string()).collect::<Vec<_>>(),
+                })
+            }
+            3 | 5 | 6 | 7 | 8 | 22 => serde_json::json!({
                 "type": field.raw_type,
                 "custom_id": field.custom_id,
                 "values": field.selected,
@@ -3955,17 +4080,22 @@ impl WcordApp {
                 continue;
             }
             if field.raw_type != 4 {
-                let count = field.selected.len() as u32;
+                let count = if field.raw_type == 19 {
+                    field.files.len() as u32
+                } else {
+                    field.selected.len() as u32
+                };
+                let noun = if field.raw_type == 19 { "files" } else { "options" };
                 if field.required && count == 0 {
                     self.toast_text(format!("{} is required", field.label));
                     return;
                 }
                 if count < field.min_values {
-                    self.toast_text(format!("pick at least {} options for {}", field.min_values, field.label));
+                    self.toast_text(format!("pick at least {} {} for {}", field.min_values, noun, field.label));
                     return;
                 }
                 if count > field.max_values {
-                    self.toast_text(format!("pick at most {} options for {}", field.max_values, field.label));
+                    self.toast_text(format!("pick at most {} {} for {}", field.max_values, noun, field.label));
                     return;
                 }
                 continue;
@@ -3997,8 +4127,15 @@ impl WcordApp {
         // label rows wrap theirs.
         let mut rows: Vec<serde_json::Value> = Vec::new();
         let mut current_group: Option<usize> = None;
+        // File uploads are staged in field order; the indices assigned
+        // here are the values the REST worker uploads and references.
+        let mut next_file = 0usize;
+        let mut staged_files: Vec<std::path::PathBuf> = Vec::new();
         for field in &modal.fields {
-            let field_json = Self::modal_field_json(field);
+            let field_json = Self::modal_field_json(field, &mut next_file);
+            if field.raw_type == 19 {
+                staged_files.extend(field.files.iter().cloned());
+            }
             if current_group != Some(field.row_group) {
                 current_group = Some(field.row_group);
                 if field.row_is_label {
@@ -4042,10 +4179,17 @@ impl WcordApp {
             serde_json::Value::Array(rows),
         );
         log::debug!("submit modal {}: {}", modal.custom_id, payload);
-        self.request(
-            Pending::Component,
-            RestRequest::RunApplicationCommand { payload, files: Vec::new() },
-        );
+        if staged_files.is_empty() {
+            self.request(
+                Pending::Component,
+                RestRequest::RunApplicationCommand { payload, files: Vec::new() },
+            );
+        } else {
+            self.request(
+                Pending::Component,
+                RestRequest::SubmitModalWithFiles { payload, channel_id: modal.channel_id, files: staged_files },
+            );
+        }
         self.dirty = true;
     }
 

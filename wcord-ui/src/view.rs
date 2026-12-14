@@ -1324,6 +1324,7 @@ impl WcordApp {
         // Option rows are filled below: inline group rows during the
         // field loop, dropdown rows afterwards.
         self.hit.modal_option_rows.clear();
+        self.hit.modal_file_clears.clear();
         paint.text_top(panel.x + 16.0, panel.y + 14.0, &modal.title, 16.0, self.theme.text_bright, true);
         let old_clip = paint.clip;
         paint.clip = Some(panel.inset(4.0));
@@ -1402,6 +1403,35 @@ impl WcordApp {
                             self.hit.modal_option_rows.push((*index, value.clone(), row));
                             oy += 28.0;
                         }
+                    } else if field.supported && field.raw_type == 19 {
+                        // File upload: picked filenames (or a prompt);
+                        // clicking the box opens the file chooser, the
+                        // × at the right clears the selection.
+                        let focused = modal.focus == *index;
+                        paint.rounded(rect, 6.0, self.theme.background_input);
+                        paint.bordered(
+                            rect,
+                            6.0,
+                            [0.0; 4],
+                            1.0,
+                            if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.9) },
+                        );
+                        if field.files.is_empty() {
+                            let prompt = if field.placeholder.is_empty() { "No files selected".to_string() } else { field.placeholder.clone() };
+                            paint.text_clipped(rect.x + 10.0, rect.y + 11.0, &prompt, 12.0, self.theme.text_muted, false, rect.w - 90.0);
+                            paint.text_top(rect.right() - 72.0, rect.y + 11.0, "Add files", 12.0, self.theme.text_muted, false);
+                        } else {
+                            let names: Vec<String> = field
+                                .files
+                                .iter()
+                                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                                .collect();
+                            paint.text_clipped(rect.x + 10.0, rect.y + 11.0, &names.join(", "), 12.0, self.theme.text_normal, false, rect.w - 44.0);
+                            let clear = Rect::new(rect.right() - 28.0, rect.y + 6.0, 24.0, 24.0);
+                            paint.text_top(clear.x + 7.0, clear.y + 4.0, "×", 14.0, self.theme.text_muted, false);
+                            self.hit.modal_file_clears.push((*index, clear));
+                        }
+                        self.hit.modal_fields.push((*index, rect));
                     } else if field.supported {
                         let focused = modal.focus == *index;
                         paint.rounded(rect, 6.0, self.theme.background_input);

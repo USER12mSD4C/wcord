@@ -1016,7 +1016,8 @@ pub struct ModalRow {
 
 /// One modal input field. Types: 3 string select, 4 text input, 5-8
 /// entity selects, 19 file upload, 21 radio group, 22 checkbox group,
-/// 23 checkbox. Unsupported types are echoed back with their defaults.
+/// 23 checkbox. Unsupported types are echoed back with their defaults;
+/// file upload (19) is staged separately (see the REST worker).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModalField {
     #[serde(rename = "type", default)]
@@ -1051,6 +1052,10 @@ pub struct ModalField {
     pub min_values: Option<u32>,
     #[serde(default)]
     pub max_values: Option<u32>,
+    /// File upload (19) only: accepted categories (`image`, `video`,
+    /// `audio`) or dot-prefixed extensions (`.pdf`).
+    #[serde(default)]
+    pub file_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

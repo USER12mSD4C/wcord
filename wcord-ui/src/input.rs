@@ -1530,6 +1530,10 @@ impl WcordApp {
             } else if self.hit.modal_cancel.contains(position) {
                 self.modal = None;
                 self.dirty = true;
+            } else if let Some((index, _)) =
+                self.hit.modal_file_clears.iter().find(|(_, rect)| rect.contains(position)).cloned()
+            {
+                self.clear_modal_files(index);
             } else if let Some((index, value, _)) =
                 self.hit.modal_option_rows.iter().find(|(_, _, rect)| rect.contains(position)).cloned()
             {
@@ -1537,17 +1541,26 @@ impl WcordApp {
             } else if let Some((index, _)) =
                 self.hit.modal_fields.iter().find(|(_, rect)| rect.contains(position)).cloned()
             {
-                let is_select = self
+                let raw_type = self
                     .modal
                     .as_ref()
                     .and_then(|modal| modal.fields.get(index))
-                    .map(|field| field.supported && !matches!(field.raw_type, 4 | 21 | 22 | 23))
-                    .unwrap_or(false);
-                if is_select {
-                    self.toggle_modal_select(index);
-                } else if let Some(modal) = &mut self.modal {
-                    modal.focus = index;
-                    self.dirty = true;
+                    .map(|field| field.raw_type);
+                if raw_type == Some(19) {
+                    self.pick_modal_files(index);
+                } else {
+                    let is_select = self
+                        .modal
+                        .as_ref()
+                        .and_then(|modal| modal.fields.get(index))
+                        .map(|field| field.supported && !matches!(field.raw_type, 4 | 21 | 22 | 23))
+                        .unwrap_or(false);
+                    if is_select {
+                        self.toggle_modal_select(index);
+                    } else if let Some(modal) = &mut self.modal {
+                        modal.focus = index;
+                        self.dirty = true;
+                    }
                 }
             } else if !self.hit.modal_panel.contains(position) {
                 self.modal = None;
@@ -6865,7 +6878,7 @@ mod tests {
         // The radio default pre-selects its option.
         assert_eq!(fields[0].selected, vec!["warrior"]);
         assert_eq!(
-            WcordApp::modal_field_json(&fields[0]),
+            WcordApp::modal_field_json(&fields[0], &mut 0),
             serde_json::json!({"type": 21, "custom_id": "class", "value": "warrior"})
         );
         // No max_values was sent: all three days may be picked.
@@ -6879,28 +6892,28 @@ mod tests {
         let fields: Vec<ModalFieldState> = app.modal.as_ref().unwrap().fields.clone();
         assert_eq!(fields[0].selected, vec!["rogue"]);
         assert_eq!(
-            WcordApp::modal_field_json(&fields[0]),
+            WcordApp::modal_field_json(&fields[0], &mut 0),
             serde_json::json!({"type": 21, "custom_id": "class", "value": "rogue"})
         );
         assert_eq!(
-            WcordApp::modal_field_json(&fields[1]),
+            WcordApp::modal_field_json(&fields[1], &mut 0),
             serde_json::json!({"type": 22, "custom_id": "days", "values": ["mon", "wed", "fri"]})
         );
         // Lone checkbox submits a boolean and toggles.
         assert_eq!(
-            WcordApp::modal_field_json(&fields[2]),
+            WcordApp::modal_field_json(&fields[2], &mut 0),
             serde_json::json!({"type": 23, "custom_id": "subscribe", "value": false})
         );
         app.choose_modal_option(2, "true");
         let field = &app.modal.as_ref().unwrap().fields[2];
         assert_eq!(
-            WcordApp::modal_field_json(field),
+            WcordApp::modal_field_json(field, &mut 0),
             serde_json::json!({"type": 23, "custom_id": "subscribe", "value": true})
         );
         app.choose_modal_option(2, "true");
         let field = &app.modal.as_ref().unwrap().fields[2];
         assert_eq!(
-            WcordApp::modal_field_json(field)["value"],
+            WcordApp::modal_field_json(field, &mut 0)["value"],
             serde_json::json!(false),
             "second toggle turns the checkbox back off"
         );
@@ -6942,5 +6955,91 @@ mod tests {
         app.choose_modal_option(0, "b");
         app.submit_modal();
         assert!(app.modal.is_none(), "a pick unblocks submit");
+    }
+
+    #[test]
+    fn bot_modal_file_uploads_validate_and_take_global_indices() {
+        use crate::app::{ModalFieldState, Pending, WcordApp};
+        use wcord_core::discord::model::ModalOpen;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let open: ModalOpen = serde_json::from_value(serde_json::json!({
+            "id": "932", "application_id": "9", "channel_id": "11", "guild_id": "10",
+            "data": {
+                "custom_id": "report",
+                "title": "Bug report",
+                "components": [
+                    {"type": 18, "label": "Screenshots", "component":
+                        {"type": 19, "custom_id": "shots", "min_values": 1, "max_values": 2, "file_types": ["image", ".pdf"]}},
+                    {"type": 18, "label": "Log file", "component":
+                        {"type": 19, "custom_id": "log", "required": false, "max_values": 1, "file_types": [".log"]}}
+                ]
+            }
+        }))
+        .unwrap();
+        app.open_modal(open);
+        let modal = app.modal.as_ref().expect("modal open");
+        assert!(modal.fields[0].supported && modal.fields[1].supported);
+        assert!(modal.fields[0].required, "file uploads default to required");
+        assert!(!modal.fields[1].required);
+        assert_eq!(modal.fields[0].file_types, vec!["image", ".pdf"]);
+        assert_eq!(modal.fields[0].max_values, 2);
+
+        // Required file field blocks an empty submit.
+        app.submit_modal();
+        assert!(app.modal.is_some(), "no files in a required upload field blocks submit");
+
+        // Stage two files in the first field, one in the second: the
+        // component values are the global staged indices as strings.
+        app.modal.as_mut().unwrap().fields[0].files = vec![
+            std::path::PathBuf::from("/tmp/shot.png"),
+            std::path::PathBuf::from("/tmp/notes.pdf"),
+        ];
+        app.modal.as_mut().unwrap().fields[1].files = vec![std::path::PathBuf::from("/tmp/app.log")];
+        let fields: Vec<ModalFieldState> = app.modal.as_ref().unwrap().fields.clone();
+        let mut next = 0usize;
+        assert_eq!(
+            WcordApp::modal_field_json(&fields[0], &mut next),
+            serde_json::json!({"type": 19, "custom_id": "shots", "values": ["0", "1"]})
+        );
+        assert_eq!(
+            WcordApp::modal_field_json(&fields[1], &mut next),
+            serde_json::json!({"type": 19, "custom_id": "log", "values": ["2"]})
+        );
+        assert_eq!(next, 3);
+
+        // Clearing the required field re-blocks the submit; one file
+        // then satisfies it.
+        app.clear_modal_files(0);
+        assert!(app.modal.as_ref().unwrap().fields[0].files.is_empty());
+        app.submit_modal();
+        assert!(app.modal.is_some(), "cleared required upload blocks submit again");
+        app.modal.as_mut().unwrap().fields[0].files = vec![std::path::PathBuf::from("/tmp/shot.png")];
+        app.submit_modal();
+        assert!(app.modal.is_none(), "files in every required field submit");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Component)));
+    }
+
+    #[test]
+    fn modal_file_type_filter_matches_categories_and_extensions() {
+        use crate::app::modal_file_accepted;
+        // No filter accepts everything.
+        assert!(modal_file_accepted(&[], "anything.exe"));
+        assert!(modal_file_accepted(&[], "no_extension"));
+        // Categories match by extension, case-insensitively.
+        assert!(modal_file_accepted(&["image".into()], "shot.PNG"));
+        assert!(modal_file_accepted(&["image".into()], "photo.jpeg"));
+        assert!(!modal_file_accepted(&["image".into()], "clip.mp4"));
+        assert!(modal_file_accepted(&["video".into()], "clip.webm"));
+        assert!(modal_file_accepted(&["audio".into()], "voice.ogg"));
+        // Dot-prefixed entries match that extension only.
+        assert!(modal_file_accepted(&[".pdf".into()], "report.pdf"));
+        assert!(modal_file_accepted(&[".pdf".into()], "report.PDF"));
+        assert!(!modal_file_accepted(&[".pdf".into()], "report.pdf.png"));
+        assert!(!modal_file_accepted(&[".pdf".into()], "no_extension"));
+        assert!(!modal_file_accepted(&[".pdf".into()], "pdf"));
+        // Mixed lists accept either kind.
+        assert!(modal_file_accepted(&["image".into(), ".log".into()], "app.log"));
     }
 }

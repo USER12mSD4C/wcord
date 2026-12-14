@@ -1752,3 +1752,49 @@ fn demo_modal_draws_group_option_rows() {
         last_bottom = row.bottom();
     }
 }
+
+#[test]
+fn modal_file_field_draws_names_and_clear_hitbox() {
+    use wcord_core::discord::model::ModalOpen;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.state.gateway_session_id = "sess".into();
+    let open: ModalOpen = serde_json::from_value(serde_json::json!({
+        "id": "940", "application_id": "9", "channel_id": "11", "guild_id": "10",
+        "data": {
+            "custom_id": "report", "title": "Bug report",
+            "components": [
+                {"type": 18, "label": "Screenshots", "component":
+                    {"type": 19, "custom_id": "shots", "required": true, "max_values": 3, "file_types": ["image"]}}
+            ]
+        }
+    }))
+    .unwrap();
+    app.open_modal(open);
+
+    // Empty state prompts for files and offers no clear button.
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Screenshots"), "{text}");
+    assert!(text.contains("No files selected"), "{text}");
+    assert!(app.hit.modal_file_clears.is_empty());
+    assert_eq!(app.hit.modal_fields.len(), 1, "the field box is clickable (opens the chooser)");
+
+    // With picks staged, names show and the clear button appears.
+    app.modal.as_mut().unwrap().fields[0].files = vec![
+        std::path::PathBuf::from("/home/user/Pictures/shot-1.png"),
+        std::path::PathBuf::from("/home/user/Pictures/shot-2.png"),
+    ];
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("shot-1.png"), "{text}");
+    assert!(text.contains("shot-2.png"), "{text}");
+    assert_eq!(app.hit.modal_file_clears.len(), 1, "clear button hitbox recorded");
+    let panel = app.hit.modal_panel;
+    let (_, clear) = app.hit.modal_file_clears[0];
+    assert!(clear.x >= panel.x && clear.right() <= panel.right(), "clear button inside panel: {clear:?} vs {panel:?}");
+}

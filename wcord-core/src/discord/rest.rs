@@ -124,6 +124,13 @@ pub enum RestRequest {
     /// Run a slash command: a fully-built `POST /interactions` body, plus
     /// files for attachment options (sent multipart when non-empty).
     RunApplicationCommand { payload: Value, files: Vec<std::path::PathBuf> },
+    /// Submit a modal (type-5 interaction) whose file-upload fields hold
+    /// local files. `payload` is the full interaction body with each
+    /// file component's `values` already set to the global staged
+    /// indices ("0", "1", ...); the worker stages every file first
+    /// (POST /channels/{id}/attachments, then a signed PUT), fills
+    /// `data.attachments`, and only then posts the interaction.
+    SubmitModalWithFiles { payload: Value, channel_id: Snowflake, files: Vec<std::path::PathBuf> },
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +276,7 @@ impl RestRequest {
             RestRequest::SendSticker { .. } => "POST",
             RestRequest::FetchGuildApplicationCommands { .. } | RestRequest::FetchChannelApplicationCommands { .. } => "GET",
             RestRequest::RunApplicationCommand { .. } => "POST",
+            RestRequest::SubmitModalWithFiles { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
             RestRequest::FetchGuildInvites { .. } => "GET",
@@ -414,6 +422,7 @@ impl RestRequest {
                 format!("{api_base}/channels/{channel_id}/application-command-index")
             }
             RestRequest::RunApplicationCommand { .. } => format!("{api_base}/interactions"),
+            RestRequest::SubmitModalWithFiles { .. } => format!("{api_base}/interactions"),
 }
 
     }
@@ -497,6 +506,7 @@ impl RestRequest {
                 format!("GET /channels/{channel_id}/application-command-index")
             }
             RestRequest::RunApplicationCommand { .. } => "POST /interactions".into(),
+            RestRequest::SubmitModalWithFiles { .. } => "POST /interactions".into(),
 }
     }
 
@@ -641,6 +651,9 @@ impl RestRequest {
                     }
                 }
             }
+            // Handled by execute_modal_with_files (staging happens
+            // first); this arm only keeps body() total.
+            RestRequest::SubmitModalWithFiles { payload, .. } => RequestBody::Json(payload.clone()),
             _ => RequestBody::None,
         }
     }
@@ -892,6 +905,252 @@ pub fn modal_submit_body(
     body
 }
 
+/// The `POST /channels/{id}/attachments` staging request for one file
+/// (index `id` is the position the modal component's `values` will
+/// reference). Pure so the shape is unit-testable.
+fn staging_body(id: usize, filename: &str, file_size: u64) -> Value {
+    let mut file = json!({
+        "id": id.to_string(),
+        "filename": filename,
+        "file_size": file_size,
+        "is_clip": false,
+    });
+    if let Some(mime) = known_mime(filename) {
+        file["original_content_type"] = json!(mime);
+    }
+    json!({ "files": [file] })
+}
+
+/// Read the signed upload target out of a staging response:
+/// `(upload_url, upload_filename)`.
+fn parse_staging_response(value: &Value) -> Result<(String, String), String> {
+    let attachments = value
+        .get("attachments")
+        .and_then(|a| a.as_array())
+        .ok_or("upload staging response has no attachments")?;
+    let first = attachments.first().ok_or("upload staging response is empty")?;
+    let url = first
+        .get("upload_url")
+        .and_then(|u| u.as_str())
+        .ok_or("upload staging response has no upload_url")?;
+    let uploaded = first
+        .get("upload_filename")
+        .and_then(|u| u.as_str())
+        .filter(|name| !name.is_empty())
+        .ok_or("upload staging response has no upload_filename")?;
+    Ok((url.to_string(), uploaded.to_string()))
+}
+
+/// The signed upload URL must be an https URL on Discord's attachment
+/// storage host (default port only, no userinfo, no fragment): file
+/// bytes go there without credentials, and a hostile or redirected
+/// staging response must not be able to aim them anywhere else.
+fn valid_upload_url(url: &str) -> bool {
+    const HOST: &str = "discord-attachments-uploads-prd.storage.googleapis.com";
+    // Loopback http is accepted only in tests, where a local mock
+    // storage server stands in for the signed URL.
+    #[cfg(test)]
+    if url.starts_with("http://127.0.0.1:") && !url.contains('@') && !url.contains('#') {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    if rest.contains('@') || rest.contains('#') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    match authority.split_once(':') {
+        None => authority == HOST,
+        Some((host, port)) => host == HOST && port == "443",
+    }
+}
+
+/// One staged attachment entry for a modal submit's `data.attachments`.
+fn staged_attachment(id: usize, filename: &str, uploaded_filename: &str) -> Value {
+    json!({
+        "id": id.to_string(),
+        "filename": filename,
+        "uploaded_filename": uploaded_filename,
+    })
+}
+
+/// Copy `payload` with `data.attachments` set to the staged entries.
+fn insert_modal_attachments(payload: &Value, attachments: Vec<Value>) -> Value {
+    let mut out = payload.clone();
+    if let Some(data) = out.get_mut("data").and_then(|d| d.as_object_mut()) {
+        data.insert("attachments".into(), Value::Array(attachments));
+    }
+    out
+}
+
+/// Stage `files` for a modal submit and post the interaction.
+///
+/// Per file: read bytes (size-capped), `POST /channels/{channel}/
+/// attachments` to get a signed upload target, `PUT` the bytes to it
+/// (no Discord credentials on that request), then submit the type-5
+/// interaction with `data.attachments` filled in. Any failure aborts
+/// before the interaction is posted, so a bot never receives a modal
+/// whose file values point at files that never arrived.
+fn execute_modal_with_files(
+    agent: &ureq::Agent,
+    token: &str,
+    api_base: &str,
+    limiter: &mut RateLimiter,
+    payload: &Value,
+    channel_id: Snowflake,
+    files: &[std::path::PathBuf],
+) -> RestOutcome {
+    let super_properties = crate::discord::qr_login::super_properties();
+    let staging_key = format!("POST /channels/{channel_id}/attachments");
+    let mut staged: Vec<Value> = Vec::with_capacity(files.len());
+    // The PUT goes to a signed storage URL: separate agent, and no
+    // Authorization header is ever attached to it.
+    let upload_agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60))
+        .timeout_write(Duration::from_secs(60))
+        .build();
+    for (id, path) in files.iter().enumerate() {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let metadata = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(error) => {
+                return RestOutcome::Error {
+                    status: None,
+                    message: format!("modal upload: could not read {filename}: {error}"),
+                    retry_after: None,
+                }
+            }
+        };
+        if metadata.len() > MAX_UPLOAD_BYTES {
+            return RestOutcome::Error {
+                status: None,
+                message: format!("modal upload: {filename} exceeds the 25 MB upload limit"),
+                retry_after: None,
+            };
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(error) => {
+                return RestOutcome::Error {
+                    status: None,
+                    message: format!("modal upload: could not read {filename}: {error}"),
+                    retry_after: None,
+                }
+            }
+        };
+        limiter.wait(&staging_key);
+        let staging_url = format!("{api_base}/channels/{channel_id}/attachments");
+        let staging = agent
+            .post(&staging_url)
+            .set("Authorization", token)
+            .set("User-Agent", USER_AGENT)
+            .set("X-Super-Properties", &super_properties)
+            .set("X-Discord-Locale", "en-US")
+            .send_json(staging_body(id, &filename, metadata.len()));
+        let (upload_url, uploaded_filename) = match staging {
+            Ok(response) => {
+                limiter.update(&staging_key, &response);
+                match response.into_json::<Value>() {
+                    Ok(value) => match parse_staging_response(&value) {
+                        Ok(parsed) => parsed,
+                        Err(message) => {
+                            return RestOutcome::Error { status: None, message: format!("modal upload: {message}"), retry_after: None }
+                        }
+                    },
+                    Err(error) => {
+                        return RestOutcome::Error {
+                            status: None,
+                            message: format!("modal upload: bad staging response: {error}"),
+                            retry_after: None,
+                        }
+                    }
+                }
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                limiter.update(&staging_key, &response);
+                let body: Value = response.into_json::<Value>().unwrap_or(Value::Null);
+                let detail = body
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default();
+                return RestOutcome::Error {
+                    status: Some(status),
+                    message: format!("modal upload: staging {filename} failed (HTTP {status}){detail}"),
+                    retry_after: None,
+                };
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                return RestOutcome::Error {
+                    status: None,
+                    message: format!("modal upload: staging {filename} failed: {transport}"),
+                    retry_after: None,
+                }
+            }
+        };
+        if !valid_upload_url(&upload_url) {
+            return RestOutcome::Error {
+                status: None,
+                message: format!("modal upload: refusing to send {filename} to an untrusted upload URL"),
+                retry_after: None,
+            };
+        }
+        let put = upload_agent
+            .put(&upload_url)
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(&bytes);
+        if let Err(error) = put {
+            return RestOutcome::Error {
+                status: None,
+                message: format!("modal upload: sending {filename} failed: {error}"),
+                retry_after: None,
+            };
+        }
+        staged.push(staged_attachment(id, &filename, &uploaded_filename));
+    }
+
+    let key = "POST /interactions".to_string();
+    limiter.wait(&key);
+    let final_body = insert_modal_attachments(payload, staged);
+    let url = format!("{api_base}/interactions");
+    let result = agent
+        .post(&url)
+        .set("Authorization", token)
+        .set("User-Agent", USER_AGENT)
+        .set("X-Super-Properties", &super_properties)
+        .set("X-Discord-Locale", "en-US")
+        .send_json(final_body);
+    match result {
+        Ok(response) => {
+            limiter.update(&key, &response);
+            RestOutcome::Done
+        }
+        Err(ureq::Error::Status(status, response)) => {
+            limiter.update(&key, &response);
+            let body: Value = response.into_json::<Value>().unwrap_or(Value::Null);
+            let message = body
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            RestOutcome::Error {
+                status: Some(status),
+                message: format!("modal submit failed: {message}"),
+                retry_after: None,
+            }
+        }
+        Err(ureq::Error::Transport(transport)) => RestOutcome::Error {
+            status: None,
+            message: format!("modal submit failed: {transport}"),
+            retry_after: None,
+        },
+    }
+}
+
 fn make_boundary() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -902,24 +1161,37 @@ fn make_boundary() -> String {
 
 const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 
-fn mime_for(filename: &str) -> &'static str {
+/// Well-known MIME type for a filename extension, if any. The staging
+/// request declares this as `original_content_type` only when known
+/// (the web client sends the browser's `File.type`, empty for unknown).
+fn known_mime(filename: &str) -> Option<&'static str> {
     let ext = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
+    Some(match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "svg" => "image/svg+xml",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
+        "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
         "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
         "wav" => "audio/wav",
+        "flac" => "audio/flac",
         "pdf" => "application/pdf",
         "json" => "application/json",
         "txt" | "md" | "log" => "text/plain",
         "zip" => "application/zip",
-        _ => "application/octet-stream",
-    }
+        _ => return None,
+    })
+}
+
+fn mime_for(filename: &str) -> &'static str {
+    known_mime(filename).unwrap_or("application/octet-stream")
 }
 
 /// Discord's multipart upload format: one `payload_json` field plus
@@ -1152,6 +1424,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             command_index_outcome(AppCommandScope::Channel(*channel_id), value)
         }
         RestRequest::RunApplicationCommand { .. } => RestOutcome::Done,
+        RestRequest::SubmitModalWithFiles { .. } => RestOutcome::Done,
 }
 }
 
@@ -1164,6 +1437,11 @@ fn execute(
     events: &Sender<RestEvent>,
     waker: &Waker,
 ) -> RestOutcome {
+    // Modal submits carrying local files stage their uploads first;
+    // everything else takes the generic single-request path below.
+    if let RestRequest::SubmitModalWithFiles { payload, channel_id, files } = request {
+        return execute_modal_with_files(agent, token, api_base, limiter, payload, *channel_id, files);
+    }
     let key = request.rate_key();
     let url = request.path(api_base);
     let body = request.body();
@@ -1517,6 +1795,178 @@ mod tests {
         assert_eq!(body["data"]["id"], "900");
         assert_eq!(body["data"]["custom_id"], "survey");
         assert_eq!(body["data"]["components"][0]["components"][0]["value"], "Ada");
+        assert!(body["data"].get("attachments").is_none(), "plain submits carry no attachments array");
+    }
+
+    #[test]
+    fn modal_file_staging_builds_the_client_shapes() {
+        // Staging request: index as string id, size, clip flag, and the
+        // declared content type only for known extensions.
+        assert_eq!(
+            staging_body(2, "bug.png", 1234),
+            json!({"files": [{"id": "2", "filename": "bug.png", "file_size": 1234, "is_clip": false, "original_content_type": "image/png"}]})
+        );
+        assert_eq!(
+            staging_body(0, "archive.zzz", 10),
+            json!({"files": [{"id": "0", "filename": "archive.zzz", "file_size": 10, "is_clip": false}]})
+        );
+        // The staged entry echoed into the submit's data.attachments.
+        assert_eq!(
+            staged_attachment(1, "bug.png", "up/1/bug.png"),
+            json!({"id": "1", "filename": "bug.png", "uploaded_filename": "up/1/bug.png"})
+        );
+        // Inserting attachments sets data.attachments and leaves the
+        // rest of the body (and the original value) untouched.
+        let payload = modal_submit_body(
+            2, None, "5", "sess", 9, 900, "upload",
+            json!([{"type": 18, "label": "File", "component": {"type": 19, "custom_id": "f", "values": ["0"]}}]),
+        );
+        let with_files = insert_modal_attachments(&payload, vec![staged_attachment(0, "bug.png", "up/0/bug.png")]);
+        assert_eq!(
+            with_files["data"]["attachments"],
+            json!([{"id": "0", "filename": "bug.png", "uploaded_filename": "up/0/bug.png"}])
+        );
+        assert_eq!(with_files["data"]["components"][0]["component"]["values"], json!(["0"]));
+        assert!(payload["data"].get("attachments").is_none(), "original payload unchanged");
+    }
+
+    #[test]
+    fn modal_file_staging_response_parsing_and_url_guard() {
+        let ok = json!({"attachments": [{"upload_url": "https://discord-attachments-uploads-prd.storage.googleapis.com/x?sig=1", "upload_filename": "up/0/bug.png"}]});
+        assert_eq!(
+            parse_staging_response(&ok).expect("parses"),
+            ("https://discord-attachments-uploads-prd.storage.googleapis.com/x?sig=1".to_string(), "up/0/bug.png".to_string())
+        );
+        for bad in [
+            json!({}),
+            json!({"attachments": []}),
+            json!({"attachments": [{"upload_filename": "x"}]}),
+            json!({"attachments": [{"upload_url": "https://h/x"}]}),
+            json!({"attachments": [{"upload_url": "https://h/x", "upload_filename": ""}]}),
+        ] {
+            assert!(parse_staging_response(&bad).is_err(), "must reject {bad}");
+        }
+
+        let host = "discord-attachments-uploads-prd.storage.googleapis.com";
+        assert!(valid_upload_url(&format!("https://{host}/path/file.png?sig=abc")));
+        assert!(valid_upload_url(&format!("https://{host}:443/path")));
+        for bad in [
+            format!("http://{host}/path"),                      // not https
+            format!("https://{host}.evil.example/path"),        // lookalike host
+            format!("https://user@{host}/path"),                // userinfo
+            format!("https://{host}:444/path"),                 // wrong port
+            format!("https://{host}/path#fragment"),            // fragment
+            "https://127.0.0.1/path".to_string(),               // not the storage host
+            format!("https://storage.googleapis.com/path"),     // parent domain is not enough
+        ] {
+            assert!(!valid_upload_url(&bad), "must reject {bad}");
+        }
+    }
+
+    /// End-to-end staging against a local mock: stage (POST attachments)
+    /// -> signed PUT (no credentials, exact bytes) -> interactions POST
+    /// carrying data.attachments with the staged names.
+    #[test]
+    fn modal_file_submit_stages_uploads_against_mock_server() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Mutex};
+
+        // A real file to stage.
+        let path = std::env::temp_dir().join(format!("wcord-modal-upload-test-{}.png", std::process::id()));
+        std::fs::write(&path, b"fake-png-bytes").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upload_url = format!("http://127.0.0.1:{port}/signed/0");
+        let seen: Arc<Mutex<Vec<(String, String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_thread = seen.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read headers first, then exactly content-length bytes.
+                let header_end = loop {
+                    let n = socket.read(&mut chunk).unwrap();
+                    assert!(n > 0, "client closed early");
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end;
+                    }
+                };
+                let head = String::from_utf8(raw[..header_end].to_vec()).unwrap();
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                    .unwrap_or(0);
+                while raw.len() < header_end + 4 + length {
+                    let n = socket.read(&mut chunk).unwrap();
+                    assert!(n > 0, "client closed mid-body");
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body = raw[header_end + 4..header_end + 4 + length].to_vec();
+                seen_thread.lock().unwrap().push((head.clone(), head.lines().next().unwrap_or("").to_string(), body.clone()));
+                let response_body = if head.starts_with("POST /channels/42/attachments") {
+                    format!(r#"{{"attachments":[{{"upload_url":"{upload_url}","upload_filename":"synthetic/0/fake.png"}}]}}"#)
+                } else {
+                    "{}".to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(10))
+            .build();
+        let payload = modal_submit_body(
+            42, None, "nonce1", "sess", 9, 900, "upload",
+            json!([{"type": 18, "label": "File", "component": {"type": 19, "custom_id": "f", "values": ["0"]}}]),
+        );
+        let mut limiter = RateLimiter::default();
+        let outcome = execute_modal_with_files(
+            &agent,
+            "test-token",
+            &format!("http://127.0.0.1:{port}"),
+            &mut limiter,
+            &payload,
+            42,
+            std::slice::from_ref(&path),
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(outcome, RestOutcome::Done), "staging submit succeeds: {outcome:?}");
+        server.join().expect("mock server finished");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "stage, PUT, submit");
+        // 1. Staging POST carries the auth headers and the staging body.
+        assert!(seen[0].1.starts_with("POST /channels/42/attachments"), "{}", seen[0].1);
+        assert!(seen[0].0.to_ascii_lowercase().contains("authorization: test-token"), "staging is authenticated");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&seen[0].2).unwrap(),
+            json!({"files": [{"id": "0", "filename": format!("wcord-modal-upload-test-{}.png", std::process::id()), "file_size": 14, "is_clip": false, "original_content_type": "image/png"}]})
+        );
+        // 2. The PUT carries the exact bytes and no credentials at all.
+        assert!(seen[1].1.starts_with("PUT /signed/0"), "{}", seen[1].1);
+        let put_head = seen[1].0.to_ascii_lowercase();
+        assert!(!put_head.contains("authorization"), "storage PUT must not carry the token");
+        assert!(!put_head.contains("x-super-properties"), "storage PUT must not carry Discord headers");
+        assert_eq!(seen[1].2, b"fake-png-bytes");
+        // 3. The interaction POST references the staged upload.
+        assert!(seen[2].1.starts_with("POST /interactions"), "{}", seen[2].1);
+        let submitted: Value = serde_json::from_slice(&seen[2].2).unwrap();
+        assert_eq!(submitted["type"], 5);
+        assert_eq!(
+            submitted["data"]["attachments"],
+            json!([{"id": "0", "filename": format!("wcord-modal-upload-test-{}.png", std::process::id()), "uploaded_filename": "synthetic/0/fake.png"}])
+        );
+        assert_eq!(submitted["data"]["components"][0]["component"]["values"], json!(["0"]));
     }
 
     #[test]
