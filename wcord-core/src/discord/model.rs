@@ -1104,9 +1104,10 @@ pub struct ModalField {
     /// resolves the effective value per type.
     #[serde(default)]
     pub required: Option<bool>,
-    /// Checkbox (23) only: whether it starts ticked.
+    /// The component's `default`: a bool for checkbox (23), a 24-bit
+    /// RGB number (or null) for color picker (28).
     #[serde(default, rename = "default")]
-    pub default_checked: bool,
+    pub default_value: Option<serde_json::Value>,
     #[serde(default)]
     pub placeholder: Option<String>,
     #[serde(default)]

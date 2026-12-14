@@ -362,6 +362,16 @@ pub struct ModalFieldState {
     pub file_types: Vec<String>,
 }
 
+/// Parse a hex color entry (`#RRGGBB` or `RRGGBB`) into its 24-bit
+/// integer form, as color-picker (28) submit values use.
+pub(crate) fn parse_hex_color(text: &str) -> Option<u32> {
+    let digits = text.trim().strip_prefix('#').unwrap_or_else(|| text.trim());
+    if digits.len() != 6 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
 /// Extensions belonging to a media category in a file-upload field's
 /// `file_types` filter.
 fn media_extensions(category: &str) -> Option<&'static [&'static str]> {
@@ -1659,6 +1669,8 @@ impl WcordApp {
                                     {"label": "Fast and loose", "value": "fast"},
                                     {"label": "Careful and slow", "value": "slow"}
                                 ]}},
+                            {"type": 18, "label": "Accent color", "component":
+                                {"type": 28, "custom_id": "accent", "default": 5763719}},
                             {"type": 1, "components": [
                                 {"type": 4, "custom_id": "name", "label": "Callsign", "style": 1, "required": false, "placeholder": "e.g. nova", "value": "nova"}
                             ]}
@@ -3795,7 +3807,7 @@ impl WcordApp {
             // Radio/checkbox groups default to required=true in the API
             // when the bot omits the field; text inputs and selects
             // default to false.
-            let required = field.required.unwrap_or(matches!(field.raw_type, 19 | 21 | 22 | 23));
+            let required = field.required.unwrap_or(matches!(field.raw_type, 19 | 21 | 22 | 23 | 28));
             let options: Vec<(String, String, String)> = match field.raw_type {
                 3 | 21 | 22 => field
                     .options
@@ -3832,7 +3844,7 @@ impl WcordApp {
                     .map(|option| option.value.clone())
                     .collect(),
                 23 => {
-                    if field.default_checked {
+                    if field.default_value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false) {
                         vec!["true".to_string()]
                     } else {
                         Vec::new()
@@ -3853,13 +3865,23 @@ impl WcordApp {
                 style: field.style,
                 required,
                 placeholder: field.placeholder.clone().unwrap_or_default(),
-                input: TextInput::new(field.value.clone().unwrap_or_default()),
+                input: TextInput::new(match field.raw_type {
+                    // Color pickers start from their numeric default,
+                    // shown as editable hex text.
+                    28 => field
+                        .default_value
+                        .as_ref()
+                        .and_then(|v| v.as_u64())
+                        .map(|v| format!("#{v:06X}"))
+                        .unwrap_or_default(),
+                    _ => field.value.clone().unwrap_or_default(),
+                }),
                 min_length: field.min_length,
                 max_length: field.max_length,
                 row_group,
                 row_is_label,
                 row_label,
-                supported: matches!(field.raw_type, 3 | 4 | 5 | 6 | 7 | 8 | 19 | 21 | 22 | 23),
+                supported: matches!(field.raw_type, 3 | 4 | 5 | 6 | 7 | 8 | 19 | 21 | 22 | 23 | 28),
                 files: Vec::new(),
                 file_types: field.file_types.clone(),
                 default_value,
@@ -3922,7 +3944,7 @@ impl WcordApp {
         modal
             .fields
             .get_mut(index)
-            .filter(|field| field.supported && field.raw_type == 4)
+            .filter(|field| field.supported && matches!(field.raw_type, 4 | 28))
             .map(|field| &mut field.input)
     }
 
@@ -4066,6 +4088,11 @@ impl WcordApp {
                 "custom_id": field.custom_id,
                 "value": field.selected.iter().any(|v| v == "true"),
             }),
+            28 => serde_json::json!({
+                "type": field.raw_type,
+                "custom_id": field.custom_id,
+                "value": parse_hex_color(&field.input.text),
+            }),
             19 => {
                 let start = *next_file;
                 *next_file += field.files.len();
@@ -4101,6 +4128,25 @@ impl WcordApp {
         let Some(modal) = &self.modal else { return };
         for field in &modal.fields {
             if !field.supported {
+                continue;
+            }
+            if field.raw_type == 28 {
+                // Color picker: the hex text must parse (or be empty
+                // when not required, submitting null).
+                if parse_hex_color(&field.input.text).is_none() {
+                    if field.required {
+                        self.toast_text(if field.input.text.trim().is_empty() {
+                            format!("{} is required", field.label)
+                        } else {
+                            "enter a hex color like #57F287".into()
+                        });
+                        return;
+                    }
+                    if !field.input.text.trim().is_empty() {
+                        self.toast_text("enter a hex color like #57F287");
+                        return;
+                    }
+                }
                 continue;
             }
             if field.raw_type != 4 {

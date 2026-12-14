@@ -1553,7 +1553,7 @@ impl WcordApp {
                         .modal
                         .as_ref()
                         .and_then(|modal| modal.fields.get(index))
-                        .map(|field| field.supported && !matches!(field.raw_type, 4 | 21 | 22 | 23))
+                        .map(|field| field.supported && !matches!(field.raw_type, 4 | 21 | 22 | 23 | 28))
                         .unwrap_or(false);
                     if is_select {
                         self.toggle_modal_select(index);
@@ -7018,6 +7018,57 @@ mod tests {
         app.modal.as_mut().unwrap().fields[0].files = vec![std::path::PathBuf::from("/tmp/shot.png")];
         app.submit_modal();
         assert!(app.modal.is_none(), "files in every required field submit");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Component)));
+    }
+
+    #[test]
+    fn bot_modal_color_picker_defaults_edits_and_validates() {
+        use crate::app::{ModalFieldState, Pending, WcordApp, parse_hex_color};
+        use wcord_core::discord::model::ModalOpen;
+
+        assert_eq!(parse_hex_color("#57F287"), Some(0x57F287));
+        assert_eq!(parse_hex_color("5865f2"), Some(0x5865F2));
+        assert_eq!(parse_hex_color(" #010203 "), Some(0x010203));
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#1234567"), None);
+        assert_eq!(parse_hex_color("not-a-color"), None);
+        assert_eq!(parse_hex_color(""), None);
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let open: ModalOpen = serde_json::from_value(serde_json::json!({
+            "id": "933", "application_id": "9", "channel_id": "11", "guild_id": "10",
+            "data": {
+                "custom_id": "theme", "title": "Theme",
+                "components": [
+                    {"type": 18, "label": "Accent color", "component":
+                        {"type": 28, "custom_id": "accent", "default": 5763719}}
+                ]
+            }
+        }))
+        .unwrap();
+        app.open_modal(open);
+        let field = &app.modal.as_ref().unwrap().fields[0];
+        assert!(field.supported && field.required, "color pickers default to required");
+        // The numeric default is shown as editable hex text.
+        assert_eq!(field.input.text, "#57F287");
+        let json = WcordApp::modal_field_json(field, &mut 0);
+        assert_eq!(json, serde_json::json!({"type": 28, "custom_id": "accent", "value": 5763719}));
+
+        // Garbage hex blocks submission with the modal kept open.
+        app.modal.as_mut().unwrap().fields[0].input.text = "banana".into();
+        app.submit_modal();
+        assert!(app.modal.is_some(), "invalid hex blocks submit");
+
+        // A valid replacement submits its 24-bit integer value.
+        app.modal.as_mut().unwrap().fields[0].input.text = "#5865F2".into();
+        let field: &ModalFieldState = &app.modal.as_ref().unwrap().fields[0];
+        assert_eq!(
+            WcordApp::modal_field_json(field, &mut 0),
+            serde_json::json!({"type": 28, "custom_id": "accent", "value": 0x5865F2u32})
+        );
+        app.submit_modal();
+        assert!(app.modal.is_none(), "valid hex submits");
         assert!(app.pending.values().any(|p| matches!(p, Pending::Component)));
     }
 

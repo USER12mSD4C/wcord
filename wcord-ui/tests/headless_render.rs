@@ -1731,6 +1731,8 @@ fn demo_modal_draws_group_option_rows() {
         "March 5th",
         "Subscribe to updates",
         "Ship style",
+        "Accent color",
+        "#57F287",
         "Callsign",
     ] {
         assert!(text.contains(needle), "modal should draw {needle:?}\n{text}");

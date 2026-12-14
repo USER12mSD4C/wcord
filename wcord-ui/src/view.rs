@@ -1690,6 +1690,36 @@ impl WcordApp {
                             self.hit.modal_file_clears.push((*index, clear));
                         }
                         self.hit.modal_fields.push((*index, rect));
+                    } else if field.supported && field.raw_type == 28 {
+                        // Color picker: a swatch of the parsed hex plus
+                        // the editable hex text itself.
+                        let focused = modal.focus == *index;
+                        paint.rounded(rect, 6.0, self.theme.background_input);
+                        paint.bordered(
+                            rect,
+                            6.0,
+                            [0.0; 4],
+                            1.0,
+                            if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.9) },
+                        );
+                        let swatch = Rect::new(rect.x + 8.0, rect.y + 7.0, 22.0, 22.0);
+                        let parsed = crate::app::parse_hex_color(&field.input.text);
+                        paint.rounded(swatch, 4.0, parsed.map(accent_color).unwrap_or(self.theme.background_primary));
+                        paint.bordered(swatch, 4.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                        let shown = display_text(&field.input.text);
+                        let text_x = swatch.right() + 8.0;
+                        if shown.is_empty() {
+                            let prompt = if field.placeholder.is_empty() { "#RRGGBB" } else { &field.placeholder };
+                            paint.text_top(text_x, rect.y + 11.0, prompt, 12.0, self.theme.text_muted, false);
+                        } else {
+                            paint.text_clipped(text_x, rect.y + 11.0, &shown, 12.0, self.theme.text_normal, false, rect.right() - text_x - 10.0);
+                            if focused {
+                                let before: String = shown.chars().take(field.input.cursor).collect();
+                                let cx = text_x + text_width(&before, 12.0, false).min(rect.w - 14.0);
+                                paint.rounded(Rect::new(cx, rect.y + 9.0, 2.0, 18.0), 1.0, self.theme.accent);
+                            }
+                        }
+                        self.hit.modal_fields.push((*index, rect));
                     } else if field.supported {
                         let focused = modal.focus == *index;
                         paint.rounded(rect, 6.0, self.theme.background_input);
