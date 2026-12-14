@@ -919,17 +919,57 @@ pub struct Message {
     pub pending: bool,
 }
 
-/// A row of message components (type 1).
+/// A top-level message component entry: an action row (type 1), a
+/// container (type 17, Components V2), or a bare layout component
+/// (section 9, text display 10, separator 14, ...).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MessageComponentRow {
     #[serde(rename = "type", default)]
     pub raw_type: u32,
     #[serde(default)]
     pub components: Vec<MessageComponent>,
+    /// Container (17) only: left accent bar color, as 0xRRGGBB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spoiler: bool,
+    /// A bare section (9) as a top-level entry carries its accessory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessory: Option<Box<MessageComponent>>,
+    /// A bare separator (14) as a top-level entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divider: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<u32>,
+    /// A bare text display (10) as a top-level entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
-/// One interactive component on a message: a button (type 2) or a select
-/// menu (types 3-8, by the kind of value it picks).
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// A media reference in a Components V2 thumbnail/gallery/file item.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct UnfurledMedia {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
+/// One component on a message: a button (2), a select menu (3-8), or a
+/// Components V2 layout piece (section 9, text display 10, thumbnail
+/// 11, gallery 12, file 13, separator 14, container 17).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MessageComponent {
     #[serde(rename = "type", default)]
@@ -946,16 +986,47 @@ pub struct MessageComponent {
     pub disabled: bool,
     #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<SelectOption>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_values: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_values: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_values: Vec<SelectDefaultValue>,
+    /// Text display (10) markdown content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Section (9) text-display children.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<MessageComponent>,
+    /// Section (9) accessory: a button or a thumbnail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessory: Option<Box<MessageComponent>>,
+    /// Thumbnail (11) media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<UnfurledMedia>,
+    /// File (13) media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<UnfurledMedia>,
+    /// Gallery (12) items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<UnfurledMedia>,
+    /// Thumbnail/file description (alt text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spoiler: bool,
+    /// Separator (14): whether a line is drawn, and the spacing size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divider: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<u32>,
+    /// Container (17) when nested as a component.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1290,6 +1361,76 @@ mod tests {
         // Fallback shape: only url carries the direct link.
         let gif: GifResult = serde_json::from_str(r#"{"id":"2","url":"https://media.tenor.com/y/dog.gif"}"#).unwrap();
         assert_eq!(gif.media_url(), "https://media.tenor.com/y/dog.gif");
+    }
+
+    #[test]
+    fn components_v2_container_parses() {
+        // A Components V2 bot message: one container holding a text
+        // display, a section with a link-button accessory, a separator,
+        // a gallery, a file, and an action row.
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "1", "channel_id": "2", "content": "", "flags": 32768,
+            "author": {"id": "9", "username": "deploybot", "bot": true},
+            "timestamp": "2026-12-13T12:00:00+00:00",
+            "components": [
+                {"type": 17, "accent_color": 5759239, "components": [
+                    {"type": 10, "content": "**Build passed**"},
+                    {"type": 9, "components": [{"type": 10, "content": "Notes"}],
+                     "accessory": {"type": 2, "style": 5, "label": "Notes", "url": "https://example.com"}},
+                    {"type": 14, "divider": true, "spacing": 2},
+                    {"type": 12, "items": [{"url": "https://cdn.example/a.png", "width": 800, "height": 400}]},
+                    {"type": 13, "file": {"url": "https://cdn.example/report.pdf", "filename": "report.pdf", "content_type": "application/pdf"}},
+                    {"type": 1, "components": [{"type": 2, "style": 1, "label": "Approve", "custom_id": "ok"}]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(message.components.len(), 1);
+        let container = &message.components[0];
+        assert_eq!(container.raw_type, 17);
+        assert_eq!(container.accent_color, Some(5759239));
+        assert_eq!(container.components.len(), 6);
+        assert_eq!(container.components[0].raw_type, 10);
+        assert_eq!(container.components[0].content.as_deref(), Some("**Build passed**"));
+        let section = &container.components[1];
+        assert_eq!(section.raw_type, 9);
+        assert_eq!(section.components[0].content.as_deref(), Some("Notes"));
+        let accessory = section.accessory.as_ref().expect("section accessory");
+        assert_eq!(accessory.raw_type, 2);
+        assert_eq!(accessory.url.as_deref(), Some("https://example.com"));
+        let separator = &container.components[2];
+        assert_eq!(separator.divider, Some(true));
+        assert_eq!(separator.spacing, Some(2));
+        let gallery = &container.components[3];
+        assert_eq!(gallery.items.len(), 1);
+        assert_eq!(gallery.items[0].width, Some(800));
+        let file = &container.components[4];
+        assert_eq!(file.file.as_ref().unwrap().filename.as_deref(), Some("report.pdf"));
+        let row = &container.components[5];
+        assert_eq!(row.raw_type, 1);
+        assert_eq!(row.components[0].label.as_deref(), Some("Approve"));
+    }
+
+    #[test]
+    fn legacy_action_rows_still_parse() {
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "1", "channel_id": "2", "content": "hi",
+            "author": {"id": "9", "username": "bot"},
+            "timestamp": "2026-12-13T12:00:00+00:00",
+            "components": [
+                {"type": 1, "components": [
+                    {"type": 2, "style": 2, "label": "Click", "custom_id": "c1"},
+                    {"type": 3, "custom_id": "s1", "placeholder": "Pick",
+                     "options": [{"label": "One", "value": "one", "default": true}]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let row = &message.components[0];
+        assert_eq!(row.raw_type, 1);
+        assert_eq!(row.components.len(), 2);
+        assert_eq!(row.components[1].options[0].value, "one");
+        assert!(row.components[1].options[0].default);
     }
 
     #[test]

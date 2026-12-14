@@ -9,7 +9,7 @@ use crate::widgets::{
     icon_baseline, text_width, truncate_width, with_alpha, wrap_text, lighten,
 };
 use glam::{Vec2, Vec4};
-use wcord_core::discord::model::{GifResult, Message, Reaction, Snowflake};
+use wcord_core::discord::model::{GifResult, Message, MessageComponent, MessageComponentRow, Reaction, Snowflake, UnfurledMedia};
 use wcord_core::state::Connection;
 use yhandi_engine::ui::{FontType, UiCanvas, UiPrimitive, UiTextCommand, UiTextSpan};
 
@@ -377,6 +377,101 @@ struct ComponentPlan {
     default_values: Vec<String>,
 }
 
+/// One laid-out block of a message's component tree (Components V2):
+/// legacy action rows become `Buttons`, everything else maps to its
+/// layout piece. Containers nest blocks recursively.
+#[derive(Clone)]
+enum BlockPlan {
+    /// Text display lines, already wrapped at the block's width.
+    Text(Vec<String>),
+    /// An action row of buttons/selects.
+    Buttons(Vec<ComponentPlan>),
+    Separator { divider: bool, spacing: u32 },
+    Image(ImagePlan),
+    /// A non-image file's filename row.
+    FileRow { filename: String, url: String },
+    /// Section: text displays beside a button/thumbnail accessory.
+    Section {
+        texts: Vec<Vec<String>>,
+        accessory: Option<Box<ComponentPlan>>,
+        thumbnail: Option<ImagePlan>,
+    },
+    Container { accent: Option<Color>, children: Vec<BlockPlan> },
+}
+
+/// A container's 0xRRGGBB accent color as a paint color.
+fn accent_color(value: u32) -> Color {
+    [
+        ((value >> 16) & 0xff) as f32 / 255.0,
+        ((value >> 8) & 0xff) as f32 / 255.0,
+        (value & 0xff) as f32 / 255.0,
+        1.0,
+    ]
+}
+
+/// Height a block consumes at the given content width. The draw loop
+/// advances by exactly this (plus the standard 4px block gap).
+fn block_height(block: &BlockPlan, width: f32) -> f32 {
+    match block {
+        BlockPlan::Text(lines) => lines.len() as f32 * MSG_LINE_H,
+        BlockPlan::Buttons(_) => 36.0,
+        BlockPlan::Separator { divider, spacing } => {
+            (if *spacing == 2 { 16.0 } else { 8.0 }) + if *divider { 1.0 } else { 0.0 }
+        }
+        BlockPlan::Image(image) => image.slot_h,
+        BlockPlan::FileRow { .. } => 24.0,
+        BlockPlan::Section { texts, accessory, thumbnail } => {
+            let text_h: f32 = texts.iter().map(|lines| lines.len() as f32 * MSG_LINE_H).sum();
+            let side_h = if thumbnail.is_some() { 80.0 } else if accessory.is_some() { 36.0 } else { 0.0 };
+            text_h.max(side_h)
+        }
+        BlockPlan::Container { children, .. } => {
+            let inner = (width - 24.0).max(40.0);
+            let mut h = 16.0;
+            for (i, child) in children.iter().enumerate() {
+                if i > 0 {
+                    h += 8.0;
+                }
+                h += block_height(child, inner);
+            }
+            h
+        }
+    }
+}
+
+/// All Components V2 text-display strings in a message, for mention
+/// token collection (their mentions color like regular content).
+fn collect_v2_texts(message: &Message) -> Vec<String> {
+    fn from_component(component: &MessageComponent, out: &mut Vec<String>) {
+        if component.raw_type == 10 {
+            if let Some(content) = &component.content {
+                out.push(content.clone());
+            }
+        }
+        for child in &component.components {
+            from_component(child, out);
+        }
+        if let Some(accessory) = &component.accessory {
+            from_component(accessory, out);
+        }
+    }
+    let mut out = Vec::new();
+    for row in &message.components {
+        if row.raw_type == 10 {
+            if let Some(content) = &row.content {
+                out.push(content.clone());
+            }
+        }
+        for component in &row.components {
+            from_component(component, &mut out);
+        }
+        if let Some(accessory) = &row.accessory {
+            from_component(accessory, &mut out);
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 struct ImagePlan {
     id: u32,
@@ -424,8 +519,9 @@ pub struct MsgPlan {
     attachments: Vec<AttachmentPlan>,
     images: Vec<ImagePlan>,
     reaction_rows: Vec<Vec<Reaction>>,
-    /// Bot-message component rows (buttons / select bars).
-    components: Vec<Vec<ComponentPlan>>,
+    /// Bot-message component blocks (action rows and Components V2
+    /// layout, in payload order).
+    blocks: Vec<BlockPlan>,
     application_id: Snowflake,
     flags: u64,
     embeds: Vec<EmbedPlan>,
@@ -465,7 +561,13 @@ impl WcordApp {
     }
 
     fn render_content(&self, message: &Message) -> String {
-        let mut content = message.content.clone();
+        self.render_any_text(message, &message.content)
+    }
+
+    /// The `render_content` pipeline applied to arbitrary message text
+    /// (Components V2 text displays carry their own strings).
+    fn render_any_text(&self, message: &Message, raw: &str) -> String {
+        let mut content = raw.to_string();
         // Resolve user/channel/role mentions.
         content = replace_angle_tokens(&content, |kind, inner| match kind {
             '@' => {
@@ -493,8 +595,9 @@ impl WcordApp {
     }
 
     /// Mention tokens exactly as `render_content` displays them, plus
-    /// which of them mention the account itself.
-    fn mention_tokens(&self, message: &Message) -> (Vec<String>, Vec<String>) {
+    /// which of them mention the account itself. `extra_texts` carries
+    /// Components V2 text-display strings, whose mentions color too.
+    fn mention_tokens(&self, message: &Message, extra_texts: &[String]) -> (Vec<String>, Vec<String>) {
         let mut mentions: Vec<String> = Vec::new();
         let mut self_mentions: Vec<String> = Vec::new();
         let me_id = self.state.me.as_ref().map(|me| me.id);
@@ -510,7 +613,10 @@ impl WcordApp {
                     .map(|m| m.roles.clone())
             })
             .unwrap_or_default();
-        replace_angle_tokens(&message.content, |kind, inner| {
+        let mut sources: Vec<&str> = vec![message.content.as_str()];
+        sources.extend(extra_texts.iter().map(String::as_str));
+        for source in &sources {
+        replace_angle_tokens(source, |kind, inner| {
             let (token, is_self) = match kind {
                 '@' => {
                     let is_role = inner.starts_with('&');
@@ -538,8 +644,9 @@ impl WcordApp {
             }
             Some(token)
         });
+        }
         for special in ["@everyone", "@here"] {
-            if message.content.contains(special) {
+            if sources.iter().any(|s| s.contains(special)) {
                 if !mentions.iter().any(|t| t == special) {
                     mentions.push(special.to_string());
                 }
@@ -549,6 +656,200 @@ impl WcordApp {
             }
         }
         (mentions, self_mentions)
+    }
+
+    /// One interactive component as a draw plan (button or select bar).
+    fn component_plan_for(component: &MessageComponent) -> Option<ComponentPlan> {
+        if !(2..=8).contains(&component.raw_type) {
+            return None;
+        }
+        Some(ComponentPlan {
+            label: component
+                .label
+                .clone()
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| component.custom_id.clone()),
+            emoji_url: component.emoji.as_ref().and_then(crate::media::emoji_url),
+            custom_id: component.custom_id.clone(),
+            component_type: component.raw_type,
+            style: component.style,
+            disabled: component.disabled,
+            url: component.url.clone(),
+            placeholder: component.placeholder.clone().unwrap_or_default(),
+            options: component
+                .options
+                .iter()
+                .map(|option| {
+                    (
+                        option.label.clone(),
+                        option.value.clone(),
+                        option.description.clone().unwrap_or_default(),
+                    )
+                })
+                .collect(),
+            min_values: component.min_values.unwrap_or(1),
+            max_values: component.max_values.unwrap_or(1),
+            default_values: component
+                .options
+                .iter()
+                .filter(|option| option.default)
+                .map(|option| option.value.clone())
+                .chain(
+                    component
+                        .default_values
+                        .iter()
+                        .filter_map(|value| value.id.map(|id| id.to_string())),
+                )
+                .collect(),
+        })
+    }
+
+    /// Wrapped lines for a Components V2 text display.
+    fn v2_lines(&self, message: &Message, raw: &str, width: f32) -> Vec<String> {
+        wrap_text(&self.render_any_text(message, raw), width.max(40.0), MSG_FONT, false)
+    }
+
+    /// A section block: its text displays beside the accessory.
+    fn section_block(
+        &self,
+        message: &Message,
+        children: &[MessageComponent],
+        accessory: Option<&MessageComponent>,
+        width: f32,
+    ) -> BlockPlan {
+        let text_w = if accessory.is_some() { (width - 88.0).max(60.0) } else { width };
+        let mut texts = Vec::new();
+        for child in children {
+            if child.raw_type == 10 {
+                if let Some(content) = &child.content {
+                    let lines = self.v2_lines(message, content, text_w);
+                    if lines.iter().any(|l| !l.trim().is_empty()) {
+                        texts.push(lines);
+                    }
+                }
+            }
+        }
+        let (accessory_plan, thumbnail) = match accessory {
+            Some(a) if a.raw_type == 11 => (None, a.media.as_ref().and_then(Self::media_image_plan)),
+            Some(a) => (Self::component_plan_for(a).map(Box::new), None),
+            None => (None, None),
+        };
+        BlockPlan::Section { texts, accessory: accessory_plan, thumbnail }
+    }
+
+    /// Blocks for one component inside a container (or a section-less
+    /// top-level equivalent).
+    fn blocks_from_component(&self, message: &Message, component: &MessageComponent, width: f32) -> Vec<BlockPlan> {
+        match component.raw_type {
+            // Action rows nested in containers (or sections' siblings).
+            1 => {
+                let plans: Vec<ComponentPlan> = component.components.iter().filter_map(Self::component_plan_for).collect();
+                if plans.is_empty() { Vec::new() } else { vec![BlockPlan::Buttons(plans)] }
+            }
+            2..=8 => Self::component_plan_for(component).map(|plan| vec![BlockPlan::Buttons(vec![plan])]).unwrap_or_default(),
+            9 => vec![self.section_block(message, &component.components, component.accessory.as_deref(), width)],
+            10 => match &component.content {
+                Some(content) => {
+                    let lines = self.v2_lines(message, content, width);
+                    if lines.iter().any(|l| !l.trim().is_empty()) { vec![BlockPlan::Text(lines)] } else { Vec::new() }
+                }
+                None => Vec::new(),
+            },
+            11 => component.media.as_ref().and_then(Self::media_image_plan).map(|img| vec![BlockPlan::Image(img)]).unwrap_or_default(),
+            12 => component.items.iter().filter_map(Self::media_image_plan).map(BlockPlan::Image).collect(),
+            13 => match &component.file {
+                Some(media) if Self::media_is_image(media) => {
+                    Self::media_image_plan(media).map(|img| vec![BlockPlan::Image(img)]).unwrap_or_default()
+                }
+                Some(media) => vec![BlockPlan::FileRow {
+                    filename: Self::media_filename(media),
+                    url: media.url.clone(),
+                }],
+                None => Vec::new(),
+            },
+            14 => vec![BlockPlan::Separator {
+                divider: component.divider.unwrap_or(true),
+                spacing: component.spacing.unwrap_or(1),
+            }],
+            17 => {
+                let inner = (width - 24.0).max(40.0);
+                let children = component
+                    .components
+                    .iter()
+                    .flat_map(|child| self.blocks_from_component(message, child, inner))
+                    .collect();
+                vec![BlockPlan::Container { accent: component.accent_color.map(accent_color), children }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Blocks for one top-level message component entry.
+    fn blocks_from_row(&self, message: &Message, row: &MessageComponentRow, width: f32) -> Vec<BlockPlan> {
+        match row.raw_type {
+            // Legacy action row.
+            1 => {
+                let plans: Vec<ComponentPlan> = row.components.iter().filter_map(Self::component_plan_for).collect();
+                if plans.is_empty() { Vec::new() } else { vec![BlockPlan::Buttons(plans)] }
+            }
+            17 => {
+                let inner = (width - 24.0).max(40.0);
+                let children = row
+                    .components
+                    .iter()
+                    .flat_map(|child| self.blocks_from_component(message, child, inner))
+                    .collect();
+                vec![BlockPlan::Container { accent: row.accent_color.map(accent_color), children }]
+            }
+            9 => vec![self.section_block(message, &row.components, row.accessory.as_deref(), width)],
+            10 => match &row.content {
+                Some(content) => {
+                    let lines = self.v2_lines(message, content, width);
+                    if lines.iter().any(|l| !l.trim().is_empty()) { vec![BlockPlan::Text(lines)] } else { Vec::new() }
+                }
+                None => Vec::new(),
+            },
+            14 => vec![BlockPlan::Separator {
+                divider: row.divider.unwrap_or(true),
+                spacing: row.spacing.unwrap_or(1),
+            }],
+            // Unknown top-level entries: keep any recognizable children.
+            _ => row
+                .components
+                .iter()
+                .flat_map(|child| self.blocks_from_component(message, child, width))
+                .collect(),
+        }
+    }
+
+    fn media_filename(media: &UnfurledMedia) -> String {
+        if let Some(name) = &media.filename {
+            if !name.is_empty() {
+                return name.clone();
+            }
+        }
+        let path = media.url.split('?').next().unwrap_or(&media.url);
+        path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("file").to_string()
+    }
+
+    fn media_is_image(media: &UnfurledMedia) -> bool {
+        if media.content_type.as_deref().map(|ct| ct.starts_with("image/")).unwrap_or(false) {
+            return true;
+        }
+        let name = Self::media_filename(media).to_ascii_lowercase();
+        ["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "heic", "heif"].iter().any(|ext| name.ends_with(&format!(".{ext}")))
+    }
+
+    fn media_image_plan(media: &UnfurledMedia) -> Option<ImagePlan> {
+        if media.url.is_empty() {
+            return None;
+        }
+        Some(ImagePlan {
+            id: crate::media::url_id(&media.url),
+            url: media.url.clone(),
+            filename: Self::media_filename(media),
+            slot_h: image_slot_h(media.width, media.height),
+        })
     }
 
     fn plan_message(&self, message: &Message, previous: Option<&Message>, width: f32) -> MsgPlan {
@@ -812,58 +1113,15 @@ impl WcordApp {
             });
         }
 
-        let components: Vec<Vec<ComponentPlan>> = message
+        // Bot-message components: legacy action rows and Components V2
+        // layout alike, flattened into draw blocks in payload order.
+        let blocks: Vec<BlockPlan> = message
             .components
             .iter()
-            .take(5)
-            .map(|row| {
-                row.components
-                    .iter()
-                    .take(5)
-                    .filter(|component| matches!(component.raw_type, 2..=8))
-                    .map(|component| ComponentPlan {
-                        label: component
-                            .label
-                            .clone()
-                            .filter(|label| !label.is_empty())
-                            .unwrap_or_else(|| component.custom_id.clone()),
-                        emoji_url: component.emoji.as_ref().and_then(crate::media::emoji_url),
-                        custom_id: component.custom_id.clone(),
-                        component_type: component.raw_type,
-                        style: component.style,
-                        disabled: component.disabled,
-                        url: component.url.clone(),
-                        placeholder: component.placeholder.clone().unwrap_or_default(),
-                        options: component
-                            .options
-                            .iter()
-                            .map(|option| {
-                                (
-                                    option.label.clone(),
-                                    option.value.clone(),
-                                    option.description.clone().unwrap_or_default(),
-                                )
-                            })
-                            .collect(),
-                        min_values: component.min_values.unwrap_or(1),
-                        max_values: component.max_values.unwrap_or(1),
-                        default_values: component
-                            .options
-                            .iter()
-                            .filter(|option| option.default)
-                            .map(|option| option.value.clone())
-                            .chain(
-                                component
-                                    .default_values
-                                    .iter()
-                                    .filter_map(|value| value.id.map(|id| id.to_string())),
-                            )
-                            .collect(),
-                    })
-                    .collect()
-            })
-            .filter(|row: &Vec<ComponentPlan>| !row.is_empty())
+            .take(40)
+            .flat_map(|row| self.blocks_from_row(message, row, width))
             .collect();
+        let v2_texts = collect_v2_texts(message);
 
         let mentioned = message
             .mentions
@@ -900,7 +1158,7 @@ impl WcordApp {
         height += attachments.len() as f32 * 17.0;
         height += images.iter().map(|image| image.slot_h).sum::<f32>();
         height += reaction_rows.len() as f32 * 24.0;
-        height += components.len() as f32 * 36.0;
+        height += blocks.iter().map(|b| block_height(b, width) + 4.0).sum::<f32>();
         for embed in &embeds {
             height += embed_card_height(embed);
         }
@@ -959,7 +1217,7 @@ impl WcordApp {
                 }
             }
         }
-        let (mentions, self_mentions) = self.mention_tokens(message);
+        let (mentions, self_mentions) = self.mention_tokens(message, &v2_texts);
         MsgPlan {
             id: message.id,
             author_id: message.author.id,
@@ -981,7 +1239,7 @@ impl WcordApp {
             attachments,
             images,
             reaction_rows,
-            components,
+            blocks,
             application_id: message.application_id.unwrap_or(message.author.id),
             flags: message.flags,
             embeds,
@@ -5764,101 +6022,9 @@ impl WcordApp {
                 }
                 line_y += 24.0;
             }
-            for row in &plan.components {
-                let mut x = text_x;
-                for component in row {
-                    let is_select = component.component_type != 2;
-                    let bar_label = if is_select {
-                        let picked: Vec<String> = component
-                            .default_values
-                            .iter()
-                            .filter_map(|value| {
-                                component
-                                    .options
-                                    .iter()
-                                    .find(|(_, v, _)| v == value)
-                                    .map(|(label, _, _)| label.clone())
-                            })
-                            .collect();
-                        if !picked.is_empty() {
-                            picked.join(", ")
-                        } else if !component.placeholder.is_empty() {
-                            component.placeholder.clone()
-                        } else if !component.label.is_empty() && component.label != component.custom_id {
-                            component.label.clone()
-                        } else {
-                            "Select an option".to_string()
-                        }
-                    } else {
-                        component.label.clone()
-                    };
-                    let mut btn_w = text_width(&bar_label, 13.0, true) + 28.0;
-                    if component.emoji_url.is_some() {
-                        btn_w += 20.0;
-                    }
-                    if is_select {
-                        btn_w = btn_w.max(width.min(480.0));
-                    } else {
-                        btn_w = btn_w.clamp(64.0, width.max(64.0));
-                    }
-                    let rect = Rect::new(x, line_y + 2.0, btn_w, 32.0);
-                    if line_y + 36.0 >= area.y && line_y + 36.0 <= area.bottom() {
-                        let (mut bg, fg) = match component.style {
-                            1 => (self.theme.accent, [1.0, 1.0, 1.0, 1.0] as Color),
-                            3 => ([0.16, 0.62, 0.34, 1.0] as Color, [1.0, 1.0, 1.0, 1.0]),
-                            4 => (self.theme.danger, [1.0, 1.0, 1.0, 1.0]),
-                            _ => (self.theme.background_tertiary, self.theme.text_normal),
-                        };
-                        if !component.disabled && hovered(self.mouse, rect) {
-                            bg = mix(bg, [1.0, 1.0, 1.0, 1.0], 0.10);
-                        }
-                        if component.disabled {
-                            bg = with_alpha(bg, 0.45);
-                        }
-                        paint.rounded(rect, 8.0, bg);
-                        if matches!(component.style, 2 | 5) || is_select {
-                            paint.bordered(rect, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
-                        }
-                        let mut lx = rect.x + 12.0;
-                        if let Some(url) = &component.emoji_url {
-                            let id = crate::media::url_id(url);
-                            self.media.request(id, url.clone(), 36);
-                            if let Some(image) = self.media.get(id) {
-                                paint.image(id, Rect::new(lx, rect.y + 8.0, 16.0, 16.0), image.width, image.height, image.rgba.clone(), [1.0; 4], 0.0);
-                            }
-                            lx += 20.0;
-                        }
-                        let text_color = if component.disabled { with_alpha(fg, 0.6) } else { fg };
-                        paint.text_clipped(lx, rect.y + 8.0, &bar_label, 13.0, text_color, !is_select, rect.right() - lx - if is_select { 28.0 } else { 12.0 });
-                        if is_select {
-                            paint.text_top(rect.right() - 22.0, rect.y + 11.0, "▼", 11.0, self.theme.text_muted, false);
-                            if let Some(state) = self.open_select.as_mut() {
-                                if state.message_id == plan.id && state.custom_id == component.custom_id {
-                                    state.anchor = rect;
-                                }
-                            }
-                        }
-                        if !component.disabled {
-                            self.hit.component_buttons.push(crate::app::ComponentHit {
-                                channel_id,
-                                message_id: plan.id,
-                                application_id: plan.application_id,
-                                message_flags: plan.flags,
-                                custom_id: component.custom_id.clone(),
-                                component_type: component.component_type,
-                                url: component.url.clone(),
-                                options: component.options.clone(),
-                                placeholder: component.placeholder.clone(),
-                                min_values: component.min_values,
-                                max_values: component.max_values,
-                                default_values: component.default_values.clone(),
-                                rect,
-                            });
-                        }
-                    }
-                    x += btn_w + 8.0;
-                }
-                line_y += 36.0;
+            for block in &plan.blocks {
+                self.draw_block(paint, channel_id, &plan, block, text_x, line_y, width, area);
+                line_y += block_height(block, width) + 4.0;
             }
             self.hit.message_rows.push((channel_id, plan.id, visible_row));
         }
@@ -5880,6 +6046,220 @@ impl WcordApp {
         }
         self.draw_select_popup(paint, area);
         paint.clip = old_clip;
+    }
+
+
+    /// Width and label for a button/select bar at the given available
+    /// width (selects stretch to fill, buttons shrink-wrap).
+    fn component_bar(component: &ComponentPlan, width: f32) -> (f32, String) {
+        let is_select = component.component_type != 2;
+        let bar_label = if is_select {
+            let picked: Vec<String> = component
+                .default_values
+                .iter()
+                .filter_map(|value| {
+                    component
+                        .options
+                        .iter()
+                        .find(|(_, v, _)| v == value)
+                        .map(|(label, _, _)| label.clone())
+                })
+                .collect();
+            if !picked.is_empty() {
+                picked.join(", ")
+            } else if !component.placeholder.is_empty() {
+                component.placeholder.clone()
+            } else if !component.label.is_empty() && component.label != component.custom_id {
+                component.label.clone()
+            } else {
+                "Select an option".to_string()
+            }
+        } else {
+            component.label.clone()
+        };
+        let mut btn_w = text_width(&bar_label, 13.0, true) + 28.0;
+        if component.emoji_url.is_some() {
+            btn_w += 20.0;
+        }
+        if is_select {
+            btn_w = btn_w.max(width.min(480.0));
+        } else {
+            btn_w = btn_w.clamp(64.0, width.max(64.0));
+        }
+        (btn_w, bar_label)
+    }
+
+    /// Draw one button/select bar into `rect` and record its hitbox.
+    fn draw_component_button(&mut self, paint: &mut Paint, channel_id: Snowflake, plan: &MsgPlan, component: &ComponentPlan, rect: Rect, bar_label: &str) {
+        let is_select = component.component_type != 2;
+        let (mut bg, fg) = match component.style {
+            1 => (self.theme.accent, [1.0, 1.0, 1.0, 1.0] as Color),
+            3 => ([0.16, 0.62, 0.34, 1.0] as Color, [1.0, 1.0, 1.0, 1.0]),
+            4 => (self.theme.danger, [1.0, 1.0, 1.0, 1.0]),
+            _ => (self.theme.background_tertiary, self.theme.text_normal),
+        };
+        if !component.disabled && hovered(self.mouse, rect) {
+            bg = mix(bg, [1.0, 1.0, 1.0, 1.0], 0.10);
+        }
+        if component.disabled {
+            bg = with_alpha(bg, 0.45);
+        }
+        paint.rounded(rect, 8.0, bg);
+        if matches!(component.style, 2 | 5) || is_select {
+            paint.bordered(rect, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        }
+        let mut lx = rect.x + 12.0;
+        if let Some(url) = &component.emoji_url {
+            let id = crate::media::url_id(url);
+            self.media.request(id, url.clone(), 36);
+            if let Some(image) = self.media.get(id) {
+                paint.image(id, Rect::new(lx, rect.y + 8.0, 16.0, 16.0), image.width, image.height, image.rgba.clone(), [1.0; 4], 0.0);
+            }
+            lx += 20.0;
+        }
+        let text_color = if component.disabled { with_alpha(fg, 0.6) } else { fg };
+        paint.text_clipped(lx, rect.y + 8.0, bar_label, 13.0, text_color, !is_select, rect.right() - lx - if is_select { 28.0 } else { 12.0 });
+        if is_select {
+            paint.text_top(rect.right() - 22.0, rect.y + 11.0, "▼", 11.0, self.theme.text_muted, false);
+            if let Some(state) = self.open_select.as_mut() {
+                if state.message_id == plan.id && state.custom_id == component.custom_id {
+                    state.anchor = rect;
+                }
+            }
+        }
+        if !component.disabled {
+            self.hit.component_buttons.push(crate::app::ComponentHit {
+                channel_id,
+                message_id: plan.id,
+                application_id: plan.application_id,
+                message_flags: plan.flags,
+                custom_id: component.custom_id.clone(),
+                component_type: component.component_type,
+                url: component.url.clone(),
+                options: component.options.clone(),
+                placeholder: component.placeholder.clone(),
+                min_values: component.min_values,
+                max_values: component.max_values,
+                default_values: component.default_values.clone(),
+                rect,
+            });
+        }
+    }
+
+    /// Draw an image plan contained in `rect` (the message-images fit),
+    /// recording the viewer hitbox. Falls back to a loading card.
+    fn draw_block_image(&mut self, paint: &mut Paint, channel_id: Snowflake, message_id: Snowflake, image: &ImagePlan, rect: Rect) {
+        let loaded = self.media.get(image.id).map(|img| (img.width, img.height, img.rgba.clone()));
+        match loaded {
+            Some((w, h, rgba)) => {
+                let scale = (rect.w / w as f32).min(rect.h / h as f32);
+                let draw = Rect::new(rect.x, rect.y, w as f32 * scale, h as f32 * scale);
+                paint.image(image.id, draw, w, h, rgba, [1.0; 4], 6.0);
+                self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw, channel_id, message_id));
+            }
+            None => {
+                self.media.request(image.id, image.url.clone(), 384);
+                paint.rounded(Rect::new(rect.x, rect.y, 240.0f32.min(rect.w), 60.0f32.min(rect.h)), 6.0, self.theme.background_tertiary);
+                paint.text_top(rect.x + 10.0, rect.y + 10.0, &format!("loading {}", image.filename), 12.0, self.theme.text_muted, false);
+            }
+        }
+    }
+
+    /// Draw one component block at (`x`, `y`) spanning `width`.
+    /// Heights consumed always match `block_height`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_block(&mut self, paint: &mut Paint, channel_id: Snowflake, plan: &MsgPlan, block: &BlockPlan, x: f32, y: f32, width: f32, area: Rect) {
+        let visible = |by: f32, bh: f32| by + bh >= area.y && by <= area.bottom();
+        match block {
+            BlockPlan::Text(lines) => {
+                let color = if plan.pending { with_alpha(self.theme.text_normal, 0.55) } else { self.theme.text_normal };
+                for (i, line) in lines.iter().enumerate() {
+                    let ly = y + i as f32 * MSG_LINE_H;
+                    if visible(ly, MSG_LINE_H) {
+                        self.draw_content_line(paint, x, ly + 13.0, line, color, plan, width);
+                    }
+                }
+            }
+            BlockPlan::Buttons(row) => {
+                if !visible(y, 36.0) {
+                    return;
+                }
+                let mut cx = x;
+                for component in row {
+                    let (btn_w, bar_label) = Self::component_bar(component, width);
+                    let rect = Rect::new(cx, y + 2.0, btn_w, 32.0);
+                    self.draw_component_button(paint, channel_id, plan, component, rect, &bar_label);
+                    cx += btn_w + 8.0;
+                }
+            }
+            BlockPlan::Separator { divider, spacing } => {
+                if *divider && visible(y, block_height(block, width)) {
+                    let spacing_h = if *spacing == 2 { 16.0 } else { 8.0 };
+                    paint.rect(Rect::new(x, y + spacing_h / 2.0, width, 1.0), with_alpha(self.theme.border, 0.9));
+                }
+            }
+            BlockPlan::Image(image) => {
+                if visible(y, image.slot_h) {
+                    let rect = Rect::new(x, y, width.min(360.0), (image.slot_h - 4.0).max(40.0));
+                    self.draw_block_image(paint, channel_id, plan.id, image, rect);
+                }
+            }
+            BlockPlan::FileRow { filename, .. } => {
+                if visible(y, 24.0) {
+                    let rect = Rect::new(x, y, width.min(420.0), 24.0);
+                    paint.rounded(rect, 6.0, self.theme.background_tertiary);
+                    paint.text_clipped(rect.x + 10.0, rect.y + 5.0, filename, SMALL_FONT, self.theme.text_link, false, rect.w - 20.0);
+                }
+            }
+            BlockPlan::Section { texts, accessory, thumbnail } => {
+                let side = accessory.is_some() || thumbnail.is_some();
+                let text_w = if side { (width - 88.0).max(60.0) } else { width };
+                let color = if plan.pending { with_alpha(self.theme.text_normal, 0.55) } else { self.theme.text_normal };
+                let mut ty = y;
+                for lines in texts {
+                    for line in lines {
+                        if visible(ty, MSG_LINE_H) {
+                            self.draw_content_line(paint, x, ty + 13.0, line, color, plan, text_w);
+                        }
+                        ty += MSG_LINE_H;
+                    }
+                }
+                if let Some(component) = accessory {
+                    if visible(y, 36.0) {
+                        let (btn_w, bar_label) = Self::component_bar(component, 88.0);
+                        let rect = Rect::new(x + width - btn_w, y + 2.0, btn_w, 32.0);
+                        self.draw_component_button(paint, channel_id, plan, component, rect, &bar_label);
+                    }
+                }
+                if let Some(image) = thumbnail {
+                    if visible(y, 80.0) {
+                        let rect = Rect::new(x + width - 80.0, y, 80.0, 80.0);
+                        self.draw_block_image(paint, channel_id, plan.id, image, rect);
+                    }
+                }
+            }
+            BlockPlan::Container { accent, children } => {
+                let h = block_height(block, width);
+                if visible(y, h) {
+                    let card = Rect::new(x, y, width, h);
+                    paint.rounded(card, 8.0, self.theme.background_secondary);
+                    paint.bordered(card, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                    if let Some(color) = accent {
+                        paint.rounded(Rect::new(card.x + 4.0, card.y + 8.0, 4.0, (h - 16.0).max(0.0)), 2.0, *color);
+                    }
+                }
+                let inner_w = (width - 24.0).max(40.0);
+                let mut cy = y + 8.0;
+                for (i, child) in children.iter().enumerate() {
+                    if i > 0 {
+                        cy += 8.0;
+                    }
+                    let child_h = block_height(child, inner_w);
+                    self.draw_block(paint, channel_id, plan, child, x + 12.0, cy, inner_w, area);
+                    cy += child_h;
+                }
+            }
+        }
     }
 
     /// Popup for the open bot-message select menu, anchored to its bar.

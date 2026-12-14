@@ -1798,3 +1798,49 @@ fn modal_file_field_draws_names_and_clear_hitbox() {
     let (_, clear) = app.hit.modal_file_clears[0];
     assert!(clear.x >= panel.x && clear.right() <= panel.right(), "clear button inside panel: {clear:?} vs {panel:?}");
 }
+
+#[test]
+fn components_v2_message_draws_text_sections_and_buttons() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "30", "channel_id": "11", "content": "", "flags": 32768,
+        "author": {"id": "9", "username": "deploybot", "global_name": "Deploy Bot", "bot": true},
+        "timestamp": "2026-12-13T12:00:00+00:00",
+        "components": [
+            {"type": 17, "accent_color": 5759239, "components": [
+                {"type": 10, "content": "**Build passed**\nAll checks green"},
+                {"type": 9, "components": [{"type": 10, "content": "Release notes are ready"}],
+                 "accessory": {"type": 2, "style": 5, "label": "Notes", "url": "https://example.com/notes"}},
+                {"type": 14, "divider": true, "spacing": 1},
+                {"type": 13, "file": {"url": "https://cdn.example/report.pdf", "filename": "report.pdf", "content_type": "application/pdf"}},
+                {"type": 1, "components": [
+                    {"type": 2, "style": 1, "label": "Approve", "custom_id": "approve"},
+                    {"type": 2, "style": 2, "label": "Details", "custom_id": "details"}
+                ]}
+            ]}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    for needle in ["Build passed", "All checks green", "Release notes are ready", "Notes", "Approve", "Details", "report.pdf"] {
+        assert!(text.contains(needle), "V2 message should draw {needle:?}\n{text}");
+    }
+    // The section accessory link button and both action-row buttons
+    // recorded real hitboxes (no empty buttons from layout pieces).
+    let custom_ids: Vec<&str> = app.hit.component_buttons.iter().map(|b| b.custom_id.as_str()).collect();
+    assert!(custom_ids.contains(&"approve"), "action-row button clickable: {custom_ids:?}");
+    assert!(custom_ids.contains(&"details"), "second button clickable: {custom_ids:?}");
+    assert!(
+        app.hit.component_buttons.iter().any(|b| b.url.as_deref() == Some("https://example.com/notes")),
+        "section accessory link button clickable"
+    );
+    for hit in &app.hit.component_buttons {
+        assert!(hit.rect.w >= 64.0 && hit.rect.h >= 32.0, "nodegenerate button hitbox: {hit:?}");
+    }
+}

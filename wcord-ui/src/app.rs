@@ -1535,6 +1535,30 @@ impl WcordApp {
             self.state.apply(&GatewayEvent::MessageCreate(Box::new(m)));
         }
 
+        // A fictional Components V2 bot message (container with text,
+        // a section + link accessory, a separator, and buttons).
+        let deploybot = user("1009", "deploybot", "Deploy Bot");
+        self.state.users.insert(deploybot.id, deploybot.clone());
+        let v2_message: Message = serde_json::from_value(serde_json::json!({
+            "id": "90007", "channel_id": "8012", "content": "", "flags": 32768,
+            "author": {"id": "1009", "username": "deploybot", "global_name": "Deploy Bot", "bot": true},
+            "timestamp": "2026-12-13T09:31:00+00:00",
+            "components": [
+                {"type": 17, "accent_color": 5759239, "components": [
+                    {"type": 10, "content": "**Build #482 passed**\nAll checks green in 3m 12s"},
+                    {"type": 9, "components": [{"type": 10, "content": "Release notes are ready for review"}],
+                     "accessory": {"type": 2, "style": 5, "label": "Notes", "url": "https://example.com/notes"}},
+                    {"type": 14, "divider": true, "spacing": 1},
+                    {"type": 1, "components": [
+                        {"type": 2, "style": 1, "label": "Approve", "custom_id": "demo_approve"},
+                        {"type": 2, "style": 2, "label": "Details", "custom_id": "demo_details"}
+                    ]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        self.state.apply(&GatewayEvent::MessageCreate(Box::new(v2_message)));
+
         // DMs: one 1:1 and one group conversation.
         let dm1: Channel = serde_json::from_value(serde_json::json!({
             "id": "9101", "type": 1,
