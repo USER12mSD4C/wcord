@@ -3601,6 +3601,54 @@ impl WcordApp {
         {
             return;
         }
+        // Entity-select options from guild state (capped; the modal's own
+        // server-provided string options travel in the field definition).
+        let guild_id = open
+            .guild_id
+            .or_else(|| self.state.channel(open.channel_id).and_then(|channel| channel.guild_id));
+        let (user_options, role_options, channel_options): (
+            Vec<(String, String, String)>,
+            Vec<(String, String, String)>,
+            Vec<(String, String, String)>,
+        ) = match guild_id.and_then(|id| self.state.guilds.get(&id)) {
+            Some(guild) => {
+                let users = guild
+                    .members
+                    .iter()
+                    .filter_map(|member| {
+                        let user = member.user.as_ref()?;
+                        Some((
+                            member.display_name().to_string(),
+                            user.id.to_string(),
+                            user.username.clone(),
+                        ))
+                    })
+                    .take(100)
+                    .collect::<Vec<_>>();
+                let roles = guild
+                    .roles
+                    .iter()
+                    .filter(|role| role.id != guild.id)
+                    .map(|role| (role.name.clone(), role.id.to_string(), String::new()))
+                    .collect::<Vec<_>>();
+                let channels = guild
+                    .channels
+                    .iter()
+                    .filter(|channel| !channel.is_thread() && channel.kind != 4)
+                    .map(|channel| {
+                        let name = channel.name.clone().unwrap_or_default();
+                        let label = if channel.is_text_like() {
+                            format!("#{name}")
+                        } else {
+                            name
+                        };
+                        (label, channel.id.to_string(), String::new())
+                    })
+                    .collect::<Vec<_>>();
+                (users, roles, channels)
+            }
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
         let mut fields: Vec<ModalFieldState> = Vec::new();
         let mut items: Vec<ModalItem> = Vec::new();
         let mut push_field = |field: &ModalField, row_group: usize, row_is_label: bool, row_label: String, fields: &mut Vec<ModalFieldState>, items: &mut Vec<ModalItem>| {
@@ -3646,21 +3694,32 @@ impl WcordApp {
                 row_group,
                 row_is_label,
                 row_label,
-                supported: matches!(field.raw_type, 3 | 4),
+                supported: matches!(field.raw_type, 3 | 4 | 5 | 6 | 7 | 8),
                 default_value,
-                options: field
-                    .options
-                    .iter()
-                    .map(|option| {
-                        (
-                            option.label.clone(),
-                            option.value.clone(),
-                            option.description.clone().unwrap_or_default(),
-                        )
-                    })
-                    .collect(),
+                options: match field.raw_type {
+                    3 => field
+                        .options
+                        .iter()
+                        .map(|option| {
+                            (
+                                option.label.clone(),
+                                option.value.clone(),
+                                option.description.clone().unwrap_or_default(),
+                            )
+                        })
+                        .collect(),
+                    5 => user_options.clone(),
+                    6 => role_options.clone(),
+                    7 => user_options.iter().cloned().chain(role_options.iter().cloned()).collect(),
+                    8 => channel_options.clone(),
+                    _ => Vec::new(),
+                },
                 selected,
-                min_values: field.min_values.unwrap_or(1).max(1),
+                min_values: if field.required {
+                    field.min_values.unwrap_or(1).max(1)
+                } else {
+                    field.min_values.unwrap_or(0)
+                },
                 max_values: field.max_values.unwrap_or(1).max(1),
             });
             items.push(ModalItem::Field(index));
@@ -3781,7 +3840,7 @@ impl WcordApp {
             if !field.supported {
                 continue;
             }
-            if field.raw_type == 3 {
+            if field.raw_type != 4 {
                 let count = field.selected.len() as u32;
                 if field.required && count == 0 {
                     self.toast_text(format!("{} is required", field.label));
@@ -3825,9 +3884,9 @@ impl WcordApp {
         let mut rows: Vec<serde_json::Value> = Vec::new();
         let mut current_group: Option<usize> = None;
         for field in &modal.fields {
-            let field_json = if field.raw_type == 3 {
+            let field_json = if field.supported && field.raw_type != 4 {
                 serde_json::json!({
-                    "type": 3,
+                    "type": field.raw_type,
                     "custom_id": field.custom_id,
                     "values": field.selected,
                 })

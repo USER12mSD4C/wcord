@@ -1355,7 +1355,7 @@ impl WcordApp {
                             if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.9) },
                         );
                         let shown = display_text(&field.input.text);
-                        if field.raw_type == 3 {
+                        if field.raw_type != 4 {
                             let labels: Vec<String> = field
                                 .selected
                                 .iter()

@@ -1029,7 +1029,25 @@ struct AudioSink {
 unsafe impl Send for AudioSink {}
 
 impl AudioSink {
+    /// Create the sink without ever stalling the voice loop:
+    /// `pa_simple_new` connects synchronously and can block indefinitely
+    /// against a half-dead audio server, which would freeze the whole
+    /// session (no heartbeats, no packets). Build it on a helper thread
+    /// with a 2 s budget; on timeout we simply have no sink (the helper
+    /// drops its stream whenever it eventually finishes).
     fn new(device: Option<&str>) -> Option<Self> {
+        let device = device.map(str::to_string);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("wcord-sink".into())
+            .spawn(move || {
+                let _ = tx.send(Self::build(device.as_deref()));
+            })
+            .ok()?;
+        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    }
+
+    fn build(device: Option<&str>) -> Option<Self> {
         unsafe {
             let mut error = 0i32;
             let decoder = opus_decoder_create(48_000, 2, &mut error);

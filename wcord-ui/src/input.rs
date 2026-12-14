@@ -1541,7 +1541,7 @@ impl WcordApp {
                     .modal
                     .as_ref()
                     .and_then(|modal| modal.fields.get(index))
-                    .map(|field| field.raw_type == 3)
+                    .map(|field| field.supported && field.raw_type != 4)
                     .unwrap_or(false);
                 if is_select {
                     self.toggle_modal_select(index);
@@ -6767,5 +6767,61 @@ mod tests {
         app.choose_modal_option(0, "onion");
         app.submit_modal();
         assert!(app.modal.is_none(), "minimum met: submit closes");
+    }
+
+    #[test]
+    fn bot_modal_entity_selects_offer_guild_members_roles_channels() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, ModalOpen};
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "77", "name": "Ent",
+            "channels": [
+                {"id": "12", "type": 0, "name": "general", "guild_id": "77", "parent_id": "50"},
+                {"id": "13", "type": 2, "name": "lounge", "guild_id": "77"}
+            ],
+            "members": [
+                {"user": {"id": "1", "username": "alice"}},
+                {"user": {"id": "2", "username": "bob"}, "nick": "Bobby"}
+            ],
+            "roles": [{"id": "77", "name": "@everyone"}, {"id": "20", "name": "mod"}]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+
+        let open: ModalOpen = serde_json::from_value(serde_json::json!({
+            "id": "920", "application_id": "9", "channel_id": "12", "guild_id": "77",
+            "data": {
+                "custom_id": "assign",
+                "title": "Assign",
+                "components": [
+                    {"type": 18, "label": "Who", "component": {"type": 5, "custom_id": "who", "required": true}},
+                    {"type": 18, "label": "Role", "component": {"type": 6, "custom_id": "role", "required": true}},
+                    {"type": 18, "label": "Where", "component": {"type": 8, "custom_id": "chan", "required": false}}
+                ]
+            }
+        }))
+        .unwrap();
+        app.open_modal(open);
+        let modal = app.modal.as_ref().expect("modal open");
+        assert_eq!(modal.fields[0].options, vec![
+            ("alice".to_string(), "1".to_string(), "alice".to_string()),
+            ("Bobby".to_string(), "2".to_string(), "bob".to_string()),
+        ]);
+        assert_eq!(modal.fields[1].options, vec![("mod".to_string(), "20".to_string(), String::new())]);
+        assert!(modal.fields[2].options.iter().any(|(label, value, _)| label == "#general" && value == "12"));
+        assert!(modal.fields[2].options.iter().any(|(label, value, _)| label == "lounge" && value == "13"));
+
+        // Required user/role selects block until picked.
+        app.submit_modal();
+        assert!(app.modal.is_some());
+        app.choose_modal_option(0, "2");
+        app.choose_modal_option(1, "20");
+        app.submit_modal();
+        assert!(app.modal.is_none(), "entity picks submit");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Component)));
     }
 }
