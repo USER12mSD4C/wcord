@@ -1723,6 +1723,7 @@ fn demo_modal_draws_group_option_rows() {
     for needle in [
         "Demo Bot Preferences",
         "Class",
+        "Your class determines your play style.",
         "Warrior",
         "Rogue",
         "Wizard",

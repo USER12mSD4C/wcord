@@ -6731,7 +6731,7 @@ mod tests {
                     {"type": 1, "components": [
                         {"type": 4, "custom_id": "name", "label": "Your name", "style": 1, "required": true}
                     ]},
-                    {"type": 18, "label": "Why", "component":
+                    {"type": 18, "label": "Why", "description": "In your own words", "component":
                         {"type": 4, "custom_id": "why", "style": 2, "required": false, "value": "because"}}
                 ]
             }
@@ -6743,6 +6743,7 @@ mod tests {
         let modal = app.modal.as_ref().expect("modal open");
         assert_eq!(modal.title, "Quick survey");
         assert_eq!(modal.fields.len(), 2);
+        assert_eq!(modal.fields[1].description, "In your own words", "label description carried into field state");
         assert_eq!(modal.focus, 0);
         assert!(matches!(modal.items.first(), Some(crate::app::ModalItem::Text(_))));
 

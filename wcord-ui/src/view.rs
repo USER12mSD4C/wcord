@@ -1598,7 +1598,7 @@ impl WcordApp {
                         _ if field.style == 2 => 76.0,
                         _ => 36.0,
                     };
-                    content_h += 20.0 + body_h + 12.0;
+                    content_h += 20.0 + if field.description.is_empty() { 0.0 } else { 16.0 } + body_h + 12.0;
                     if self.modal_select_open == Some(*index) {
                         content_h += field.options.len() as f32 * 28.0 + 12.0;
                     }
@@ -1649,6 +1649,10 @@ impl WcordApp {
                         paint.text_top(panel.x + 16.0 + label_w + 2.0, y, "*", 13.0, self.theme.accent, true);
                     }
                     y += 20.0;
+                    if !field.description.is_empty() {
+                        paint.text_clipped(panel.x + 16.0, y, &field.description, 11.0, self.theme.text_muted, false, inner_w);
+                        y += 16.0;
+                    }
                     let field_h = match field.raw_type {
                         21 | 22 if field.supported => (field.options.len() as f32 * 28.0).max(28.0),
                         23 if field.supported => 28.0,

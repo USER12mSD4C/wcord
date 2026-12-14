@@ -360,6 +360,8 @@ pub struct ModalFieldState {
     /// File upload (19) only: accepted categories/extensions from the
     /// bot (`image`, `video`, `audio`, `.pdf`, ...).
     pub file_types: Vec<String>,
+    /// Label-row helper text (`description` on the wrapping label).
+    pub description: String,
 }
 
 /// Parse a hex color entry (`#RRGGBB` or `RRGGBB`) into its 24-bit
@@ -1656,7 +1658,7 @@ impl WcordApp {
                         "title": "Demo Bot Preferences",
                         "components": [
                             {"type": 10, "content": "A fictional bot form, for layout reference only."},
-                            {"type": 18, "label": "Class", "component":
+                            {"type": 18, "label": "Class", "description": "Your class determines your play style.", "component":
                                 {"type": 21, "custom_id": "class", "options": [
                                     {"label": "Warrior", "value": "warrior", "description": "Strong and brave", "default": true},
                                     {"label": "Rogue", "value": "rogue", "description": "Weak and squishy"},
@@ -3789,7 +3791,7 @@ impl WcordApp {
         };
         let mut fields: Vec<ModalFieldState> = Vec::new();
         let mut items: Vec<ModalItem> = Vec::new();
-        let mut push_field = |field: &ModalField, row_group: usize, row_is_label: bool, row_label: String, fields: &mut Vec<ModalFieldState>, items: &mut Vec<ModalItem>| {
+        let mut push_field = |field: &ModalField, row_group: usize, row_is_label: bool, row_label: String, row_description: String, fields: &mut Vec<ModalFieldState>, items: &mut Vec<ModalItem>| {
             let label = field
                 .label
                 .clone()
@@ -3890,6 +3892,7 @@ impl WcordApp {
                 supported: matches!(field.raw_type, 3 | 4 | 5 | 6 | 7 | 8 | 19 | 21 | 22 | 23 | 28),
                 files: Vec::new(),
                 file_types: field.file_types.clone(),
+                description: row_description,
                 default_value,
                 options,
                 selected,
@@ -3913,12 +3916,12 @@ impl WcordApp {
                 }
                 18 => {
                     if let Some(field) = &row.component {
-                        push_field(field, row_index, true, row.label.clone().unwrap_or_default(), &mut fields, &mut items);
+                        push_field(field, row_index, true, row.label.clone().unwrap_or_default(), row.description.clone().unwrap_or_default(), &mut fields, &mut items);
                     }
                 }
                 _ => {
                     for field in &row.components {
-                        push_field(field, row_index, false, String::new(), &mut fields, &mut items);
+                        push_field(field, row_index, false, String::new(), String::new(), &mut fields, &mut items);
                     }
                 }
             }

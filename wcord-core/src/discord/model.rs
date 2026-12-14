@@ -1085,6 +1085,9 @@ pub struct ModalRow {
     pub raw_type: u32,
     #[serde(default)]
     pub label: Option<String>,
+    /// Label (18) only: helper text shown under the label.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
     #[serde(default)]
