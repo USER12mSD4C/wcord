@@ -308,6 +308,51 @@ impl WcordApp {
             }
             return;
         }
+        if self.group_add.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.group_add = None,
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(user_id) = self.group_add_chosen_id() {
+                        self.add_group_recipient(user_id);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => self.group_add_move_selection(1),
+                Key::Named(NamedKey::ArrowUp) => self.group_add_move_selection(-1),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some((_, input)) = &mut self.group_add { input.backspace(); }
+                    self.group_add_nav = false;
+                    self.group_add_selected = 0;
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some((_, input)) = &mut self.group_add { input.delete(); }
+                    self.group_add_nav = false;
+                    self.group_add_selected = 0;
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some((_, input)) = &mut self.group_add { input.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some((_, input)) = &mut self.group_add { input.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some((_, input)) = &mut self.group_add { input.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some((_, input)) = &mut self.group_add { input.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some((_, input)) = &mut self.group_add { input.insert(text); }
+                            self.group_add_nav = false;
+                            self.group_add_selected = 0;
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if self.forward_picker.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.forward_picker = None,
@@ -1309,6 +1354,10 @@ impl WcordApp {
             self.status_custom_input.insert(text);
             return;
         }
+        if let Some((_, input)) = &mut self.group_add {
+            input.insert(text);
+            return;
+        }
         if let Some((_, _, input)) = &mut self.forward_picker {
             input.insert(text);
             return;
@@ -1611,6 +1660,16 @@ impl WcordApp {
             }
             self.plan_cache.borrow_mut().retain(|(channel, message, _, _), _| *channel != key.0 || *message != key.1);
             self.dirty = true;
+            return;
+        }
+        // Add-people picker captures clicks while open.
+        if self.group_add.is_some() {
+            if let Some((user_id, _)) = self.hit.group_add_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                self.add_group_recipient(user_id);
+            } else if !self.hit.group_add_panel.contains(position) {
+                self.group_add = None;
+                self.dirty = true;
+            }
             return;
         }
         // Forward picker modal captures clicks while open.
@@ -2838,6 +2897,11 @@ impl WcordApp {
                         ContextIcon::Edit,
                         ContextAction::RenameGroupDm(channel),
                     ));
+                    entries.push(ContextEntry::new(
+                        "Add people",
+                        ContextIcon::Profile,
+                        ContextAction::OpenGroupAdd(channel),
+                    ));
                 }
                 if self.voice_channel == Some(channel) {
                     if let Some(recipient) = channel_obj.as_ref().and_then(|c| c.recipients.first()) {
@@ -3021,6 +3085,7 @@ impl WcordApp {
             ContextAction::MarkAllDmsRead => self.mark_all_dms_read(),
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::RenameGroupDm(channel) => self.begin_rename_dm(channel),
+            ContextAction::OpenGroupAdd(channel) => self.open_group_add(channel),
             ContextAction::ForwardMessage { channel, message } => self.begin_forward(channel, message),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
             ContextAction::ViewPins { channel } => {
@@ -6333,6 +6398,62 @@ mod tests {
         assert!(
             app.pending.values().any(|p| matches!(p, Pending::Send { reply_to: Some(70), reply_mention: false, .. })),
             "send carries the suppressed ping"
+        );
+    }
+
+    #[test]
+    fn group_add_picker_adds_recipient_and_rolls_back_on_error() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::{Channel, Relationship};
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let kai: Relationship = serde_json::from_value(serde_json::json!({
+            "id": "42", "type": 1, "user": {"id": "42", "username": "kai", "global_name": "Kai"}
+        }))
+        .unwrap();
+        app.relationships = vec![kai];
+        let group: Channel = serde_json::from_value(serde_json::json!({
+            "id": "30", "type": 3, "name": "Weekend crew",
+            "recipients": [{"id": "1", "username": "alice"}]
+        }))
+        .unwrap();
+        app.state.insert_channel(group);
+
+        app.open_group_add(30);
+        app.draw(&mut canvas);
+        let text: String = canvas
+            .texts
+            .iter()
+            .flat_map(|c| c.spans.iter().map(|s| s.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Add people") && text.contains("Kai"), "{text}");
+        assert_eq!(app.hit.group_add_rows.len(), 1, "one friend candidate");
+        let (_, row) = app.hit.group_add_rows[0];
+
+        app.on_click(glam::Vec2::new(row.x + 8.0, row.y + 8.0));
+        assert!(
+            app.state.channel(30).unwrap().recipients.iter().any(|u| u.id == 42),
+            "recipient added optimistically"
+        );
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::AddGroupRecipient { .. }).then_some(*id))
+            .expect("add request pending");
+        assert!(app.group_add.is_some(), "picker stays open for more adds");
+        assert!(app.group_add_candidates(30, "").is_empty(), "added friend leaves the candidate list");
+
+        // A failed request rolls the optimistic add back.
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(400), message: "cannot add".into(), retry_after: None },
+        );
+        assert!(
+            !app.state.channel(30).unwrap().recipients.iter().any(|u| u.id == 42),
+            "failed add is rolled back"
         );
     }
 

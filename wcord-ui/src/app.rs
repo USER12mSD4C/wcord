@@ -178,6 +178,7 @@ pub enum ContextAction {
     MarkAllDmsRead,
     CloseDm(Snowflake),
     RenameGroupDm(Snowflake),
+    OpenGroupAdd(Snowflake),
     ForwardMessage { channel: Snowflake, message: Snowflake },
     /// Per-user volume slider row (dragged, not clicked).
     UserVolume(Snowflake),
@@ -543,6 +544,7 @@ pub enum Pending {
     Reaction,
     Pins { channel_id: Snowflake },
     ScheduledEvents { guild_id: Snowflake },
+    AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
@@ -879,6 +881,9 @@ pub struct Hitboxes {
     pub forward_panel: Rect,
     pub forward_input: Rect,
     pub forward_rows: Vec<(Snowflake, Rect)>,
+    pub group_add_panel: Rect,
+    pub group_add_input: Rect,
+    pub group_add_rows: Vec<(Snowflake, Rect)>,
     pub rename_input: Rect,
     pub rename_save: Rect,
     pub rename_cancel: Rect,
@@ -1053,6 +1058,10 @@ pub struct WcordApp {
     pub folder_rename: Option<(usize, TextInput)>,
     /// Forward-message picker: (source channel, message, search input).
     pub forward_picker: Option<(Snowflake, Snowflake, TextInput)>,
+    /// Add-people picker for a group DM: (channel, search input).
+    pub group_add: Option<(Snowflake, TextInput)>,
+    pub group_add_selected: usize,
+    pub group_add_nav: bool,
     /// Keyboard-navigation cursor for the forward picker.
     pub forward_selected: usize,
     pub forward_nav: bool,
@@ -1369,6 +1378,9 @@ impl WcordApp {
             rename_dm: None,
             folder_rename: None,
             forward_picker: None,
+            group_add: None,
+            group_add_selected: 0,
+            group_add_nav: false,
             forward_selected: 0,
             forward_nav: false,
             gif_picker: None,
@@ -2722,6 +2734,11 @@ impl WcordApp {
                         self.request(Pending::Pins { channel_id }, RestRequest::FetchPins { channel_id });
                     }
                 }
+                Pending::AddGroupRecipient { user_id, .. } => {
+                    if let Some(user) = self.state.users.get(&user_id) {
+                        self.toast_text(format!("added {}", user.display_name()));
+                    }
+                }
                 _ => {}
             },
             RestOutcome::Invite(invite) => {
@@ -2819,6 +2836,12 @@ impl WcordApp {
                 self.toast_text("thread created");
             }
             RestOutcome::Error { status, message, retry_after } => {
+                if let Pending::AddGroupRecipient { channel_id, user_id } = pending {
+                    // Roll back the optimistic recipient add.
+                    if let Some(channel) = self.state.channels.get_mut(&channel_id) {
+                        channel.recipients.retain(|u| u.id != user_id);
+                    }
+                }
                 if let Pending::GuildMembers { guild_id } = pending {
                     self.members_loading.remove(&guild_id);
                 }
@@ -6817,6 +6840,80 @@ impl WcordApp {
             out.retain(|(_, label, sub)| label.to_lowercase().contains(&q) || sub.to_lowercase().contains(&q));
         }
         out
+    }
+
+    /// Open the add-people picker for a group DM.
+    pub fn open_group_add(&mut self, channel_id: Snowflake) {
+        self.group_add = Some((channel_id, TextInput::default()));
+        self.group_add_selected = 0;
+        self.group_add_nav = false;
+        self.dirty = true;
+    }
+
+    /// Friends who can still be added to the picker channel, as
+    /// (user id, display name, @username), filtered by the query.
+    pub fn group_add_candidates(&self, channel_id: Snowflake, query: &str) -> Vec<(Snowflake, String, String)> {
+        let existing: Vec<Snowflake> = self
+            .state
+            .channel(channel_id)
+            .map(|c| c.recipients.iter().map(|u| u.id).collect())
+            .unwrap_or_default();
+        let me = self.state.me.as_ref().map(|u| u.id);
+        let q = query.to_lowercase();
+        let mut out: Vec<(Snowflake, String, String)> = self
+            .relationships
+            .iter()
+            .filter(|r| r.kind == 1)
+            .map(|r| &r.user)
+            .filter(|u| Some(u.id) != me && !existing.contains(&u.id))
+            .filter(|u| q.is_empty() || u.display_name().to_ascii_lowercase().contains(&q) || u.username.to_ascii_lowercase().contains(&q))
+            .map(|u| (u.id, u.display_name().to_string(), format!("@{}", u.username)))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+
+    pub fn group_add_move_selection(&mut self, dy: isize) {
+        let Some((channel_id, input)) = &self.group_add else { return };
+        let len = self.group_add_candidates(*channel_id, &input.text).len();
+        if len == 0 {
+            return;
+        }
+        self.group_add_nav = true;
+        let cur = (self.group_add_selected as isize + dy).clamp(0, len as isize - 1);
+        self.group_add_selected = cur as usize;
+        self.dirty = true;
+    }
+
+    /// Candidate under the keyboard cursor, if navigation is active.
+    pub fn group_add_chosen_id(&self) -> Option<Snowflake> {
+        if !self.group_add_nav {
+            return None;
+        }
+        let (channel_id, input) = self.group_add.as_ref()?;
+        self.group_add_candidates(*channel_id, &input.text)
+            .get(self.group_add_selected)
+            .map(|(id, _, _)| *id)
+    }
+
+    /// Add a friend to the picker group DM (optimistic; rolled back
+    /// if the request fails). The picker stays open for more adds.
+    pub fn add_group_recipient(&mut self, user_id: Snowflake) {
+        let Some((channel_id, _)) = self.group_add.clone() else { return };
+        if let Some(channel) = self.state.channels.get_mut(&channel_id) {
+            if !channel.recipients.iter().any(|u| u.id == user_id) {
+                if let Some(user) = self.state.users.get(&user_id).cloned().or_else(|| {
+                    self.relationships.iter().find(|r| r.user.id == user_id).map(|r| r.user.clone())
+                }) {
+                    channel.recipients.push(user);
+                }
+            }
+        }
+        self.dirty = true;
+        self.request(
+            Pending::AddGroupRecipient { channel_id, user_id },
+            RestRequest::AddGroupRecipient { channel_id, user_id },
+        );
     }
 
     /// Open the rename modal for a group DM.

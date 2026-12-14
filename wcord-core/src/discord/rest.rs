@@ -51,6 +51,7 @@ pub enum RestRequest {
     SendMessageWithFiles { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, reply_mention: bool, files: Vec<std::path::PathBuf> },
     EditMessage { channel_id: Snowflake, message_id: Snowflake, content: String },
     DeleteMessage { channel_id: Snowflake, message_id: Snowflake },
+    AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
     SendTyping { channel_id: Snowflake },
     CreateDm { recipient_id: Snowflake },
     AckMessage { channel_id: Snowflake, message_id: Snowflake },
@@ -269,6 +270,7 @@ impl RestRequest {
             RestRequest::VotePoll { .. } => "PUT",
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
+            RestRequest::AddGroupRecipient { .. } => "PUT",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
             RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
@@ -322,6 +324,9 @@ impl RestRequest {
             RestRequest::SendMessageWithFiles { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
             RestRequest::EditMessage { channel_id, message_id, .. } => {
                 format!("{api_base}/channels/{channel_id}/messages/{message_id}")
+            }
+            RestRequest::AddGroupRecipient { channel_id, user_id } => {
+                format!("{api_base}/channels/{channel_id}/recipients/{user_id}")
             }
             RestRequest::DeleteMessage { channel_id, message_id } => {
                 format!("{api_base}/channels/{channel_id}/messages/{message_id}")
@@ -489,6 +494,7 @@ impl RestRequest {
             RestRequest::SendSoundboardSound { channel_id, .. } => format!("POST /channels/{channel_id}/send-soundboard-sound"),
             RestRequest::VotePoll { channel_id, message_id, .. } => format!("PUT /channels/{channel_id}/messages/{message_id}/reactions"),
             RestRequest::SendMessageWithFiles { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
+            RestRequest::AddGroupRecipient { channel_id, .. } => format!("PUT /channels/{channel_id}/recipients"),
             RestRequest::EditMessage { channel_id, .. } | RestRequest::DeleteMessage { channel_id, .. } => {
                 format!("{} /channels/{channel_id}/messages", self.method())
             }
@@ -1361,6 +1367,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
         RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
+        RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
         RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
             .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
@@ -1557,7 +1564,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -2282,6 +2289,10 @@ mod tests {
         }
         let around = RestRequest::FetchMessagesAround { channel_id: 11, around: 99 };
         assert_eq!(around.path("https://x/api"), "https://x/api/channels/11/messages?around=99&limit=50");
+
+        let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
+        assert_eq!(add_recipient.method(), "PUT");
+        assert_eq!(add_recipient.path("https://x/api"), "https://x/api/channels/7/recipients/42");
 
         let bio = RestRequest::EditOwnBio { bio: "i like trains".into() };
         assert_eq!(bio.method(), "PATCH");
