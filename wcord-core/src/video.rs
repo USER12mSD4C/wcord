@@ -1317,25 +1317,22 @@ fn play_audio_frame(
             pace_to(started, sec, base, Duration::from_millis(250), stop, paused);
         }
         if cleanup.audio_stream.is_none() {
-            let mut error = 0i32;
             let spec = crate::pulse::PaSampleSpec { format: 3 /* S16LE */, rate: 48_000, channels: 2 };
             let mut map = crate::pulse::PaChannelMap { channels: 2, map: [0; 32] };
             map.map[0] = 1;
             map.map[1] = 2;
-            let stream = crate::pulse::pa_simple_new(
-                std::ptr::null(),
-                b"wcord\0".as_ptr() as *const i8,
+            let stream = crate::pulse::pa_simple_new_timeout(
+                "wcord",
                 1,
-                std::ptr::null(),
-                b"video\0".as_ptr() as *const i8,
+                None,
+                "video",
                 &spec,
                 &map,
-                std::ptr::null(),
-                &mut error,
+                Duration::from_secs(2),
             );
-            if stream.is_null() {
-                return Err(format!("audio output unavailable ({error})"));
-            }
+            let Some(stream) = stream else {
+                return Err("audio output unavailable".into());
+            };
             cleanup.audio_stream = Some(stream);
         }
         if cleanup.swr.is_none() {

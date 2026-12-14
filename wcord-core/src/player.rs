@@ -36,7 +36,7 @@ extern "C" {
     fn mpg123_delete(handle: *mut MpgHandle);
 }
 
-use crate::pulse::{pa_simple_drain, pa_simple_free, pa_simple_new, pa_simple_write, PaChannelMap, PaSampleSpec};
+use crate::pulse::{pa_simple_drain, pa_simple_free, pa_simple_write, PaChannelMap, PaSampleSpec};
 
 #[derive(Debug, Clone)]
 pub enum PlayerCommand {
@@ -209,23 +209,20 @@ fn play_mp3(path: &std::path::Path, stop: &AtomicBool, volume: &AtomicU32) -> Re
         for (index, entry) in map.map.iter_mut().enumerate().take(channels as usize) {
             *entry = index as i32 + 1;
         }
-        let mut pa_error = 0i32;
-        let stream = pa_simple_new(
-            std::ptr::null(),
-            b"wcord\\0".as_ptr() as *const i8,
+        let stream = crate::pulse::pa_simple_new_timeout(
+            "wcord",
             1, // playback
-            std::ptr::null(),
-            b"attachment\\0".as_ptr() as *const i8,
+            None,
+            "attachment",
             &spec,
             &map,
-            std::ptr::null(),
-            &mut pa_error,
+            Duration::from_secs(2),
         );
-        if stream.is_null() {
+        let Some(stream) = stream else {
             mpg123_close(handle);
             mpg123_delete(handle);
-            return Err(format!("audio output unavailable ({pa_error})"));
-        }
+            return Err("audio output unavailable".into());
+        };
 
         let mut buffer = vec![0u8; 8192];
         let mut result = Ok(());
