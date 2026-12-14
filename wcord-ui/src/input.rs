@@ -1541,7 +1541,7 @@ impl WcordApp {
                     .modal
                     .as_ref()
                     .and_then(|modal| modal.fields.get(index))
-                    .map(|field| field.supported && field.raw_type != 4)
+                    .map(|field| field.supported && !matches!(field.raw_type, 4 | 21 | 22 | 23))
                     .unwrap_or(false);
                 if is_select {
                     self.toggle_modal_select(index);
@@ -6823,5 +6823,124 @@ mod tests {
         app.submit_modal();
         assert!(app.modal.is_none(), "entity picks submit");
         assert!(app.pending.values().any(|p| matches!(p, Pending::Component)));
+    }
+
+    #[test]
+    fn bot_modal_radio_checkbox_groups_and_checkbox_submit_typed_values() {
+        use crate::app::{ModalFieldState, WcordApp};
+        use wcord_core::discord::model::ModalOpen;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let open: ModalOpen = serde_json::from_value(serde_json::json!({
+            "id": "930", "application_id": "9", "channel_id": "11", "guild_id": "10",
+            "data": {
+                "custom_id": "prefs",
+                "title": "Preferences",
+                "components": [
+                    {"type": 18, "label": "Class", "component":
+                        {"type": 21, "custom_id": "class",
+                         "options": [
+                             {"label": "Warrior", "value": "warrior", "default": true},
+                             {"label": "Rogue", "value": "rogue", "description": "Sneaky"}
+                         ]}},
+                    {"type": 18, "label": "Days", "component":
+                        {"type": 22, "custom_id": "days",
+                         "options": [
+                             {"label": "Mon", "value": "mon"},
+                             {"label": "Wed", "value": "wed"},
+                             {"label": "Fri", "value": "fri"}
+                         ]}},
+                    {"type": 18, "label": "Subscribe", "component":
+                        {"type": 23, "custom_id": "subscribe", "default": false}}
+                ]
+            }
+        }))
+        .unwrap();
+        app.open_modal(open);
+        let fields: Vec<ModalFieldState> = app.modal.as_ref().unwrap().fields.clone();
+        assert_eq!(fields.len(), 3);
+        // Radio/checkbox groups default to required when omitted.
+        assert!(fields[0].required && fields[1].required && fields[2].required);
+        // The radio default pre-selects its option.
+        assert_eq!(fields[0].selected, vec!["warrior"]);
+        assert_eq!(
+            WcordApp::modal_field_json(&fields[0]),
+            serde_json::json!({"type": 21, "custom_id": "class", "value": "warrior"})
+        );
+        // No max_values was sent: all three days may be picked.
+        assert_eq!(fields[1].max_values, 3);
+        app.choose_modal_option(1, "mon");
+        app.choose_modal_option(1, "wed");
+        app.choose_modal_option(1, "fri");
+        assert_eq!(app.modal.as_ref().unwrap().fields[1].selected.len(), 3);
+        // Radio is single-choice: picking rogue replaces warrior.
+        app.choose_modal_option(0, "rogue");
+        let fields: Vec<ModalFieldState> = app.modal.as_ref().unwrap().fields.clone();
+        assert_eq!(fields[0].selected, vec!["rogue"]);
+        assert_eq!(
+            WcordApp::modal_field_json(&fields[0]),
+            serde_json::json!({"type": 21, "custom_id": "class", "value": "rogue"})
+        );
+        assert_eq!(
+            WcordApp::modal_field_json(&fields[1]),
+            serde_json::json!({"type": 22, "custom_id": "days", "values": ["mon", "wed", "fri"]})
+        );
+        // Lone checkbox submits a boolean and toggles.
+        assert_eq!(
+            WcordApp::modal_field_json(&fields[2]),
+            serde_json::json!({"type": 23, "custom_id": "subscribe", "value": false})
+        );
+        app.choose_modal_option(2, "true");
+        let field = &app.modal.as_ref().unwrap().fields[2];
+        assert_eq!(
+            WcordApp::modal_field_json(field),
+            serde_json::json!({"type": 23, "custom_id": "subscribe", "value": true})
+        );
+        app.choose_modal_option(2, "true");
+        let field = &app.modal.as_ref().unwrap().fields[2];
+        assert_eq!(
+            WcordApp::modal_field_json(field)["value"],
+            serde_json::json!(false),
+            "second toggle turns the checkbox back off"
+        );
+
+        // Checking it again lets the whole form submit.
+        app.choose_modal_option(2, "true");
+        app.submit_modal();
+        assert!(app.modal.is_none(), "valid group selections submit");
+    }
+
+    #[test]
+    fn bot_modal_radio_group_without_default_blocks_empty_submit() {
+        use wcord_core::discord::model::ModalOpen;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let open: ModalOpen = serde_json::from_value(serde_json::json!({
+            "id": "931", "application_id": "9", "channel_id": "11", "guild_id": "10",
+            "data": {
+                "custom_id": "pickone",
+                "title": "Pick one",
+                "components": [
+                    {"type": 18, "label": "Choice", "component":
+                        {"type": 21, "custom_id": "choice",
+                         "options": [
+                             {"label": "A", "value": "a"},
+                             {"label": "B", "value": "b"}
+                         ]}}
+                ]
+            }
+        }))
+        .unwrap();
+        app.open_modal(open);
+        // No "required" key and no default option: the API default
+        // (required) blocks an empty submit, with a null-shaped value
+        // available if it were ever allowed through.
+        app.submit_modal();
+        assert!(app.modal.is_some(), "empty required radio group blocks submit");
+        app.choose_modal_option(0, "b");
+        app.submit_modal();
+        assert!(app.modal.is_none(), "a pick unblocks submit");
     }
 }

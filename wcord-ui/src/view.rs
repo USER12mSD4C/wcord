@@ -1292,7 +1292,15 @@ impl WcordApp {
                 }
                 ModalItem::Field(index) => {
                     let field = &modal.fields[*index];
-                    content_h += 20.0 + if field.style == 2 { 76.0 } else { 36.0 } + 12.0;
+                    // Radio/checkbox groups render one inline row per
+                    // option; everything else is a single box.
+                    let body_h = match field.raw_type {
+                        21 | 22 if field.supported => (field.options.len() as f32 * 28.0).max(28.0),
+                        23 if field.supported => 28.0,
+                        _ if field.style == 2 => 76.0,
+                        _ => 36.0,
+                    };
+                    content_h += 20.0 + body_h + 12.0;
                     if self.modal_select_open == Some(*index) {
                         content_h += field.options.len() as f32 * 28.0 + 12.0;
                     }
@@ -1313,6 +1321,9 @@ impl WcordApp {
         paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
         self.hit.modal_panel = panel;
         self.hit.modal_fields.clear();
+        // Option rows are filled below: inline group rows during the
+        // field loop, dropdown rows afterwards.
+        self.hit.modal_option_rows.clear();
         paint.text_top(panel.x + 16.0, panel.y + 14.0, &modal.title, 16.0, self.theme.text_bright, true);
         let old_clip = paint.clip;
         paint.clip = Some(panel.inset(4.0));
@@ -1339,12 +1350,59 @@ impl WcordApp {
                         paint.text_top(panel.x + 16.0 + label_w + 2.0, y, "*", 13.0, self.theme.accent, true);
                     }
                     y += 20.0;
-                    let field_h = if field.style == 2 { 76.0 } else { 36.0 };
+                    let field_h = match field.raw_type {
+                        21 | 22 if field.supported => (field.options.len() as f32 * 28.0).max(28.0),
+                        23 if field.supported => 28.0,
+                        _ if field.style == 2 => 76.0,
+                        _ => 36.0,
+                    };
                     let rect = Rect::new(panel.x + 16.0, y, inner_w, field_h);
                     if self.modal_select_open == Some(*index) {
                         open_rect = Some(rect);
                     }
-                    if field.supported {
+                    if field.supported && matches!(field.raw_type, 21 | 22 | 23) {
+                        // Radio/checkbox groups: one inline row per option
+                        // with a circle/square marker instead of a dropdown.
+                        let focused = modal.focus == *index;
+                        if focused {
+                            paint.bordered(rect, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.accent, 0.9));
+                        }
+                        let rows: Vec<(String, String, String)> = if field.raw_type == 23 {
+                            vec![(String::new(), "true".to_string(), String::new())]
+                        } else {
+                            field.options.clone()
+                        };
+                        let mut oy = rect.y;
+                        for (label, value, description) in &rows {
+                            let row = Rect::new(rect.x, oy, rect.w, 28.0);
+                            let picked = field.selected.contains(value);
+                            if picked {
+                                paint.rounded(row, 4.0, with_alpha(self.theme.accent, 0.18));
+                            } else if hovered(self.mouse, row) {
+                                paint.rounded(row, 4.0, self.theme.background_hover);
+                            }
+                            let marker = Rect::new(row.x + 8.0, row.y + 6.0, 16.0, 16.0);
+                            if field.raw_type == 21 {
+                                paint.bordered(marker, 8.0, [0.0; 4], 1.5, if picked { self.theme.accent } else { with_alpha(self.theme.border, 0.9) });
+                                if picked {
+                                    paint.rounded(Rect::new(marker.x + 4.0, marker.y + 4.0, 8.0, 8.0), 4.0, self.theme.accent);
+                                }
+                            } else {
+                                paint.rounded(marker, 4.0, if picked { self.theme.accent } else { [0.0; 4] });
+                                paint.bordered(marker, 4.0, [0.0; 4], 1.5, if picked { self.theme.accent } else { with_alpha(self.theme.border, 0.9) });
+                            }
+                            let text = if description.is_empty() {
+                                label.clone()
+                            } else {
+                                format!("{label} — {description}")
+                            };
+                            if !text.is_empty() {
+                                paint.text_clipped(marker.right() + 8.0, row.y + 7.0, &text, 12.0, self.theme.text_normal, false, row.right() - marker.right() - 12.0);
+                            }
+                            self.hit.modal_option_rows.push((*index, value.clone(), row));
+                            oy += 28.0;
+                        }
+                    } else if field.supported {
                         let focused = modal.focus == *index;
                         paint.rounded(rect, 6.0, self.theme.background_input);
                         paint.bordered(
@@ -1402,8 +1460,8 @@ impl WcordApp {
                 }
             }
         }
-        // Open select dropdown, overlaying the fields below it.
-        self.hit.modal_option_rows.clear();
+        // Open select dropdown, overlaying the fields below it. (Inline
+        // group rows were already pushed during the field loop above.)
         if let (Some(open_idx), Some(frect)) = (self.modal_select_open, open_rect) {
             if let Some(field) = modal.fields.get(open_idx) {
                 let drop_h = field.options.len() as f32 * 28.0 + 8.0;

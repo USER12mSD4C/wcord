@@ -1014,8 +1014,9 @@ pub struct ModalRow {
     pub component: Option<Box<ModalField>>,
 }
 
-/// One modal input field. Type 4 is a text input; other types (selects,
-/// file upload) are echoed back with their defaults until supported.
+/// One modal input field. Types: 3 string select, 4 text input, 5-8
+/// entity selects, 19 file upload, 21 radio group, 22 checkbox group,
+/// 23 checkbox. Unsupported types are echoed back with their defaults.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModalField {
     #[serde(rename = "type", default)]
@@ -1026,8 +1027,14 @@ pub struct ModalField {
     pub label: Option<String>,
     #[serde(default)]
     pub style: u32,
+    /// `None` when the bot omitted it; the API default is `true` for
+    /// radio/checkbox groups and file upload, `false` elsewhere. The UI
+    /// resolves the effective value per type.
     #[serde(default)]
-    pub required: bool,
+    pub required: Option<bool>,
+    /// Checkbox (23) only: whether it starts ticked.
+    #[serde(default, rename = "default")]
+    pub default_checked: bool,
     #[serde(default)]
     pub placeholder: Option<String>,
     #[serde(default)]

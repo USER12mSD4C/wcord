@@ -3672,7 +3672,29 @@ impl WcordApp {
                 }))
                 .unwrap_or_default();
             let index = fields.len();
-            let selected: Vec<String> = field
+            // Radio/checkbox groups default to required=true in the API
+            // when the bot omits the field; text inputs and selects
+            // default to false.
+            let required = field.required.unwrap_or(matches!(field.raw_type, 19 | 21 | 22 | 23));
+            let options: Vec<(String, String, String)> = match field.raw_type {
+                3 | 21 | 22 => field
+                    .options
+                    .iter()
+                    .map(|option| {
+                        (
+                            option.label.clone(),
+                            option.value.clone(),
+                            option.description.clone().unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+                5 => user_options.clone(),
+                6 => role_options.clone(),
+                7 => user_options.iter().cloned().chain(role_options.iter().cloned()).collect(),
+                8 => channel_options.clone(),
+                _ => Vec::new(),
+            };
+            let from_values: Vec<String> = field
                 .values
                 .iter()
                 .map(|value| match value {
@@ -3681,12 +3703,35 @@ impl WcordApp {
                 })
                 .filter(|value| !value.is_empty())
                 .collect();
+            let selected: Vec<String> = match field.raw_type {
+                // Checkbox groups fall back to the options marked default.
+                21 | 22 if from_values.is_empty() => field
+                    .options
+                    .iter()
+                    .filter(|option| option.default)
+                    .map(|option| option.value.clone())
+                    .collect(),
+                23 => {
+                    if field.default_checked {
+                        vec!["true".to_string()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => from_values,
+            };
+            // Checkbox groups default max_values to the option count.
+            let max_values = match field.raw_type {
+                21 | 23 => 1,
+                22 => field.max_values.unwrap_or(options.len() as u32).max(1),
+                _ => field.max_values.unwrap_or(1).max(1),
+            };
             fields.push(ModalFieldState {
                 custom_id: field.custom_id.clone(),
                 label,
                 raw_type: field.raw_type,
                 style: field.style,
-                required: field.required,
+                required,
                 placeholder: field.placeholder.clone().unwrap_or_default(),
                 input: TextInput::new(field.value.clone().unwrap_or_default()),
                 min_length: field.min_length,
@@ -3694,33 +3739,16 @@ impl WcordApp {
                 row_group,
                 row_is_label,
                 row_label,
-                supported: matches!(field.raw_type, 3 | 4 | 5 | 6 | 7 | 8),
+                supported: matches!(field.raw_type, 3 | 4 | 5 | 6 | 7 | 8 | 21 | 22 | 23),
                 default_value,
-                options: match field.raw_type {
-                    3 => field
-                        .options
-                        .iter()
-                        .map(|option| {
-                            (
-                                option.label.clone(),
-                                option.value.clone(),
-                                option.description.clone().unwrap_or_default(),
-                            )
-                        })
-                        .collect(),
-                    5 => user_options.clone(),
-                    6 => role_options.clone(),
-                    7 => user_options.iter().cloned().chain(role_options.iter().cloned()).collect(),
-                    8 => channel_options.clone(),
-                    _ => Vec::new(),
-                },
+                options,
                 selected,
-                min_values: if field.required {
+                min_values: if required {
                     field.min_values.unwrap_or(1).max(1)
                 } else {
                     field.min_values.unwrap_or(0)
                 },
-                max_values: field.max_values.unwrap_or(1).max(1),
+                max_values,
             });
             items.push(ModalItem::Field(index));
         };
@@ -3792,7 +3820,8 @@ impl WcordApp {
     /// Choose (or, for multi-selects, toggle) an option value.
     pub fn choose_modal_option(&mut self, index: usize, value: &str) {
         let over_max = self.modal.as_ref().and_then(|modal| modal.fields.get(index)).map(|field| {
-            field.max_values > 1
+            field.raw_type != 23
+                && field.max_values > 1
                 && !field.selected.iter().any(|v| v == value)
                 && (field.selected.len() as u32) >= field.max_values
         }).unwrap_or(false);
@@ -3801,8 +3830,16 @@ impl WcordApp {
             return;
         }
         let Some(modal) = &mut self.modal else { return };
+        modal.focus = index;
         let Some(field) = modal.fields.get_mut(index) else { return };
-        if field.max_values <= 1 {
+        if field.raw_type == 23 {
+            // A lone checkbox toggles on/off.
+            if field.selected.iter().any(|v| v == "true") {
+                field.selected.clear();
+            } else {
+                field.selected = vec!["true".to_string()];
+            }
+        } else if field.max_values <= 1 {
             field.selected = vec![value.to_string()];
             self.modal_select_open = None;
         } else if let Some(position) = field.selected.iter().position(|v| v == value) {
@@ -3830,6 +3867,43 @@ impl WcordApp {
         let next = (current + delta).rem_euclid(supported.len() as isize) as usize;
         modal.focus = supported[next];
         self.dirty = true;
+    }
+
+    /// The submit-shaped JSON for one modal field, per component type:
+    /// radio groups send a single `value` (or null), checkbox groups and
+    /// selects send `values`, a lone checkbox sends a boolean `value`,
+    /// text inputs send their text, and unsupported fields (file
+    /// upload) echo their defaults in the same shape.
+    pub(crate) fn modal_field_json(field: &ModalFieldState) -> serde_json::Value {
+        match field.raw_type {
+            21 => serde_json::json!({
+                "type": field.raw_type,
+                "custom_id": field.custom_id,
+                "value": field.selected.first(),
+            }),
+            23 => serde_json::json!({
+                "type": field.raw_type,
+                "custom_id": field.custom_id,
+                "value": field.selected.iter().any(|v| v == "true"),
+            }),
+            3 | 5 | 6 | 7 | 8 | 19 | 22 => serde_json::json!({
+                "type": field.raw_type,
+                "custom_id": field.custom_id,
+                "values": field.selected,
+            }),
+            _ => {
+                let value = if field.supported {
+                    field.input.text.clone()
+                } else {
+                    field.default_value.clone()
+                };
+                serde_json::json!({
+                    "type": field.raw_type,
+                    "custom_id": field.custom_id,
+                    "value": value,
+                })
+            }
+        }
     }
 
     /// Validate and submit the open modal (type-5 interaction), closing
@@ -3884,24 +3958,7 @@ impl WcordApp {
         let mut rows: Vec<serde_json::Value> = Vec::new();
         let mut current_group: Option<usize> = None;
         for field in &modal.fields {
-            let field_json = if field.supported && field.raw_type != 4 {
-                serde_json::json!({
-                    "type": field.raw_type,
-                    "custom_id": field.custom_id,
-                    "values": field.selected,
-                })
-            } else {
-                let value = if field.supported {
-                    field.input.text.clone()
-                } else {
-                    field.default_value.clone()
-                };
-                serde_json::json!({
-                    "type": field.raw_type,
-                    "custom_id": field.custom_id,
-                    "value": value,
-                })
-            };
+            let field_json = Self::modal_field_json(field);
             if current_group != Some(field.row_group) {
                 current_group = Some(field.row_group);
                 if field.row_is_label {
