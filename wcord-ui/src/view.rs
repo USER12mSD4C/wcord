@@ -5919,8 +5919,10 @@ impl WcordApp {
                     let before: f32 = plans[..index].iter().map(|plan| plan.height).sum();
                     let top_offset = (before - 12.0).clamp(0.0, max_scroll);
                     self.scroll.insert(channel_id, (max_scroll - top_offset).max(0.0));
+                    self.pending_jump = None;
                 }
-                self.pending_jump = None;
+                // Not loaded yet (server search hit): keep the jump
+                // pending; the around-fetch lands it in a later frame.
             }
         }
         self.max_scroll.insert(channel_id, max_scroll);

@@ -543,6 +543,7 @@ pub enum Pending {
     Reaction,
     Pins { channel_id: Snowflake },
     ScheduledEvents { guild_id: Snowflake },
+    Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
     ArchivedThreads { channel_id: Snowflake, more: bool },
@@ -955,6 +956,18 @@ pub struct Hitboxes {
     pub search_rows: Vec<(usize, Rect)>,
 }
 
+/// A search query split into Discord's filter syntax
+/// (`from:@user`, `in:#channel`, `has:attachment`, `before:`/`after:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedSearch {
+    pub text: String,
+    pub author_id: Option<Snowflake>,
+    pub channel_id: Option<Snowflake>,
+    pub has: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub channel_id: Snowflake,
@@ -1176,6 +1189,8 @@ pub struct WcordApp {
     pub search: TextInput,
     pub search_results: Vec<SearchHit>,
     pub search_selected: usize,
+    /// Debounced server-side search awaiting its pause in typing.
+    pub search_pending: Option<(String, Instant)>,
     pub pending_jump: Option<(Snowflake, Snowflake)>,
     /// Pinned messages panel for `pinned_channel`.
     pub pins_open: bool,
@@ -1437,6 +1452,7 @@ impl WcordApp {
             search_open: false,
             search: TextInput::default(),
             search_results: Vec::new(),
+            search_pending: None,
             search_selected: 0,
             pending_jump: None,
             pins_open: false,
@@ -2615,6 +2631,34 @@ impl WcordApp {
                     self.events_loading = false;
                 }
                 self.dirty = true;
+            }
+            RestOutcome::SearchMessages(messages) => {
+                // Only apply if the query hasn't moved on since firing.
+                if let Pending::Search { query } = &pending {
+                    if *query == self.search.text && self.search_open {
+                        let mut by_channel: std::collections::HashMap<Snowflake, Vec<Message>> = std::collections::HashMap::new();
+                        for message in &messages {
+                            by_channel.entry(message.channel_id).or_default().push(message.clone());
+                        }
+                        for (channel_id, mut msgs) in by_channel {
+                            msgs.sort_by_key(|m| m.id);
+                            self.state.prepend_messages(channel_id, msgs);
+                        }
+                        self.search_results = messages
+                            .iter()
+                            .map(|m| SearchHit {
+                                channel_id: m.channel_id,
+                                message_id: m.id,
+                                channel: self.state.channel_name(m.channel_id),
+                                author: m.author.display_name().to_string(),
+                                snippet: m.content.replace('\n', " ").chars().take(110).collect(),
+                                timestamp: message_time(&m.timestamp),
+                            })
+                            .collect();
+                        self.search_selected = 0;
+                        self.dirty = true;
+                    }
+                }
             }
             RestOutcome::ChannelCreated(channel) => {
                 self.state.apply(&wcord_core::discord::gateway::GatewayEvent::ChannelCreate(Box::new(channel)));
@@ -8191,50 +8235,226 @@ impl WcordApp {
         self.dirty = true;
     }
 
-    /// Re-run the query over the cached message history (bounded: 40 shown).
+    /// Parse Discord search syntax: `from:@user`, `in:#channel`,
+    /// `has:attachment|link|embed`, `before:YYYY-MM-DD`,
+    /// `after:YYYY-MM-DD`; everything else is free text (ANDed).
+    /// Unresolvable filters fall back to free text tokens.
+    pub fn parse_search_query(&self, raw: &str) -> ParsedSearch {
+        let mut parsed = ParsedSearch::default();
+        let mut text_tokens: Vec<String> = Vec::new();
+        for token in raw.split_whitespace() {
+            let Some((key, value)) = token.split_once(':') else {
+                text_tokens.push(token.to_string());
+                continue;
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "from" => {
+                    let name = value.trim_start_matches('@').to_ascii_lowercase();
+                    if name == "everyone" || name == "here" {
+                        continue;
+                    }
+                    let found = self
+                        .state
+                        .users
+                        .values()
+                        .find(|u| u.username.to_ascii_lowercase() == name || u.display_name().to_ascii_lowercase() == name)
+                        .or_else(|| self.state.users.values().find(|u| u.username.to_ascii_lowercase().contains(&name)));
+                    match found {
+                        Some(user) => parsed.author_id = Some(user.id),
+                        None => text_tokens.push(token.to_string()),
+                    }
+                }
+                "in" => {
+                    let name = value.trim_start_matches('#').to_ascii_lowercase();
+                    let found = self
+                        .state
+                        .channels
+                        .values()
+                        .find(|c| c.name.as_deref().map(|n| n.eq_ignore_ascii_case(&name)).unwrap_or(false));
+                    match found {
+                        Some(channel) => parsed.channel_id = Some(channel.id),
+                        None => text_tokens.push(token.to_string()),
+                    }
+                }
+                "has" => {
+                    let has = value.to_ascii_lowercase();
+                    if matches!(has.as_str(), "attachment" | "link" | "embed" | "video" | "image" | "audio" | "file") {
+                        parsed.has = Some(has);
+                    } else {
+                        text_tokens.push(token.to_string());
+                    }
+                }
+                "before" | "after" => {
+                    let valid_date = value.len() == 10
+                        && value.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() });
+                    if valid_date {
+                        if key.eq_ignore_ascii_case("before") {
+                            parsed.before = Some(value.to_string());
+                        } else {
+                            parsed.after = Some(value.to_string());
+                        }
+                    } else {
+                        text_tokens.push(token.to_string());
+                    }
+                }
+                _ => text_tokens.push(token.to_string()),
+            }
+        }
+        parsed.text = text_tokens.join(" ");
+        parsed
+    }
+
+    /// Server-search scope for a parsed query: an explicit `in:` wins,
+    /// then the active guild, then the active DM channel.
+    fn search_server_scope(&self, parsed: &ParsedSearch) -> Option<(Option<Snowflake>, Option<Snowflake>)> {
+        if let Some(channel_id) = parsed.channel_id {
+            return Some((None, Some(channel_id)));
+        }
+        if let Some(guild_id) = self.active_guild {
+            return Some((Some(guild_id), None));
+        }
+        let active = self.active_channel?;
+        if self.state.channel(active).map(|c| c.is_dm()).unwrap_or(false) {
+            return Some((None, Some(active)));
+        }
+        None
+    }
+
+    /// Whether the parsed query has anything to search for.
+    fn search_has_filter(parsed: &ParsedSearch) -> bool {
+        !parsed.text.trim().is_empty()
+            || parsed.author_id.is_some()
+            || parsed.channel_id.is_some()
+            || parsed.has.is_some()
+            || parsed.before.is_some()
+            || parsed.after.is_some()
+    }
+
+    /// Re-run the query: instant local results over the cached history
+    /// now, plus a debounced server search that replaces them when it
+    /// lands (bounded: 40 shown).
     pub fn refresh_search(&mut self) {
-        let query = self.search.text.trim().to_lowercase();
+        let raw = self.search.text.clone();
+        let parsed = self.parse_search_query(&raw);
         self.search_results.clear();
         self.search_selected = 0;
-        if query.is_empty() {
+        self.search_pending = None;
+        if !Self::search_has_filter(&parsed) {
             return;
         }
+        let needle = parsed.text.to_ascii_lowercase();
         let mut hits = Vec::new();
         'channels: for (channel_id, queue) in &self.state.messages {
+            if let Some(want) = parsed.channel_id {
+                if *channel_id != want {
+                    continue;
+                }
+            }
             let channel = self.state.channel_name(*channel_id);
             for message in queue.iter().rev() {
-                let haystack = format!(
-                    "{} {}",
-                    message.author.display_name(),
-                    message.content
-                )
-                .to_lowercase();
-                if haystack.contains(&query) {
-                    let snippet: String =
-                        message.content.replace('\n', " ").chars().take(110).collect();
-                    hits.push(SearchHit {
-                        channel_id: *channel_id,
-                        message_id: message.id,
-                        channel: channel.clone(),
-                        author: message.author.display_name().to_string(),
-                        snippet,
-                        timestamp: message_time(&message.timestamp),
-                    });
-                    if hits.len() >= 200 {
-                        break 'channels;
+                if let Some(author) = parsed.author_id {
+                    if message.author.id != author {
+                        continue;
                     }
+                }
+                if let Some(before) = &parsed.before {
+                    if message.timestamp.as_str() >= before.as_str() {
+                        continue;
+                    }
+                }
+                if let Some(after) = &parsed.after {
+                    if message.timestamp.as_str() < after.as_str() {
+                        continue;
+                    }
+                }
+                if let Some(has) = &parsed.has {
+                    let ok = match has.as_str() {
+                        "attachment" | "file" => !message.attachments.is_empty(),
+                        "link" => message.content.contains("http"),
+                        "embed" => !message.embeds.is_empty(),
+                        "video" => message.attachments.iter().any(|a| a.content_type.as_deref().map(|ct| ct.starts_with("video/")).unwrap_or(false)),
+                        "audio" => message.attachments.iter().any(|a| a.content_type.as_deref().map(|ct| ct.starts_with("audio/")).unwrap_or(false)),
+                        "image" => message.attachments.iter().any(|a| a.content_type.as_deref().map(|ct| ct.starts_with("image/")).unwrap_or(false)),
+                        _ => true,
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+                if !needle.is_empty() {
+                    let haystack = format!(
+                        "{} {}",
+                        message.author.display_name(),
+                        message.content
+                    )
+                    .to_lowercase();
+                    if !haystack.contains(&needle) {
+                        continue;
+                    }
+                }
+                let snippet: String =
+                    message.content.replace('\n', " ").chars().take(110).collect();
+                hits.push(SearchHit {
+                    channel_id: *channel_id,
+                    message_id: message.id,
+                    channel: channel.clone(),
+                    author: message.author.display_name().to_string(),
+                    snippet,
+                    timestamp: message_time(&message.timestamp),
+                });
+                if hits.len() >= 200 {
+                    break 'channels;
                 }
             }
         }
         hits.sort_by(|a, b| b.message_id.cmp(&a.message_id));
         hits.truncate(40);
         self.search_results = hits;
+        // Queue the authoritative server search behind the typing pause.
+        if self.search_server_scope(&parsed).is_some() {
+            self.search_pending = Some((raw, Instant::now() + Duration::from_millis(400)));
+            self.dirty = true;
+        }
+    }
+
+    /// Fire the debounced server search for `raw` (called from the
+    /// app tick once the typing pause elapses).
+    fn fire_server_search(&mut self, raw: String) {
+        let parsed = self.parse_search_query(&raw);
+        let Some((guild_id, channel_id)) = self.search_server_scope(&parsed) else { return };
+        if !Self::search_has_filter(&parsed) {
+            return;
+        }
+        log::debug!("search server: {raw:?} guild={guild_id:?} channel={channel_id:?}");
+        self.request(
+            Pending::Search { query: raw },
+            RestRequest::SearchMessages {
+                guild_id,
+                channel_id,
+                content: parsed.text.clone(),
+                author_id: parsed.author_id,
+                has: parsed.has.clone(),
+                before: parsed.before.clone(),
+                after: parsed.after.clone(),
+            },
+        );
+        self.dirty = true;
     }
 
     pub fn activate_search_result(&mut self, index: usize) {
         let Some(hit) = self.search_results.get(index).cloned() else { return };
         self.search_open = false;
         self.select_channel(hit.channel_id);
+        // Not in the local cache (server hit from unloaded history):
+        // fetch the surrounding page; pending_jump (kept until the
+        // message appears in plans) scrolls there once it lands.
+        let cached = self.state.messages(hit.channel_id).any(|m| m.id == hit.message_id);
+        if !cached {
+            self.request(
+                Pending::Messages { channel_id: hit.channel_id },
+                RestRequest::FetchMessagesAround { channel_id: hit.channel_id, around: hit.message_id },
+            );
+        }
         self.pending_jump = Some((hit.channel_id, hit.message_id));
         self.dirty = true;
     }
@@ -8368,6 +8588,15 @@ impl WcordApp {
             );
             self.dirty = true;
         }
+        if self
+            .search_pending
+            .as_ref()
+            .map(|(_, due)| *due <= now)
+            .unwrap_or(false)
+        {
+            let (raw, _) = self.search_pending.take().expect("checked above");
+            self.fire_server_search(raw);
+        }
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -8375,7 +8604,8 @@ impl WcordApp {
         let toast = self.toast.as_ref().map(|t| t.until);
         let tick = if self.plugins.any_wants_tick() { Some(self.plugin_tick_at) } else { None };
         let autocomplete = self.autocomplete_pending.as_ref().map(|pending| pending.due);
-        [typing, toast, tick, autocomplete].into_iter().flatten().min()
+        let search = self.search_pending.as_ref().map(|(_, due)| *due);
+        [typing, toast, tick, autocomplete, search].into_iter().flatten().min()
     }
 
     // -------------------------------------------------------------- helpers

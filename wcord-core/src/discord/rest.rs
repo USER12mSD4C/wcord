@@ -21,6 +21,19 @@ pub const USER_AGENT: &str = crate::discord::qr_login::AUTH_USER_AGENT;
 pub enum RestRequest {
     GetMe,
     FetchMessages { channel_id: Snowflake, before: Option<Snowflake>, limit: u16 },
+    /// Fetch a page of context around a message (search jumps).
+    FetchMessagesAround { channel_id: Snowflake, around: Snowflake },
+    /// Server-side message search (guild or channel scope), with the
+    /// query already split into Discord's filter parameters.
+    SearchMessages {
+        guild_id: Option<Snowflake>,
+        channel_id: Option<Snowflake>,
+        content: String,
+        author_id: Option<Snowflake>,
+        has: Option<String>,
+        before: Option<String>,
+        after: Option<String>,
+    },
     FetchPins { channel_id: Snowflake },
     FetchActiveThreads { channel_id: Snowflake },
     /// One page of public archived threads (`before` is the previous
@@ -138,6 +151,7 @@ pub enum RestRequest {
 pub enum RestOutcome {
     Me(User),
     Messages { channel_id: Snowflake, messages: Vec<Message> },
+    SearchMessages(Vec<Message>),
     MessageSent { channel_id: Snowflake, nonce: String, message: Message },
     MessageEdited { channel_id: Snowflake, message_id: Snowflake, content: String, edited_timestamp: Option<String> },
     MessageDeleted { channel_id: Snowflake, message_id: Snowflake },
@@ -246,6 +260,7 @@ impl RestRequest {
     fn method(&self) -> &'static str {
         match self {
             RestRequest::GetMe => "GET",
+            RestRequest::FetchMessagesAround { .. } | RestRequest::SearchMessages { .. } => "GET",
             RestRequest::FetchMessages { .. }
             | RestRequest::FetchPins { .. }
             | RestRequest::FetchActiveThreads { .. }
@@ -416,6 +431,34 @@ impl RestRequest {
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
             RestRequest::FetchScheduledEvents { guild_id } => format!("{api_base}/guilds/{guild_id}/scheduled-events?with_user_count=true"),
+            RestRequest::FetchMessagesAround { channel_id, around } => {
+                format!("{api_base}/channels/{channel_id}/messages?around={around}&limit=50")
+            }
+            RestRequest::SearchMessages { guild_id, channel_id, content, author_id, has, before, after } => {
+                let mut params: Vec<String> = Vec::new();
+                if !content.is_empty() {
+                    params.push(format!("content={}", percent_encode(content)));
+                }
+                if let Some(author_id) = author_id {
+                    params.push(format!("author_id={author_id}"));
+                }
+                if let Some(has) = has {
+                    params.push(format!("has={}", percent_encode(has)));
+                }
+                if let Some(before) = before {
+                    params.push(format!("before={before}"));
+                }
+                if let Some(after) = after {
+                    params.push(format!("after={after}"));
+                }
+                params.push("limit=25".to_string());
+                let query = params.join("&");
+                match (guild_id, channel_id) {
+                    (Some(guild_id), _) => format!("{api_base}/guilds/{guild_id}/messages/search?{query}"),
+                    (_, Some(channel_id)) => format!("{api_base}/channels/{channel_id}/messages/search?{query}"),
+                    _ => format!("{api_base}/channels/0/messages/search?{query}"),
+                }
+            }
             RestRequest::DeleteInvite { code } => format!("{api_base}/invites/{code}"),
             RestRequest::SendSticker { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
             RestRequest::FetchGuildApplicationCommands { guild_id } => {
@@ -436,6 +479,10 @@ impl RestRequest {
         match self {
             RestRequest::GetMe => "GET /users/@me".into(),
             RestRequest::FetchMessages { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
+            RestRequest::FetchMessagesAround { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
+            RestRequest::SearchMessages { guild_id: Some(guild_id), .. } => format!("GET /guilds/{guild_id}/messages/search"),
+            RestRequest::SearchMessages { channel_id: Some(channel_id), .. } => format!("GET /channels/{channel_id}/messages/search"),
+            RestRequest::SearchMessages { .. } => "GET /messages/search".into(),
             RestRequest::SendMessage { channel_id, .. } | RestRequest::SendPoll { channel_id, .. } | RestRequest::ForwardMessage { channel_id, .. } => {
                 format!("POST /channels/{channel_id}/messages")
             }
@@ -1280,7 +1327,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::GetMe => serde_json::from_value::<User>(value)
             .map(RestOutcome::Me)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad user payload: {e}"), retry_after: None }),
-        RestRequest::FetchMessages { channel_id, .. } => {
+        RestRequest::FetchMessages { channel_id, .. } | RestRequest::FetchMessagesAround { channel_id, .. } => {
             match serde_json::from_value::<Vec<Message>>(value) {
                 Ok(mut messages) => {
                     // Discord returns newest first; keep oldest first.
@@ -1289,6 +1336,22 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 }
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad messages payload: {e}"), retry_after: None },
             }
+        }
+        RestRequest::SearchMessages { .. } => {
+            // Responses group each hit with its context messages:
+            // [[hit, ...context], ...]. Keep the hits.
+            let messages = value
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .map(|groups| {
+                    groups
+                        .iter()
+                        .filter_map(|group| group.as_array().and_then(|g| g.first()).cloned())
+                        .filter_map(|hit| serde_json::from_value::<Message>(hit).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            RestOutcome::SearchMessages(messages)
         }
         RestRequest::ForwardMessage { channel_id, .. } => serde_json::from_value::<Message>(value)
             .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
@@ -2165,6 +2228,53 @@ mod tests {
             }
             _ => panic!("expected a JSON body"),
         }
+
+        // Server search: guild scope with every filter, and the grouped
+        // response shape (hit + context) flattened to hits.
+        let search = RestRequest::SearchMessages {
+            guild_id: Some(10),
+            channel_id: None,
+            content: "hello world".into(),
+            author_id: Some(42),
+            has: Some("attachment".into()),
+            before: Some("2026-01-01".into()),
+            after: Some("2025-01-01".into()),
+        };
+        assert_eq!(search.method(), "GET");
+        assert_eq!(
+            search.path("https://x/api"),
+            "https://x/api/guilds/10/messages/search?content=hello+world&author_id=42&has=attachment&before=2026-01-01&after=2025-01-01&limit=25"
+        );
+        let channel_search = RestRequest::SearchMessages {
+            guild_id: None,
+            channel_id: Some(11),
+            content: "needle".into(),
+            author_id: None,
+            has: None,
+            before: None,
+            after: None,
+        };
+        assert_eq!(
+            channel_search.path("https://x/api"),
+            "https://x/api/channels/11/messages/search?content=needle&limit=25"
+        );
+        let msg = |id: &str, content: &str| {
+            json!({"id": id, "channel_id": "11", "content": content,
+                   "author": {"id": "1", "username": "a"}, "timestamp": "2026-01-01T00:00:00+00:00"})
+        };
+        let outcome = outcome_from_json(
+            &search,
+            json!({"messages": [[msg("20", "hit one"), msg("19", "context")], [msg("21", "hit two")]], "total_results": 2}),
+        );
+        match outcome {
+            RestOutcome::SearchMessages(messages) => {
+                let ids: Vec<u64> = messages.iter().map(|m| m.id).collect();
+                assert_eq!(ids, vec![20, 21]);
+            }
+            other => panic!("expected search results, got {other:?}"),
+        }
+        let around = RestRequest::FetchMessagesAround { channel_id: 11, around: 99 };
+        assert_eq!(around.path("https://x/api"), "https://x/api/channels/11/messages?around=99&limit=50");
 
         let bio = RestRequest::EditOwnBio { bio: "i like trains".into() };
         assert_eq!(bio.method(), "PATCH");

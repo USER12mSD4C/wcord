@@ -6244,6 +6244,70 @@ mod tests {
     }
 
     #[test]
+    fn search_query_parses_filters_and_merges_server_hits() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Channel, Message, User};
+
+        let mut app = chat_app();
+        // Resolution targets for from:/in:.
+        let kai: User = serde_json::from_value(serde_json::json!({"id": "42", "username": "kai", "global_name": "Kai"})).unwrap();
+        app.state.users.insert(kai.id, kai);
+        let announcements: Channel = serde_json::from_value(serde_json::json!({
+            "id": "20", "type": 0, "name": "announcements", "guild_id": "10", "position": 1
+        }))
+        .unwrap();
+        app.state.insert_channel(announcements);
+
+        let parsed = app.parse_search_query("from:@kai in:#announcements has:attachment before:2026-01-01 hello world");
+        assert_eq!(parsed.author_id, Some(42));
+        assert_eq!(parsed.channel_id, Some(20));
+        assert_eq!(parsed.has.as_deref(), Some("attachment"));
+        assert_eq!(parsed.before.as_deref(), Some("2026-01-01"));
+        assert_eq!(parsed.text, "hello world");
+        // Unresolvable author falls back to free text.
+        let parsed = app.parse_search_query("from:@nobody-x");
+        assert_eq!(parsed.author_id, None);
+        assert_eq!(parsed.text, "from:@nobody-x");
+
+        // Local filtering honors the author filter (alice is this
+        // chat's seeded user id 1 in other tests; seed two messages).
+        for (id, author_id, username, content) in [
+            ("70", "1", "alice", "needle from alice"),
+            ("71", "42", "kai", "needle from kai"),
+        ] {
+            let message: Message = serde_json::from_value(serde_json::json!({
+                "id": id, "channel_id": "11", "content": content,
+                "author": {"id": author_id, "username": username},
+                "timestamp": "2026-12-08T15:53:20.123000+00:00"
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        }
+        app.search_open = true;
+        app.active_guild = Some(10);
+        app.search.set("from:@kai needle");
+        app.refresh_search();
+        assert_eq!(app.search_results.len(), 1);
+        assert_eq!(app.search_results[0].message_id, 71);
+        assert!(app.search_pending.is_some(), "server search debounced after local results");
+
+        // Server hits replace local results when the query still matches,
+        // and land in the cache.
+        let server_hit: Message = serde_json::from_value(serde_json::json!({
+            "id": "88", "channel_id": "11", "content": "needle from the server",
+            "author": {"id": "42", "username": "kai"},
+            "timestamp": "2026-12-09T15:53:20.123000+00:00"
+        }))
+        .unwrap();
+        app.pending.insert(9999, Pending::Search { query: "from:@kai needle".into() });
+        app.handle_rest(9999, wcord_core::discord::RestOutcome::SearchMessages(vec![server_hit]));
+        assert_eq!(app.search_results.len(), 1);
+        assert_eq!(app.search_results[0].message_id, 88);
+        assert!(app.state.messages(11).any(|m| m.id == 88), "server hit cached for jumping");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
