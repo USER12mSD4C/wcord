@@ -7137,8 +7137,19 @@ impl WcordApp {
                     11.0,
                     self.theme.text_muted,
                     false,
-                    inner_width,
+                    (inner_width - 96.0).max(40.0),
                 );
+                let chip = Rect::new(composer.right() - 92.0, y + 1.0, 82.0, 16.0);
+                paint.rounded(chip, 8.0, if self.reply_mention { with_alpha(self.theme.accent, 0.30) } else { self.theme.background_secondary });
+                paint.centered_text(
+                    chip.x + chip.w / 2.0,
+                    chip.y + 4.0,
+                    if self.reply_mention { "@ping on" } else { "no ping" },
+                    10.0,
+                    if self.reply_mention { self.theme.text_bright } else { self.theme.text_muted },
+                    false,
+                );
+                self.hit.reply_mention_toggle = chip;
                 y += 18.0;
             }
             if self.editing.is_some() {

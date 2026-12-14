@@ -522,7 +522,7 @@ pub struct Toast {
 #[derive(Debug, Clone)]
 pub enum Pending {
     Messages { channel_id: Snowflake },
-    Send { channel_id: Snowflake, nonce: String, local_id: Snowflake, content: String, reply_to: Option<Snowflake>, files: Vec<std::path::PathBuf> },
+    Send { channel_id: Snowflake, nonce: String, local_id: Snowflake, content: String, reply_to: Option<Snowflake>, reply_mention: bool, files: Vec<std::path::PathBuf> },
     Edit { channel_id: Snowflake, message_id: Snowflake },
     Delete { channel_id: Snowflake, message_id: Snowflake },
     Typing,
@@ -868,6 +868,8 @@ pub struct Hitboxes {
     pub modal_file_clears: Vec<(usize, Rect)>,
     /// Hidden Components V2 spoiler blocks: ((channel, message, ordinal), rect).
     pub spoiler_blocks: Vec<((Snowflake, Snowflake, u32), Rect)>,
+    /// Reply banner's ping toggle chip.
+    pub reply_mention_toggle: Rect,
     /// Clickable overflow-menu item rows from the open popup.
     pub menu_item_hits: Vec<ComponentHit>,
     pub menu_panel: Rect,
@@ -1231,6 +1233,8 @@ pub struct WcordApp {
     pub qr_status: String,
     pub active_token: Option<String>,
     pub reply_to: Option<ReplyTarget>,
+    /// Whether a reply pings the replied-to author (banner toggle).
+    pub reply_mention: bool,
     pub editing: Option<EditTarget>,
 
     pub status_line: String,
@@ -1489,6 +1493,7 @@ impl WcordApp {
             qr_status: "connecting to Discord...".into(),
             active_token: None,
             reply_to: None,
+            reply_mention: true,
             editing: None,
             status_line: String::new(),
             toast: None,
@@ -2856,7 +2861,7 @@ impl WcordApp {
                     };
                     self.toast_text(text);
                 }
-                if let Pending::Send { channel_id, local_id, content, reply_to, files, .. } = pending {
+                if let Pending::Send { channel_id, local_id, content, reply_to, reply_mention, files, .. } = pending {
                     self.state.remove_message(channel_id, local_id);
                     self.composer.set(content);
                     for file in files {
@@ -2864,6 +2869,7 @@ impl WcordApp {
                             self.attachments.push(file);
                         }
                     }
+                    self.reply_mention = reply_mention;
                     if let Some(message_id) = reply_to {
                         self.reply_to = Some(ReplyTarget {
                             channel_id,
@@ -3534,6 +3540,7 @@ impl WcordApp {
                     local_id,
                     content: content.clone(),
                     reply_to: None,
+                    reply_mention: false,
                     files: Vec::new(),
                 },
                 RestRequest::SendPoll {
@@ -3631,10 +3638,11 @@ impl WcordApp {
             content.chars().count(),
             files.len()
         );
+        let reply_mention = self.reply_mention;
         let request = if files.is_empty() {
-            RestRequest::SendMessage { channel_id, content: content.clone(), nonce: nonce.clone(), reply_to }
+            RestRequest::SendMessage { channel_id, content: content.clone(), nonce: nonce.clone(), reply_to, reply_mention }
         } else {
-            RestRequest::SendMessageWithFiles { channel_id, content: content.clone(), nonce: nonce.clone(), reply_to, files: files.clone() }
+            RestRequest::SendMessageWithFiles { channel_id, content: content.clone(), nonce: nonce.clone(), reply_to, reply_mention, files: files.clone() }
         };
         self.request(
             Pending::Send {
@@ -3643,6 +3651,7 @@ impl WcordApp {
                 local_id,
                 content,
                 reply_to,
+                reply_mention,
                 files,
             },
             request,
@@ -3665,8 +3674,8 @@ impl WcordApp {
         }
         let nonce = make_nonce(self.next_request_id);
         self.request(
-            Pending::Send { channel_id, nonce: nonce.clone(), local_id: u64::MAX - self.next_request_id, content: content.clone(), reply_to: None, files: Vec::new() },
-            RestRequest::SendMessage { channel_id, content, nonce, reply_to: None },
+            Pending::Send { channel_id, nonce: nonce.clone(), local_id: u64::MAX - self.next_request_id, content: content.clone(), reply_to: None, reply_mention: false, files: Vec::new() },
+            RestRequest::SendMessage { channel_id, content, nonce, reply_to: None, reply_mention: false },
         );
     }
 

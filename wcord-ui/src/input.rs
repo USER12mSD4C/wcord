@@ -2444,6 +2444,7 @@ impl WcordApp {
                 .map(|m| m.author.display_name().to_string())
                 .unwrap_or_else(|| "message".into());
             self.reply_to = Some(crate::app::ReplyTarget { channel_id: channel, message_id: message, author });
+            self.reply_mention = true;
             self.composer_focused = true;
             return;
         }
@@ -2584,6 +2585,11 @@ impl WcordApp {
             self.forum_title_focus = false;
             self.forum_tags.clear();
             self.select_channel(post_id);
+            return;
+        }
+        if self.hit.reply_mention_toggle.w > 0.0 && self.hit.reply_mention_toggle.contains(position) {
+            self.reply_mention = !self.reply_mention;
+            self.dirty = true;
             return;
         }
         if self.hit.composer.contains(position) {
@@ -2964,6 +2970,7 @@ impl WcordApp {
                     .map(|m| m.author.display_name().to_string())
                     .unwrap_or_else(|| "message".into());
                 self.reply_to = Some(ReplyTarget { channel_id: channel, message_id: message, author });
+                self.reply_mention = true;
                 self.composer_focused = true;
             }
             ContextAction::Edit { channel, message } => self.start_edit(channel, message),
@@ -6305,6 +6312,28 @@ mod tests {
         assert_eq!(app.search_results.len(), 1);
         assert_eq!(app.search_results[0].message_id, 88);
         assert!(app.state.messages(11).any(|m| m.id == 88), "server hit cached for jumping");
+    }
+
+    #[test]
+    fn reply_mention_toggle_flows_into_the_send() {
+        use crate::app::{Pending, ReplyTarget};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.reply_to = Some(ReplyTarget { channel_id: 11, message_id: 70, author: "alice".into() });
+        app.reply_mention = true;
+        app.draw(&mut canvas);
+        let chip = app.hit.reply_mention_toggle;
+        assert!(chip.w > 0.0, "ping toggle chip drawn on the reply banner");
+        app.on_click(glam::Vec2::new(chip.x + chip.w / 2.0, chip.y + chip.h / 2.0));
+        assert!(!app.reply_mention, "chip toggles the reply ping off");
+
+        app.composer.set("thanks!");
+        app.send_composer();
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Send { reply_to: Some(70), reply_mention: false, .. })),
+            "send carries the suppressed ping"
+        );
     }
 
     #[test]

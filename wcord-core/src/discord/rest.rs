@@ -41,14 +41,14 @@ pub enum RestRequest {
     FetchArchivedThreads { channel_id: Snowflake, before: Option<String> },
     PinMessage { channel_id: Snowflake, message_id: Snowflake },
     UnpinMessage { channel_id: Snowflake, message_id: Snowflake },
-    SendMessage { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake> },
+    SendMessage { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, reply_mention: bool },
     /// Send a poll message (question + plain-text answers).
     SendPoll { channel_id: Snowflake, content: String, nonce: String, question: String, answers: Vec<String>, duration_secs: u32, allow_multiselect: bool },
     /// Forward a message into another channel (reference type 1).
     ForwardMessage { channel_id: Snowflake, source_channel_id: Snowflake, message_id: Snowflake },
     /// Vote on one poll answer (answer_id is the 0-based answer index).
     VotePoll { channel_id: Snowflake, message_id: Snowflake, answer_id: i32 },
-    SendMessageWithFiles { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, files: Vec<std::path::PathBuf> },
+    SendMessageWithFiles { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, reply_mention: bool, files: Vec<std::path::PathBuf> },
     EditMessage { channel_id: Snowflake, message_id: Snowflake, content: String },
     DeleteMessage { channel_id: Snowflake, message_id: Snowflake },
     SendTyping { channel_id: Snowflake },
@@ -563,8 +563,8 @@ impl RestRequest {
 
     fn body(&self) -> RequestBody {
         match self {
-            RestRequest::SendMessage { content, nonce, reply_to, .. } => {
-                RequestBody::Json(send_payload(content, nonce, *reply_to))
+            RestRequest::SendMessage { content, nonce, reply_to, reply_mention, .. } => {
+                RequestBody::Json(send_payload(content, nonce, reply_to.map(|id| (id, *reply_mention))))
             }
             RestRequest::SendSoundboardSound { sound_id, .. } => {
                 RequestBody::Json(json!({ "sound_id": sound_id.to_string() }))
@@ -595,9 +595,9 @@ impl RestRequest {
                 }
                 RequestBody::Json(payload)
             }
-            RestRequest::SendMessageWithFiles { content, nonce, reply_to, files, .. } => {
+            RestRequest::SendMessageWithFiles { content, nonce, reply_to, reply_mention, files, .. } => {
                 RequestBody::Multipart {
-                    payload: send_payload(content, nonce, *reply_to),
+                    payload: send_payload(content, nonce, reply_to.map(|id| (id, *reply_mention))),
                     files: files.clone(),
                     boundary: make_boundary(),
                 }
@@ -737,12 +737,16 @@ pub fn avatar_data_uri(bytes: &[u8], filename: &str) -> String {
     format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-fn send_payload(content: &str, nonce: &str, reply_to: Option<Snowflake>) -> Value {
+fn send_payload(content: &str, nonce: &str, reply_to: Option<(Snowflake, bool)>) -> Value {
     let mut body = json!({ "content": content, "nonce": nonce, "tts": false });
-    if let Some(message_id) = reply_to {
+    if let Some((message_id, mention)) = reply_to {
         body["message_reference"] = json!({
             "message_id": message_id.to_string(),
             "fail_if_not_exists": false
+        });
+        body["allowed_mentions"] = json!({
+            "parse": ["users", "roles", "everyone"],
+            "replied_user": mention,
         });
     }
     body
@@ -1657,6 +1661,7 @@ mod tests {
             content: "hello".into(),
             nonce: "99".into(),
             reply_to: Some(42),
+            reply_mention: false,
         };
         let body = match request.body() {
             RequestBody::Json(body) => body,
@@ -1665,6 +1670,8 @@ mod tests {
         assert_eq!(body["content"], "hello");
         assert_eq!(body["nonce"], "99");
         assert_eq!(body["message_reference"]["message_id"], "42");
+        assert_eq!(body["allowed_mentions"]["replied_user"], false, "reply ping suppressed");
+        assert_eq!(body["allowed_mentions"]["parse"], json!(["users", "roles", "everyone"]));
     }
 
     #[test]
@@ -2666,6 +2673,7 @@ mod tests {
             content: "hi".into(),
             nonce: "n".into(),
             reply_to: None,
+            reply_mention: false,
             files: vec![path.clone()],
         };
         let outcome = execute(&agent, "token", &format!("http://{addr}"), &request, &mut limiter, &events, &waker);
