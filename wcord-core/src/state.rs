@@ -76,6 +76,8 @@ pub struct ClientState {
     pub gateway_ready: bool,
     /// Gateway session id from READY, sent with slash-command interactions.
     pub gateway_session_id: String,
+    /// Scheduled events per guild, kept sorted by start time on read.
+    pub scheduled_events: HashMap<Snowflake, Vec<GuildScheduledEvent>>,
 }
 
 impl ClientState {
@@ -99,6 +101,7 @@ impl ClientState {
             max_users: 8192,
             gateway_ready: false,
             gateway_session_id: String::new(),
+            scheduled_events: HashMap::new(),
         }
     }
 
@@ -658,7 +661,27 @@ impl ClientState {
         if !self.guilds.contains_key(&guild.id) {
             self.guild_order.push(guild.id);
         }
+        if !guild.scheduled_events.is_empty() {
+            self.scheduled_events.insert(guild.id, guild.scheduled_events.clone());
+        }
         self.guilds.insert(guild.id, guild.clone());
+    }
+
+    /// Replace the cached scheduled events for a guild (REST fetch).
+    pub fn set_scheduled_events(&mut self, guild_id: Snowflake, events: Vec<GuildScheduledEvent>) {
+        self.scheduled_events.insert(guild_id, events);
+    }
+
+    /// A guild's scheduled events sorted by start time (ISO strings
+    /// sort lexicographically).
+    pub fn scheduled_events_for(&self, guild_id: Snowflake) -> Vec<&GuildScheduledEvent> {
+        let mut events: Vec<&GuildScheduledEvent> = self
+            .scheduled_events
+            .get(&guild_id)
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+        events.sort_by(|a, b| a.scheduled_start_time.cmp(&b.scheduled_start_time));
+        events
     }
 
     // --------------------------------------------------------------- events
@@ -732,6 +755,10 @@ impl ClientState {
                     }
                     if !guild.soundboard_sounds.is_empty() {
                         existing.soundboard_sounds = guild.soundboard_sounds.clone();
+                    }
+                    if !guild.scheduled_events.is_empty() {
+                        existing.scheduled_events = guild.scheduled_events.clone();
+                        self.scheduled_events.insert(guild.id, guild.scheduled_events.clone());
                     }
                     existing.unavailable = guild.unavailable;
                 } else {
@@ -821,6 +848,51 @@ impl ClientState {
             GatewayEvent::GuildStickersUpdate { guild_id, stickers } => {
                 if let Some(guild) = self.guilds.get_mut(guild_id) {
                     guild.stickers = stickers.clone();
+                }
+            }
+            GatewayEvent::GuildScheduledEventCreate(event) => {
+                let guild_id = event.guild_id.unwrap_or(0);
+                if guild_id != 0 {
+                    let list = self.scheduled_events.entry(guild_id).or_default();
+                    if let Some(existing) = list.iter_mut().find(|e| e.id == event.id) {
+                        *existing = (**event).clone();
+                    } else {
+                        list.push((**event).clone());
+                    }
+                }
+            }
+            GatewayEvent::GuildScheduledEventUpdate(event) => {
+                let guild_id = event.guild_id.unwrap_or(0);
+                if guild_id != 0 {
+                    let list = self.scheduled_events.entry(guild_id).or_default();
+                    if let Some(existing) = list.iter_mut().find(|e| e.id == event.id) {
+                        *existing = (**event).clone();
+                    } else {
+                        list.push((**event).clone());
+                    }
+                }
+            }
+            GatewayEvent::GuildScheduledEventDelete { guild_id, id } => {
+                if let Some(list) = self.scheduled_events.get_mut(guild_id) {
+                    list.retain(|e| e.id != *id);
+                }
+            }
+            GatewayEvent::GuildScheduledEventUserAdd { guild_id, event_id, .. } => {
+                if let Some(event) = self
+                    .scheduled_events
+                    .get_mut(guild_id)
+                    .and_then(|list| list.iter_mut().find(|e| e.id == *event_id))
+                {
+                    event.user_count = Some(event.user_count.unwrap_or(0) + 1);
+                }
+            }
+            GatewayEvent::GuildScheduledEventUserRemove { guild_id, event_id, .. } => {
+                if let Some(event) = self
+                    .scheduled_events
+                    .get_mut(guild_id)
+                    .and_then(|list| list.iter_mut().find(|e| e.id == *event_id))
+                {
+                    event.user_count = Some(event.user_count.unwrap_or(0).saturating_sub(1));
                 }
             }
             GatewayEvent::UserUpdate(user) => {
@@ -1158,6 +1230,57 @@ mod tests {
         let me = state.me.as_ref().unwrap();
         assert_eq!(me.username, "renamed");
         assert_eq!(me.avatar.as_deref(), Some("ava123"), "omitted avatar survives a partial update");
+    }
+
+    #[test]
+    fn scheduled_events_lifecycle_and_sorting() {
+        let mut state = ClientState::new(100);
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10"}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+
+        let later: GuildScheduledEvent = serde_json::from_value(json!({
+            "id": "51", "guild_id": "10", "channel_id": "11", "name": "Later",
+            "scheduled_start_time": "2026-12-21T18:00:00+00:00", "status": 1, "entity_type": 2, "user_count": 3
+        }))
+        .unwrap();
+        let sooner: GuildScheduledEvent = serde_json::from_value(json!({
+            "id": "50", "guild_id": "10", "channel_id": "11", "name": "Sooner",
+            "scheduled_start_time": "2026-12-20T18:00:00+00:00", "status": 1, "entity_type": 2
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildScheduledEventCreate(Box::new(later)));
+        state.apply(&GatewayEvent::GuildScheduledEventCreate(Box::new(sooner.clone())));
+        let ordered: Vec<u64> = state.scheduled_events_for(10).iter().map(|e| e.id).collect();
+        assert_eq!(ordered, vec![50, 51], "sorted by start time");
+
+        state.apply(&GatewayEvent::GuildScheduledEventUserAdd { guild_id: 10, event_id: 51, user_id: 7 });
+        assert_eq!(state.scheduled_events_for(10)[1].user_count, Some(4));
+        state.apply(&GatewayEvent::GuildScheduledEventUserRemove { guild_id: 10, event_id: 51, user_id: 7 });
+        assert_eq!(state.scheduled_events_for(10)[1].user_count, Some(3));
+
+        // Update replaces in place; delete removes.
+        let mut renamed = sooner.clone();
+        renamed.name = "Sooner (rescheduled)".into();
+        state.apply(&GatewayEvent::GuildScheduledEventUpdate(Box::new(renamed)));
+        assert_eq!(state.scheduled_events_for(10).len(), 2);
+        assert_eq!(state.scheduled_events_for(10)[0].name, "Sooner (rescheduled)");
+        state.apply(&GatewayEvent::GuildScheduledEventDelete { guild_id: 10, id: 50 });
+        assert_eq!(state.scheduled_events_for(10).len(), 1);
+
+        // Events arriving inside a guild payload seed the list.
+        let guild2: Guild = serde_json::from_value(json!({
+            "id": "20", "name": "H",
+            "channels": [],
+            "scheduled_events": [{"id": "60", "guild_id": "20", "name": "Seeded", "scheduled_start_time": "2026-12-25T00:00:00+00:00", "status": 1, "entity_type": 3}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild2)));
+        assert_eq!(state.scheduled_events_for(20).len(), 1);
     }
 
     #[test]

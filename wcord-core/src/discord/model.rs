@@ -281,7 +281,53 @@ pub struct Guild {
     #[serde(default)]
     pub soundboard_sounds: Vec<SoundboardSound>,
     #[serde(default)]
+    pub scheduled_events: Vec<GuildScheduledEvent>,
+    #[serde(default)]
     pub unavailable: bool,
+}
+
+/// A guild scheduled event (stage/voice/text happening at a time).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GuildScheduledEvent {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub channel_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub creator_id: Option<Snowflake>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub scheduled_start_time: String,
+    #[serde(default)]
+    pub scheduled_end_time: Option<String>,
+    /// 1 = GS Guild event (public), 2 = GS Guild-only.
+    #[serde(default)]
+    pub privacy_level: u8,
+    /// 1 scheduled, 2 active, 3 completed, 4 canceled.
+    #[serde(default)]
+    pub status: u8,
+    /// 1 stage, 2 voice, 3 external.
+    #[serde(default)]
+    pub entity_type: u8,
+    #[serde(default, with = "snowflake::option")]
+    pub entity_id: Option<Snowflake>,
+    #[serde(default)]
+    pub entity_metadata: Option<ScheduledEventEntityMetadata>,
+    #[serde(default)]
+    pub user_count: Option<u32>,
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ScheduledEventEntityMetadata {
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 impl Guild {

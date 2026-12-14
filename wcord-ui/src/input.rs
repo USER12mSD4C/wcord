@@ -1831,6 +1831,28 @@ impl WcordApp {
             }
             return;
         }
+        if self.hit.events_button.w > 0.0 && self.hit.events_button.contains(position) {
+            if self.events_open {
+                self.close_events();
+            } else {
+                self.open_events();
+            }
+            return;
+        }
+        // Scheduled-events panel captures clicks while open.
+        if self.events_open {
+            if let Some((_, channel_id, _)) = self.hit.event_rows.iter().find(|(_, _, rect)| rect.contains(position)).cloned() {
+                self.close_events();
+                if let Some(channel_id) = channel_id {
+                    self.select_channel(channel_id);
+                }
+                return;
+            }
+            if !self.hit.events_panel.contains(position) {
+                self.close_events();
+            }
+            return;
+        }
         if self.threads_open {
             if self.hit.threads_close.contains(position) {
                 self.close_threads();
@@ -6159,6 +6181,66 @@ mod tests {
         app.on_click(glam::Vec2::new(2.0, 2.0));
         assert!(app.open_menu.is_none(), "outside click dismisses the menu");
         assert_eq!(app.pending.len(), before, "dismissing sends nothing");
+    }
+
+    #[test]
+    fn events_panel_lists_and_jumps_to_event_channel() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, GuildScheduledEvent};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        // A second text channel to jump to, plus two events.
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10", "name": "Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+                {"id": "20", "type": 0, "name": "announcements", "guild_id": "10", "position": 1}
+            ],
+            "members": [], "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        app.select_channel(11);
+        let event: GuildScheduledEvent = serde_json::from_value(serde_json::json!({
+            "id": "50", "guild_id": "10", "channel_id": "20", "name": "Launch party",
+            "scheduled_start_time": "2026-12-20T18:00:00+00:00", "privacy_level": 2,
+            "status": 1, "entity_type": 2, "user_count": 7
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildScheduledEventCreate(Box::new(event)));
+
+        app.draw(&mut canvas);
+        let btn = app.hit.events_button;
+        assert!(btn.w > 0.0, "events button drawn in guild view");
+        app.on_click(glam::Vec2::new(btn.x + btn.w / 2.0, btn.y + btn.h / 2.0));
+        assert!(app.events_open && app.events_loading);
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::ScheduledEvents { guild_id: 10 })),
+            "opening fetches the live event list"
+        );
+
+        canvas.texts.clear();
+        app.draw(&mut canvas);
+        let text: String = canvas
+            .texts
+            .iter()
+            .flat_map(|c| c.spans.iter().map(|s| s.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Scheduled events"), "{text}");
+        assert!(text.contains("Launch party"), "{text}");
+        assert!(text.contains("12-20 18:00"), "start time formatted:\n{text}");
+        assert!(text.contains("announcements"), "channel name shown:\n{text}");
+        assert!(text.contains("7 interested"), "{text}");
+        assert_eq!(app.hit.event_rows.len(), 1);
+
+        let (_, _, row) = app.hit.event_rows[0];
+        app.on_click(glam::Vec2::new(row.x + 10.0, row.y + 10.0));
+        assert!(!app.events_open, "choosing an event closes the panel");
+        assert_eq!(app.active_channel, Some(20), "jumped to the event channel");
     }
 
     #[test]

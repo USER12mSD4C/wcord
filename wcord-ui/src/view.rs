@@ -1662,6 +1662,7 @@ impl WcordApp {
         self.draw_emoji_picker(&mut paint, screen);
         self.draw_soundboard_picker(&mut paint, screen);
         self.draw_modal(&mut paint, screen);
+        self.draw_events_panel(&mut paint, screen);
         self.draw_rename_dm(&mut paint, screen);
         self.draw_folder_rename(&mut paint, screen);
         self.draw_forward_picker(&mut paint, screen);
@@ -1747,6 +1748,70 @@ impl WcordApp {
     /// Emoji grid for reactions or composer inserts.
     /// Soundboard picker anchored at the stage sound button.
     /// Forward-message destination picker modal.
+    /// Scheduled-events panel for the active guild: upcoming events
+    /// sorted by start time; clicking a row jumps to its channel.
+    fn draw_events_panel(&mut self, paint: &mut Paint, screen: Rect) {
+        if !self.events_open {
+            return;
+        }
+        let Some(guild_id) = self.events_guild else { return };
+        // Snapshot row data first: drawing takes &mut self.
+        let rows: Vec<(Snowflake, Option<Snowflake>, String, String, u8)> = self
+            .state
+            .scheduled_events_for(guild_id)
+            .iter()
+            .filter(|ev| ev.status == 1 || ev.status == 2)
+            .map(|ev| {
+                let ts = &ev.scheduled_start_time;
+                let when = if ts.len() >= 16 { format!("{} {}", &ts[5..10], &ts[11..16]) } else { ts.clone() };
+                let where_ = match ev.channel_id {
+                    Some(channel) => self.state.channel_name(channel),
+                    None => ev
+                        .entity_metadata
+                        .as_ref()
+                        .and_then(|m| m.location.clone())
+                        .unwrap_or_else(|| "External".to_string()),
+                };
+                let sub = match ev.user_count {
+                    Some(n) => format!("{when} - {where_} - {n} interested"),
+                    None => format!("{when} - {where_}"),
+                };
+                (ev.id, ev.channel_id, ev.name.clone(), sub, ev.status)
+            })
+            .collect();
+
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
+        let w = 540.0f32.min(screen.w - 32.0);
+        let h = 440.0f32.min(screen.h - 32.0);
+        let panel = Rect::new((screen.w - w) / 2.0, ((screen.h - h) / 2.0).max(16.0), w, h);
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.events_panel = panel;
+        paint.text_top(panel.x + 16.0, panel.y + 14.0, "Scheduled events", 16.0, self.theme.text_bright, true);
+        let mut y = panel.y + 48.0;
+        if rows.is_empty() {
+            let note = if self.events_loading { "Loading events..." } else { "No upcoming events." };
+            paint.text_top(panel.x + 16.0, y + 8.0, note, 13.0, self.theme.text_muted, false);
+            return;
+        }
+        for (event_id, channel_id, name, sub, status) in &rows {
+            let row = Rect::new(panel.x + 12.0, y, panel.w - 24.0, 62.0);
+            if row.bottom() > panel.bottom() - 12.0 {
+                break;
+            }
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 8.0, self.theme.background_hover);
+            }
+            paint.text_clipped(row.x + 12.0, row.y + 10.0, name, 14.0, self.theme.text_bright, true, row.w - if *status == 2 { 80.0 } else { 24.0 });
+            paint.text_clipped(row.x + 12.0, row.y + 32.0, sub, 12.0, self.theme.text_muted, false, row.w - 24.0);
+            if *status == 2 {
+                paint.text_top(row.right() - 52.0, row.y + 10.0, "LIVE", 11.0, self.theme.danger, true);
+            }
+            self.hit.event_rows.push((*event_id, *channel_id, row));
+            y += 66.0;
+        }
+    }
+
     /// Bot modal dialog: title, static texts and labelled inputs.
     fn draw_modal(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(modal) = self.modal.clone() else { return };
@@ -4205,6 +4270,15 @@ impl WcordApp {
         }
         icon(paint, threads, ICON_FORUM, 15.0, if self.threads_open { self.theme.text_bright } else { self.theme.text_muted });
         self.hit.threads_button = threads;
+
+        if self.active_guild.is_some() {
+            let events = Rect::new(threads_x - 70.0, chat.y + 12.0, 62.0, 24.0);
+            if hovered(self.mouse, events) {
+                paint.rounded(events, 5.0, self.theme.background_hover);
+            }
+            paint.centered_text(events.x + events.w / 2.0, events.y + 7.0, "Events", 11.0, if self.events_open { self.theme.text_bright } else { self.theme.text_muted }, false);
+            self.hit.events_button = events;
+        }
 
         let call_h = self.draw_call_bar(paint, chat);
 

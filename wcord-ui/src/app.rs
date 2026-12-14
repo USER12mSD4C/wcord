@@ -542,6 +542,7 @@ pub enum Pending {
     Ack,
     Reaction,
     Pins { channel_id: Snowflake },
+    ScheduledEvents { guild_id: Snowflake },
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
     ArchivedThreads { channel_id: Snowflake, more: bool },
@@ -806,6 +807,9 @@ pub struct Hitboxes {
     pub pins_unpin: Vec<(Snowflake, Rect)>,
     pub pins_jump: Vec<(Snowflake, Rect)>,
     pub threads_button: Rect,
+    pub events_button: Rect,
+    pub events_panel: Rect,
+    pub event_rows: Vec<(Snowflake, Option<Snowflake>, Rect)>,
     pub threads_panel: Rect,
     pub threads_close: Rect,
     /// Archived/active toggle and load-more button in the threads panel.
@@ -1178,6 +1182,10 @@ pub struct WcordApp {
     pub pinned_channel: Option<Snowflake>,
     pub pinned: Vec<Message>,
     pub pins_loading: bool,
+    /// Scheduled-events panel for `events_guild`.
+    pub events_open: bool,
+    pub events_guild: Option<Snowflake>,
+    pub events_loading: bool,
     pub pins_scroll: f32,
     pub max_pins_scroll: f32,
     /// Active threads browser for `threads_channel`.
@@ -1435,6 +1443,9 @@ impl WcordApp {
             pinned_channel: None,
             pinned: Vec::new(),
             pins_loading: false,
+            events_open: false,
+            events_guild: None,
+            events_loading: false,
             pins_scroll: 0.0,
             max_pins_scroll: 0.0,
             threads_open: false,
@@ -2597,6 +2608,13 @@ impl WcordApp {
                     self.pinned = messages;
                     self.pins_loading = false;
                 }
+            }
+            RestOutcome::ScheduledEvents { guild_id, events } => {
+                self.state.set_scheduled_events(guild_id, events);
+                if self.events_guild == Some(guild_id) {
+                    self.events_loading = false;
+                }
+                self.dirty = true;
             }
             RestOutcome::ChannelCreated(channel) => {
                 self.state.apply(&wcord_core::discord::gateway::GatewayEvent::ChannelCreate(Box::new(channel)));
@@ -4512,6 +4530,25 @@ impl WcordApp {
     pub fn close_pins(&mut self) {
         self.pins_open = false;
         self.pinned_channel = None;
+    }
+
+    /// Open the scheduled-events panel for the active guild (fetching
+    /// the live list with interested counts).
+    pub fn open_events(&mut self) {
+        let Some(guild_id) = self.active_guild else { return };
+        self.events_open = true;
+        self.events_guild = Some(guild_id);
+        self.events_loading = true;
+        self.request(
+            Pending::ScheduledEvents { guild_id },
+            RestRequest::FetchScheduledEvents { guild_id },
+        );
+    }
+
+    pub fn close_events(&mut self) {
+        self.events_open = false;
+        self.events_guild = None;
+        self.events_loading = false;
     }
 
     /// Open the active-threads browser for the active channel.

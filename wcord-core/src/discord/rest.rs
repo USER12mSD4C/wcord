@@ -115,6 +115,7 @@ pub enum RestRequest {
     DeleteChannel { channel_id: Snowflake },
     CreateInvite { channel_id: Snowflake },
     FetchGuildInvites { guild_id: Snowflake },
+    FetchScheduledEvents { guild_id: Snowflake },
     DeleteInvite { code: String },
     SendSticker { channel_id: Snowflake, sticker_id: Snowflake },
     /// All application commands available in a guild (command index).
@@ -162,6 +163,7 @@ pub enum RestOutcome {
     ChannelCreated(Channel),
     InviteCreated(Box<Invite>),
     GuildInvites(Vec<Invite>),
+    ScheduledEvents { guild_id: Snowflake, events: Vec<GuildScheduledEvent> },
     ApplicationCommands {
         scope: AppCommandScope,
         commands: Vec<ApplicationCommand>,
@@ -279,7 +281,7 @@ impl RestRequest {
             RestRequest::SubmitModalWithFiles { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
-            RestRequest::FetchGuildInvites { .. } => "GET",
+            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } => "GET",
 }
     }
 
@@ -413,6 +415,7 @@ impl RestRequest {
             }
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
+            RestRequest::FetchScheduledEvents { guild_id } => format!("{api_base}/guilds/{guild_id}/scheduled-events?with_user_count=true"),
             RestRequest::DeleteInvite { code } => format!("{api_base}/invites/{code}"),
             RestRequest::SendSticker { channel_id, .. } => format!("{api_base}/channels/{channel_id}/messages"),
             RestRequest::FetchGuildApplicationCommands { guild_id } => {
@@ -497,6 +500,7 @@ impl RestRequest {
             }
             RestRequest::CreateInvite { channel_id } => format!("POST /channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("GET /guilds/{guild_id}/invites"),
+            RestRequest::FetchScheduledEvents { guild_id } => format!("GET /guilds/{guild_id}/scheduled-events"),
             RestRequest::DeleteInvite { code } => format!("DELETE /invites/{code}"),
             RestRequest::SendSticker { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
             RestRequest::FetchGuildApplicationCommands { guild_id } => {
@@ -1421,6 +1425,9 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::FetchGuildInvites { .. } => serde_json::from_value::<Vec<Invite>>(value)
             .map(RestOutcome::GuildInvites)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad invites payload: {e}"), retry_after: None }),
+        RestRequest::FetchScheduledEvents { guild_id } => serde_json::from_value::<Vec<GuildScheduledEvent>>(value)
+            .map(|events| RestOutcome::ScheduledEvents { guild_id: *guild_id, events })
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled events payload: {e}"), retry_after: None }),
         RestRequest::FetchGuildApplicationCommands { guild_id } => {
             command_index_outcome(AppCommandScope::Guild(*guild_id), value)
         }

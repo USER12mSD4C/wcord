@@ -108,6 +108,11 @@ pub enum GatewayEvent {
     ChannelPinsUpdate { channel_id: Snowflake },
     InviteCreate(Box<Invite>),
     InviteDelete { channel_id: Snowflake, code: String },
+    GuildScheduledEventCreate(Box<GuildScheduledEvent>),
+    GuildScheduledEventUpdate(Box<GuildScheduledEvent>),
+    GuildScheduledEventDelete { guild_id: Snowflake, id: Snowflake },
+    GuildScheduledEventUserAdd { guild_id: Snowflake, event_id: Snowflake, user_id: Snowflake },
+    GuildScheduledEventUserRemove { guild_id: Snowflake, event_id: Snowflake, user_id: Snowflake },
     MessageAck { id: Snowflake, channel_id: Snowflake },
     ReactionAdd { channel_id: Snowflake, message_id: Snowflake, user_id: Snowflake, emoji: ReactionEmoji },
     ReactionRemove { channel_id: Snowflake, message_id: Snowflake, user_id: Snowflake, emoji: ReactionEmoji },
@@ -859,6 +864,39 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
             }
             return;
         }
+        "GUILD_SCHEDULED_EVENT_CREATE" => {
+            if let Ok(event) = serde_json::from_value::<GuildScheduledEvent>(d.clone()) {
+                emit(GatewayEvent::GuildScheduledEventCreate(Box::new(event)));
+            }
+            return;
+        }
+        "GUILD_SCHEDULED_EVENT_UPDATE" => {
+            if let Ok(event) = serde_json::from_value::<GuildScheduledEvent>(d.clone()) {
+                emit(GatewayEvent::GuildScheduledEventUpdate(Box::new(event)));
+            }
+            return;
+        }
+        "GUILD_SCHEDULED_EVENT_DELETE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let id = d.get("id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let (Some(guild_id), Some(id)) = (guild_id, id) {
+                emit(GatewayEvent::GuildScheduledEventDelete { guild_id, id });
+            }
+            return;
+        }
+        "GUILD_SCHEDULED_EVENT_USER_ADD" | "GUILD_SCHEDULED_EVENT_USER_REMOVE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let event_id = d.get("guild_scheduled_event_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let user_id = d.get("user_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let (Some(guild_id), Some(event_id), Some(user_id)) = (guild_id, event_id, user_id) {
+                if name == "GUILD_SCHEDULED_EVENT_USER_ADD" {
+                    emit(GatewayEvent::GuildScheduledEventUserAdd { guild_id, event_id, user_id });
+                } else {
+                    emit(GatewayEvent::GuildScheduledEventUserRemove { guild_id, event_id, user_id });
+                }
+            }
+            return;
+        }
         "MESSAGE_ACK" => {
             let id = d.get("message_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
             let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
@@ -1136,6 +1174,27 @@ mod tests {
         assert!(matches!(events[4], GatewayEvent::ChannelPinsUpdate { channel_id: 11 }));
         assert!(matches!(&events[5], GatewayEvent::InviteCreate(invite) if invite.code == "abc"));
         assert!(matches!(&events[6], GatewayEvent::InviteDelete { channel_id: 11, code } if code == "abc"));
+    }
+
+    #[test]
+    fn dispatches_scheduled_event_lifecycle() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        dispatch(
+            "GUILD_SCHEDULED_EVENT_CREATE",
+            json!({"id": "50", "guild_id": "10", "channel_id": "11", "name": "Party", "scheduled_start_time": "2026-12-20T18:00:00+00:00", "privacy_level": 2, "status": 1, "entity_type": 2}),
+            &emit,
+        );
+        dispatch("GUILD_SCHEDULED_EVENT_USER_ADD", json!({"guild_id": "10", "guild_scheduled_event_id": "50", "user_id": "1"}), &emit);
+        dispatch("GUILD_SCHEDULED_EVENT_USER_REMOVE", json!({"guild_id": "10", "guild_scheduled_event_id": "50", "user_id": "1"}), &emit);
+        dispatch("GUILD_SCHEDULED_EVENT_DELETE", json!({"id": "50", "guild_id": "10"}), &emit);
+        let events = events.into_inner();
+        assert_eq!(events.len(), 4);
+        assert!(matches!(&events[0], GatewayEvent::GuildScheduledEventCreate(e) if e.name == "Party" && e.entity_type == 2));
+        assert!(matches!(events[1], GatewayEvent::GuildScheduledEventUserAdd { guild_id: 10, event_id: 50, user_id: 1 }));
+        assert!(matches!(events[2], GatewayEvent::GuildScheduledEventUserRemove { guild_id: 10, event_id: 50, user_id: 1 }));
+        assert!(matches!(events[3], GatewayEvent::GuildScheduledEventDelete { guild_id: 10, id: 50 }));
     }
 
     #[test]
