@@ -1404,7 +1404,7 @@ impl WcordApp {
     /// Start networking for the first time. Kept separate from [`Self::new`]
     /// so the UI can be rendered headlessly in tests.
     /// Populate a fully fictional workspace for screenshots/demos
-    /// (`WCORD_DEMO=1`, optional `WCORD_DEMO_SCREEN=guild|dm|call`).
+    /// (`WCORD_DEMO=1`, optional `WCORD_DEMO_SCREEN=guild|dm|call|modal`).
     /// No network is touched and no real account data is involved.
     pub fn seed_demo(&mut self, screen: &str) {
         use wcord_core::discord::gateway::GatewayEvent;
@@ -1547,6 +1547,46 @@ impl WcordApp {
                     ]
                 })).unwrap());
                 self.call_dismissed = false;
+            }
+            "modal" => {
+                // A fictional bot modal exercising every field kind,
+                // including the inline radio/checkbox groups.
+                self.active_guild = Some(8001);
+                self.select_channel(8012);
+                let open: wcord_core::discord::model::ModalOpen = serde_json::from_value(serde_json::json!({
+                    "id": "9901", "application_id": "9900", "channel_id": "8012", "guild_id": "8001",
+                    "data": {
+                        "custom_id": "demo_prefs",
+                        "title": "Demo Bot Preferences",
+                        "components": [
+                            {"type": 10, "content": "A fictional bot form, for layout reference only."},
+                            {"type": 18, "label": "Class", "component":
+                                {"type": 21, "custom_id": "class", "options": [
+                                    {"label": "Warrior", "value": "warrior", "description": "Strong and brave", "default": true},
+                                    {"label": "Rogue", "value": "rogue", "description": "Weak and squishy"},
+                                    {"label": "Wizard", "value": "wizard", "description": "Nerd"}
+                                ]}},
+                            {"type": 18, "label": "Study days", "component":
+                                {"type": 22, "custom_id": "days", "options": [
+                                    {"label": "March 4th", "value": "march-4"},
+                                    {"label": "March 5th", "value": "march-5", "default": true},
+                                    {"label": "March 7th", "value": "march-7", "description": "Tough morning"}
+                                ]}},
+                            {"type": 18, "label": "Subscribe to updates", "component":
+                                {"type": 23, "custom_id": "subscribe", "default": true}},
+                            {"type": 18, "label": "Ship style", "component":
+                                {"type": 3, "custom_id": "style", "required": false, "options": [
+                                    {"label": "Fast and loose", "value": "fast"},
+                                    {"label": "Careful and slow", "value": "slow"}
+                                ]}},
+                            {"type": 1, "components": [
+                                {"type": 4, "custom_id": "name", "label": "Callsign", "style": 1, "required": false, "placeholder": "e.g. nova", "value": "nova"}
+                            ]}
+                        ]
+                    }
+                }))
+                .unwrap();
+                self.open_modal(open);
             }
             _ => {
                 self.active_guild = Some(8001);

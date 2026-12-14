@@ -1397,7 +1397,7 @@ impl WcordApp {
                                 format!("{label} — {description}")
                             };
                             if !text.is_empty() {
-                                paint.text_clipped(marker.right() + 8.0, row.y + 7.0, &text, 12.0, self.theme.text_normal, false, row.right() - marker.right() - 12.0);
+                                paint.text_clipped(marker.right() + 8.0, row.y + 9.0, &text, 12.0, self.theme.text_normal, false, row.right() - marker.right() - 12.0);
                             }
                             self.hit.modal_option_rows.push((*index, value.clone(), row));
                             oy += 28.0;
@@ -1431,7 +1431,7 @@ impl WcordApp {
                             } else {
                                 paint.text_clipped(rect.x + 10.0, rect.y + 9.0, &labels.join(", "), 12.0, self.theme.text_normal, false, rect.w - 36.0);
                             }
-                            paint.text_top(rect.right() - 20.0, rect.y + 6.0, "⌄", 16.0, self.theme.text_muted, false);
+                            paint.text_top(rect.right() - 20.0, rect.y + 11.0, "▼", 11.0, self.theme.text_muted, false);
                         } else if shown.is_empty() {
                             paint.text_top(rect.x + 10.0, rect.y + 9.0, &field.placeholder, 12.0, self.theme.text_muted, false);
                         } else if field.style == 2 {
@@ -5801,7 +5801,7 @@ impl WcordApp {
                         let text_color = if component.disabled { with_alpha(fg, 0.6) } else { fg };
                         paint.text_clipped(lx, rect.y + 8.0, &bar_label, 13.0, text_color, !is_select, rect.right() - lx - if is_select { 28.0 } else { 12.0 });
                         if is_select {
-                            paint.text_top(rect.right() - 22.0, rect.y + 6.0, "⌄", 16.0, self.theme.text_muted, false);
+                            paint.text_top(rect.right() - 22.0, rect.y + 11.0, "▼", 11.0, self.theme.text_muted, false);
                             if let Some(state) = self.open_select.as_mut() {
                                 if state.message_id == plan.id && state.custom_id == component.custom_id {
                                     state.anchor = rect;

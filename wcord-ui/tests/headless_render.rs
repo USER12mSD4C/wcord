@@ -1711,3 +1711,44 @@ fn removing_an_account_fixes_the_active_index() {
     assert_eq!(active, None);
     assert!(accounts.is_empty());
 }
+
+#[test]
+fn demo_modal_draws_group_option_rows() {
+    let mut app = test_app();
+    app.seed_demo("modal");
+    assert!(app.modal.is_some(), "demo screen opens the fictional bot modal");
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    for needle in [
+        "Demo Bot Preferences",
+        "Class",
+        "Warrior",
+        "Rogue",
+        "Wizard",
+        "Study days",
+        "March 4th",
+        "March 5th",
+        "Subscribe to updates",
+        "Ship style",
+        "Callsign",
+    ] {
+        assert!(text.contains(needle), "modal should draw {needle:?}\n{text}");
+    }
+    // 3 radio options + 3 checkbox-group options + 1 lone checkbox.
+    assert_eq!(app.hit.modal_option_rows.len(), 7, "one hit row per group option");
+    let panel = app.hit.modal_panel;
+    assert!(panel.w > 0.0 && panel.h > 0.0, "modal panel laid out: {panel:?}");
+    for (field_index, value, row) in &app.hit.modal_option_rows {
+        assert!(
+            row.x >= panel.x && row.right() <= panel.right() && row.y >= panel.y && row.bottom() <= panel.bottom(),
+            "option row for field {field_index} value {value} escapes the panel: {row:?} vs {panel:?}"
+        );
+    }
+    // Options of one group stack vertically without overlap.
+    let mut last_bottom = -1.0f32;
+    for (_, _, row) in app.hit.modal_option_rows.iter().filter(|(index, _, _)| *index == 0) {
+        assert!(row.y >= last_bottom, "radio rows overlap: {row:?}");
+        last_bottom = row.bottom();
+    }
+}

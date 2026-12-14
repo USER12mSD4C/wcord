@@ -35,6 +35,10 @@ Real captures of the app (fictional demo workspace — see
 |---|---|
 | ![Call view](docs/screenshots/call.png) | ![Login view](docs/screenshots/login.png) |
 
+| Bot modal form | |
+|---|---|
+| ![Bot modal with radio and checkbox groups](docs/screenshots/modal.png) | |
+
 ## Quick start (new here?)
 
 **1. Install dependencies.** You need Rust (`rustup`), FFmpeg (with

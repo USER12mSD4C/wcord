@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=wcord
+Comment=A native Discord client built on the yhandi engine
+Exec=wcord
+Icon=wcord
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=discord;chat;voice;
+StartupWMClass=wcord

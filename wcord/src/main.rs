@@ -120,7 +120,7 @@ fn run<B: RenderBackend + 'static>(event_loop: EventLoop<()>, config: Config) { 
         }
     });
 
-    let (mut backend, window) = match B::new(&event_loop) {
+    let (mut backend, window) = match B::new(&event_loop, "wcord") {
         Ok(pair) => pair,
         Err(error) => {
             eprintln!("wcord: could not create render backend: {error}");
