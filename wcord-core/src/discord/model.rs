@@ -462,6 +462,10 @@ pub struct Embed {
     pub fields: Vec<EmbedField>,
     #[serde(default)]
     pub provider: Option<EmbedProvider>,
+    /// Component embeds (type "components"): a single container whose
+    /// children make up the whole card.
+    #[serde(default)]
+    pub components: Vec<MessageComponentRow>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1509,6 +1513,27 @@ mod tests {
         assert_eq!(snap.attachments[0].filename, "a.txt");
         assert_eq!(snap.embeds[0].title.as_deref(), Some("Orig embed"));
         assert_eq!(message.message_reference.as_ref().unwrap().kind, Some(1));
+    }
+
+    #[test]
+    fn component_embed_parses() {
+        let embed: Embed = serde_json::from_value(serde_json::json!({
+            "type": "components", "color": 3447003,
+            "components": [
+                {"type": 17, "accent_color": 3447003, "components": [
+                    {"type": 10, "content": "A link preview"},
+                    {"type": 9, "components": [{"type": 10, "content": "Section text"}],
+                     "accessory": {"type": 2, "style": 5, "label": "Open", "url": "https://example.com"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(embed.kind.as_deref(), Some("components"));
+        assert_eq!(embed.components.len(), 1);
+        assert_eq!(embed.components[0].raw_type, 17);
+        assert_eq!(embed.components[0].components.len(), 2);
+        let section = &embed.components[0].components[1];
+        assert_eq!(section.accessory.as_ref().unwrap().url.as_deref(), Some("https://example.com"));
     }
 
     #[test]

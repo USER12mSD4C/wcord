@@ -357,6 +357,10 @@ struct EmbedPlan {
     footer: Option<String>,
     color: Option<Color>,
     url: Option<String>,
+    /// Component-embed blocks (empty for classic embeds).
+    blocks: Vec<BlockPlan>,
+    /// Sum of block heights (+4 gaps) at card inner width.
+    blocks_h: f32,
 }
 
 /// One button or select bar from a message's components.
@@ -509,6 +513,22 @@ fn collect_v2_texts(message: &Message) -> Vec<String> {
         }
         if let Some(accessory) = &row.accessory {
             from_component(accessory, &mut out);
+        }
+    }
+    // Component embeds carry text displays too.
+    for embed in &message.embeds {
+        for row in &embed.components {
+            if row.raw_type == 10 {
+                if let Some(content) = &row.content {
+                    out.push(content.clone());
+                }
+            }
+            for component in &row.components {
+                from_component(component, &mut out);
+            }
+            if let Some(accessory) = &row.accessory {
+                from_component(accessory, &mut out);
+            }
         }
     }
     out
@@ -1059,6 +1079,7 @@ impl WcordApp {
                 });
             }
         }
+        let mut next_collapsible = 0u32;
         let mut embeds: Vec<EmbedPlan> = message
             .embeds
             .iter()
@@ -1134,6 +1155,12 @@ impl WcordApp {
                 } else {
                     Some(footer_parts.join(" • "))
                 };
+                let blocks: Vec<BlockPlan> = embed
+                    .components
+                    .iter()
+                    .flat_map(|row| self.blocks_from_row(message, row, text_w, &mut next_collapsible))
+                    .collect();
+                let blocks_h: f32 = blocks.iter().map(|b| block_height(b, text_w) + 4.0).sum();
                 EmbedPlan {
                     title,
                     author,
@@ -1145,6 +1172,8 @@ impl WcordApp {
                     footer,
                     color: embed.color.filter(|c| *c != 0).map(role_color),
                     url: embed.url.clone(),
+                    blocks,
+                    blocks_h,
                 }
             })
             .collect();
@@ -1238,7 +1267,6 @@ impl WcordApp {
 
         // Bot-message components: legacy action rows and Components V2
         // layout alike, flattened into draw blocks in payload order.
-        let mut next_collapsible = 0u32;
         let blocks: Vec<BlockPlan> = message
             .components
             .iter()
@@ -5999,7 +6027,7 @@ impl WcordApp {
                     cy += image.slot_h;
                 }
                 for embed in &snap.embeds {
-                    self.draw_embed_card(paint, channel_id, plan.id, inner_x, cy, inner_w, embed, area);
+                    self.draw_embed_card(paint, channel_id, &plan, inner_x, cy, inner_w, embed, area, &mut spoiler_ord);
                     cy += embed_card_height(embed) + 4.0;
                 }
                 for block in &snap.blocks {
@@ -6055,7 +6083,7 @@ impl WcordApp {
                 line_y += slot_h;
             }
             for embed in &plan.embeds {
-                self.draw_embed_card(paint, channel_id, plan.id, text_x, line_y, width, embed, area);
+                self.draw_embed_card(paint, channel_id, &plan, text_x, line_y, width, embed, area, &mut spoiler_ord);
                 line_y += embed_card_height(embed) + 4.0;
             }
             if let Some(poll) = &plan.poll {
@@ -6477,12 +6505,26 @@ impl WcordApp {
 
     /// Draw one embed card at (`x`, `y`); consumed height is
     /// `embed_card_height(embed)` (callers add their own gap).
-    fn draw_embed_card(&mut self, paint: &mut Paint, channel_id: Snowflake, message_id: Snowflake, x: f32, y: f32, width: f32, embed: &EmbedPlan, area: Rect) {
+    fn draw_embed_card(&mut self, paint: &mut Paint, channel_id: Snowflake, plan: &MsgPlan, x: f32, y: f32, width: f32, embed: &EmbedPlan, area: Rect, spoiler_ord: &mut u32) {
         let card = Rect::new(x, y, width.min(420.0), embed_card_height(embed));
         if y >= area.y && card.bottom() <= area.bottom() {
             paint.rounded(card, 5.0, with_alpha(self.theme.background_secondary, 0.92));
             let bar_color = embed.color.unwrap_or(self.theme.accent);
             paint.rounded(Rect::new(card.x + 1.0, card.y + 4.0, 3.0, (card.h - 8.0).max(0.0)), 1.5, bar_color);
+            if !embed.blocks.is_empty() {
+                // Component embed: the card body is the container's
+                // blocks (drawn by the shared block renderer).
+                let bw = card.w - 28.0;
+                let mut by = card.y + 8.0;
+                for block in &embed.blocks {
+                    self.draw_block(paint, channel_id, plan, block, card.x + 14.0, by, bw, area, spoiler_ord);
+                    by += block_height(block, bw) + 4.0;
+                }
+                if let Some(footer) = &embed.footer {
+                    paint.text_top(card.x + 14.0, by + 2.0, footer, 10.0, self.theme.text_muted, false);
+                }
+                return;
+            }
             let text_x0 = card.x + 14.0;
             let mut text_w = card.w - 28.0;
             if embed.thumbnail.is_some() {
@@ -6547,7 +6589,7 @@ impl WcordApp {
                             img.height as f32 * scale,
                         );
                         paint.image(image.id, draw, img.width, img.height, img.rgba.clone(), [1.0; 4], 6.0);
-                        self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw, channel_id, message_id));
+                        self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw, channel_id, plan.id));
                     }
                     None => {
                         self.media.request(image.id, image.url.clone(), 384);
@@ -8260,6 +8302,9 @@ fn embed_field_height(field: &EmbedFieldPlan) -> f32 {
 }
 
 fn embed_card_height(embed: &EmbedPlan) -> f32 {
+    if !embed.blocks.is_empty() {
+        return 12.0 + embed.blocks_h + if embed.footer.is_some() { 14.0 } else { 0.0 };
+    }
     let mut h = 12.0
         + if embed.author.is_some() { 16.0 } else { 0.0 }
         + if embed.title.is_empty() { 0.0 } else { 18.0 }

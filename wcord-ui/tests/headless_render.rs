@@ -1888,3 +1888,40 @@ fn forwarded_message_snapshot_card_draws_original() {
         "snapshot interactive components stay unclickable (server-disabled)"
     );
 }
+
+#[test]
+fn component_embed_draws_its_container_blocks() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "32", "channel_id": "11", "content": "check this link",
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-13T12:00:00+00:00",
+        "embeds": [
+            {"type": "components", "color": 3447003,
+             "components": [
+                {"type": 17, "accent_color": 3447003, "components": [
+                    {"type": 10, "content": "A link preview headline"},
+                    {"type": 9, "components": [{"type": 10, "content": "Section body text"}],
+                     "accessory": {"type": 2, "style": 5, "label": "Open", "url": "https://example.com/story"}},
+                    {"type": 14, "divider": true, "spacing": 1},
+                    {"type": 10, "content": "Preview footer line"}
+                ]}
+             ]}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    for needle in ["check this link", "A link preview headline", "Section body text", "Open", "Preview footer line"] {
+        assert!(text.contains(needle), "component embed should draw {needle:?}\n{text}");
+    }
+    assert!(
+        app.hit.component_buttons.iter().any(|b| b.url.as_deref() == Some("https://example.com/story")),
+        "section accessory link button inside the embed is clickable"
+    );
+}
