@@ -29,6 +29,7 @@ use crate::video_rx::{VideoCodec, VideoReceiver};
 use crate::pipewire::{Pipewire, StreamDirection, VideoFormat};
 use crate::video_tx::{v4l2_input, x11_input, H264Encoder};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use davey::{Codec, DaveSession, MediaType, ProposalsOperationType};
 
 /// The MLS session is used by the voice loop (handshake, receive) and the
@@ -1173,6 +1174,10 @@ impl PreviewDecoder {
             .spawn()
             .ok()?;
         let stdin = child.stdin.take()?;
+        // Non-blocking: if the preview ffmpeg wedges, writes fail (and
+        // the caller drops the preview) instead of stalling the share
+        // thread on a full pipe.
+        crate::video_tx::set_nonblocking(stdin.as_raw_fd());
         let mut stdout = child.stdout.take()?;
         std::thread::Builder::new()
             .name("wcord-preview".into())
@@ -1258,7 +1263,10 @@ impl VideoSender {
                 let mut timestamp: u32 = 0;
                 let mut counter: u32 = 0;
                 while !stopped.load(Ordering::Relaxed) {
-                    let Some(nal) = encoder.next_nal() else { break };
+                    // Poll the stop flag while reading: a wedged ffmpeg
+                    // must not pin this thread (dropping the encoder,
+                    // which kills ffmpeg, is what unsticks everything).
+                    let Some(nal) = encoder.next_nal_until(&|| stopped.load(Ordering::Relaxed)) else { break };
                     if let Some(decoder) = preview.as_mut() {
                         let _ = decoder.write_all(&[0, 0, 0, 1]);
                         if decoder.write_all(&nal).is_err() {

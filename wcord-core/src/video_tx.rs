@@ -6,7 +6,27 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdout, Command, Stdio};
+
+/// Put a pipe fd into non-blocking mode. Used so a wedged ffmpeg cannot
+/// pin the thread reading/writing its pipes forever: readers poll a stop
+/// flag, and writers (the loopback preview) fail instead of stalling the
+/// share thread when the child stops consuming.
+pub(crate) fn set_nonblocking(fd: std::os::fd::RawFd) {
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    }
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_NONBLOCK: i32 = 0o4000;
+    unsafe {
+        let flags = fcntl(fd, F_GETFL, 0);
+        if flags >= 0 {
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
 
 /// The 3-byte Annex-B start code `00 00 01` (a 4-byte code is the same with
 /// one extra leading zero).
@@ -157,22 +177,44 @@ impl H264Encoder {
                 .ok();
         }
         let stdout = child.stdout.take().ok_or("ffmpeg: no stdout")?;
+        // Non-blocking so next_nal_until can observe a stop request while
+        // ffmpeg is wedged producing nothing (a plain blocking read would
+        // pin the share thread - and leak the encoder child - forever).
+        set_nonblocking(stdout.as_raw_fd());
         Ok(Self { child, stdout, splitter: AnnexBSplitter::default(), pending: VecDeque::new() })
     }
 
     /// The next complete NAL unit, blocking until the encoder produces one.
     pub fn next_nal(&mut self) -> Option<Vec<u8>> {
+        self.next_nal_until(&|| false)
+    }
+
+    /// Like [`Self::next_nal`], but returns `None` promptly when `stop`
+    /// fires, even if ffmpeg is wedged and producing nothing. The caller
+    /// drops the encoder afterwards, whose `Drop` kills the child - with
+    /// a blocking read that drop could never be reached.
+    pub fn next_nal_until(&mut self, stop: &dyn Fn() -> bool) -> Option<Vec<u8>> {
         loop {
             if let Some(unit) = self.pending.pop_front() {
                 return Some(unit);
             }
+            if stop() {
+                return None;
+            }
             let mut chunk = [0u8; 8192];
             match self.stdout.read(&mut chunk) {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
                     self.pending.extend(self.splitter.flush());
                     return self.pending.pop_front();
                 }
                 Ok(len) => self.pending.extend(self.splitter.push(&chunk[..len])),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => {
+                    self.pending.extend(self.splitter.flush());
+                    return self.pending.pop_front();
+                }
             }
         }
     }
@@ -297,6 +339,31 @@ mod tests {
             }
         }
         assert!(nals > 0, "no NALs from x11 capture on {display}");
+    }
+
+    /// A wedged encoder (ffmpeg alive but producing nothing because no
+    /// frames are being fed) must not pin the reader: once the stop flag
+    /// fires, next_nal_until returns None promptly. With a blocking read
+    /// this test would hang forever.
+    #[test]
+    fn next_nal_until_returns_when_stopped_without_input() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let (mut encoder, _stdin) = H264Encoder::spawn_raw(320, 240, 15).expect("encoder");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flipper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            })
+        };
+        let started = std::time::Instant::now();
+        let unit = encoder.next_nal_until(&|| stop.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(unit.is_none(), "stopped without input must yield no NAL");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "returned promptly: {:?}", started.elapsed());
+        flipper.join().expect("flipper thread");
     }
 
     /// Needs the ffmpeg binary with libx264; generates a test pattern so no
