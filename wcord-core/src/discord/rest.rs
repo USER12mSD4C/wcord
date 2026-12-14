@@ -45,7 +45,7 @@ pub enum RestRequest {
     RemoveReaction { channel_id: Snowflake, message_id: Snowflake, emoji: String },
     CreateThreadFromMessage { channel_id: Snowflake, message_id: Snowflake, name: String },
     /// Create a forum post (a thread whose starter message is `content`).
-    CreateForumPost { channel_id: Snowflake, name: String, content: String },
+    CreateForumPost { channel_id: Snowflake, name: String, content: String, tags: Vec<Snowflake> },
     JoinThread { thread_id: Snowflake },
     /// Search (or trend, with an empty query) using Discord's GIF proxy.
     SearchGifs { query: String },
@@ -566,12 +566,16 @@ impl RestRequest {
             RestRequest::CreateThreadFromMessage { name, .. } => {
                 RequestBody::Json(json!({ "name": name, "auto_archive_duration": 1440 }))
             }
-            RestRequest::CreateForumPost { name, content, .. } => {
-                RequestBody::Json(json!({
+            RestRequest::CreateForumPost { name, content, tags, .. } => {
+                let mut body = json!({
                     "name": name,
                     "message": { "content": content },
                     "auto_archive_duration": 1440,
-                }))
+                });
+                if !tags.is_empty() {
+                    body["applied_tags"] = json!(tags.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+                }
+                RequestBody::Json(body)
             }
             RestRequest::GuildEdit { name, .. } => RequestBody::Json(json!({ "name": name })),
             RestRequest::CreateGuildChannel { name, kind, .. } => {
@@ -2130,6 +2134,7 @@ mod tests {
             channel_id: 7,
             name: "How do I X?".into(),
             content: "details inside".into(),
+            tags: vec![],
         };
         assert_eq!(post.method(), "POST");
         assert_eq!(post.path("https://x/api"), "https://x/api/channels/7/threads");
@@ -2137,6 +2142,19 @@ mod tests {
             RequestBody::Json(body) => {
                 assert_eq!(body["name"], "How do I X?");
                 assert_eq!(body["message"]["content"], "details inside");
+                assert!(body.get("applied_tags").is_none(), "no tags -> no applied_tags field");
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        let tagged = RestRequest::CreateForumPost {
+            channel_id: 7,
+            name: "T".into(),
+            content: "c".into(),
+            tags: vec![42, 43],
+        };
+        match tagged.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["applied_tags"], json!(["42", "43"]));
             }
             _ => panic!("expected a JSON body"),
         }

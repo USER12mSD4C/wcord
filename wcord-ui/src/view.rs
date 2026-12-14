@@ -5310,7 +5310,8 @@ impl WcordApp {
             self.hit.forum_create_button = btn;
         }
 
-        let compose_h = 124.0;
+        let forum_tags = if self.forum_create { self.forum_visible_tags(forum_id) } else { Vec::new() };
+        let compose_h = if self.forum_create && !forum_tags.is_empty() { 124.0 + 40.0 } else { 124.0 };
         let list_bottom = if self.forum_create { panel.bottom() - compose_h } else { panel.bottom() - 8.0 };
         let mut y = panel.y + 48.0;
         if posts.is_empty() && !self.forum_create {
@@ -5362,6 +5363,39 @@ impl WcordApp {
 
         if self.forum_create {
             let title_field = Rect::new(panel.x + 16.0, panel.bottom() - compose_h, panel.w - 32.0, 38.0);
+            if !forum_tags.is_empty() {
+                let cy = title_field.y - 40.0;
+                let mut cx = panel.x + 16.0;
+                for tag in &forum_tags {
+                    let mut chip_w = text_width(&tag.name, 12.0, true) + 20.0;
+                    if tag.emoji_id.is_some() || tag.emoji_name.is_some() {
+                        chip_w += 18.0;
+                    }
+                    if cx + chip_w > panel.right() - 16.0 {
+                        break;
+                    }
+                    let rect = Rect::new(cx, cy, chip_w, 28.0);
+                    let selected = self.forum_tags.contains(&tag.id);
+                    paint.rounded(rect, 14.0, if selected { with_alpha(self.theme.accent, 0.35) } else { self.theme.background_secondary });
+                    paint.bordered(rect, 14.0, [0.0; 4], 1.0, if selected { self.theme.accent } else { with_alpha(self.theme.border, 0.9) });
+                    let mut lx = rect.x + 10.0;
+                    if let Some(emoji_id) = tag.emoji_id {
+                        let url = crate::media::custom_emoji_url(emoji_id, false);
+                        let id = crate::media::url_id(&url);
+                        self.media.request(id, url, 36);
+                        if let Some(image) = self.media.get(id) {
+                            paint.image(id, Rect::new(lx, rect.y + 6.0, 16.0, 16.0), image.width, image.height, image.rgba.clone(), [1.0; 4], 0.0);
+                        }
+                        lx += 18.0;
+                    } else if let Some(emoji_name) = &tag.emoji_name {
+                        paint.text_top(lx, rect.y + 7.0, emoji_name, 12.0, self.theme.text_normal, false);
+                        lx += text_width(emoji_name, 12.0, false) + 4.0;
+                    }
+                    paint.text_clipped(lx, rect.y + 8.0, &tag.name, 12.0, if selected { self.theme.text_bright } else { self.theme.text_muted }, true, rect.right() - lx - 8.0);
+                    self.hit.forum_tag_chips.push((tag.id, rect));
+                    cx += chip_w + 8.0;
+                }
+            }
             paint.rounded(
                 title_field,
                 8.0,

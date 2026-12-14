@@ -2543,8 +2543,13 @@ impl WcordApp {
             if self.forum_create {
                 self.forum_title_focus = true;
                 self.composer_focused = false;
+                self.forum_tags.clear();
             }
             self.dirty = true;
+            return;
+        }
+        if let Some((tag_id, _)) = self.hit.forum_tag_chips.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            self.toggle_forum_tag(tag_id);
             return;
         }
         if self.hit.forum_title_field.w > 0.0 && self.hit.forum_title_field.contains(position) {
@@ -2555,6 +2560,7 @@ impl WcordApp {
         if let Some((post_id, _)) = self.hit.forum_post_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
             self.forum_create = false;
             self.forum_title_focus = false;
+            self.forum_tags.clear();
             self.select_channel(post_id);
             return;
         }
@@ -4685,6 +4691,75 @@ mod tests {
         assert!(
             app.pending.values().any(|p| matches!(p, Pending::CreateForumPost { channel_id: 20 })),
             "a forum post request is pending"
+        );
+    }
+
+    #[test]
+    fn forum_tags_filter_toggle_and_apply_on_post() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10",
+            "name": "Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+                {"id": "20", "type": 15, "name": "help-forum", "guild_id": "10", "position": 1,
+                 "available_tags": [
+                     {"id": "101", "name": "Question"},
+                     {"id": "102", "name": "Announcement", "moderated": true},
+                     {"id": "103", "name": "Archived", "available": false}
+                 ]}
+            ],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.active_guild = Some(10);
+        app.select_channel(20);
+
+        // Open compose mode; only the plain available tag is offered
+        // (moderated needs MANAGE_THREADS, archived is unavailable).
+        app.draw(&mut canvas);
+        let btn = app.hit.forum_create_button;
+        app.on_click(glam::Vec2::new(btn.x + btn.w / 2.0, btn.y + btn.h / 2.0));
+        assert!(app.forum_create);
+        assert_eq!(app.forum_visible_tags(20).len(), 1);
+        assert_eq!(app.forum_visible_tags(20)[0].name, "Question");
+
+        app.draw(&mut canvas);
+        let text: String = canvas
+            .texts
+            .iter()
+            .flat_map(|c| c.spans.iter().map(|s| s.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Question"), "tag chip drawn:\n{text}");
+        assert!(!text.contains("Announcement"), "moderated tag hidden without MANAGE_THREADS");
+        let chip_ids: Vec<u64> = app.hit.forum_tag_chips.iter().map(|(id, _)| *id).collect();
+        assert_eq!(chip_ids, vec![101]);
+
+        // Click toggles the selection; clicking again clears it.
+        let chip = app.hit.forum_tag_chips[0].1;
+        app.on_click(glam::Vec2::new(chip.x + 5.0, chip.y + 5.0));
+        assert_eq!(app.forum_tags, vec![101]);
+        app.on_click(glam::Vec2::new(chip.x + 5.0, chip.y + 5.0));
+        assert!(app.forum_tags.is_empty());
+        app.on_click(glam::Vec2::new(chip.x + 5.0, chip.y + 5.0));
+        assert_eq!(app.forum_tags, vec![101]);
+
+        // Sending consumes the selection into the post request.
+        app.forum_title.set("Tagged question");
+        app.composer.set("body text");
+        app.send_composer();
+        assert!(app.forum_tags.is_empty(), "tags are taken by the send");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::CreateForumPost { channel_id: 20 })),
+            "tagged forum post request pending"
         );
     }
 

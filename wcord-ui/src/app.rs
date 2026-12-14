@@ -924,6 +924,8 @@ pub struct Hitboxes {
     /// Forum view controls.
     pub forum_create_button: Rect,
     pub forum_title_field: Rect,
+    /// Forum tag chips in the create-post compose area: (tag id, rect).
+    pub forum_tag_chips: Vec<(Snowflake, Rect)>,
     pub forum_post_rows: Vec<(Snowflake, Rect)>,
     pub messages_area: Rect,
     pub members_area: Rect,
@@ -1014,6 +1016,8 @@ pub struct WcordApp {
     pub forum_create: bool,
     pub forum_title_focus: bool,
     pub forum_title: TextInput,
+    /// Tags picked for the forum post being composed.
+    pub forum_tags: Vec<Snowflake>,
     pub attachments: Vec<std::path::PathBuf>,
     pub drag_hover: bool,
     pub viewer: Option<ViewerImage>,
@@ -1326,6 +1330,7 @@ impl WcordApp {
             forum_create: false,
             forum_title_focus: false,
             forum_title: TextInput::default(),
+            forum_tags: Vec::new(),
             attachments: Vec::new(),
             drag_hover: false,
             viewer: None,
@@ -2895,6 +2900,7 @@ impl WcordApp {
         if self.state.channel(channel_id).map(|c| c.kind) != Some(wcord_core::discord::model::CHANNEL_FORUM) {
             self.forum_create = false;
             self.forum_title_focus = false;
+            self.forum_tags.clear();
         }
         self.reply_to = None;
         self.editing = None;
@@ -3304,6 +3310,7 @@ impl WcordApp {
         if self.poll_compose {
             self.forum_create = false;
             self.forum_title_focus = false;
+            self.forum_tags.clear();
             self.poll_focus = 1;
             self.composer_focused = false;
         } else {
@@ -3392,9 +3399,10 @@ impl WcordApp {
                 self.toast_text("add a title and a message for the post");
                 return;
             }
+            let tags = std::mem::take(&mut self.forum_tags);
             self.request(
                 Pending::CreateForumPost { channel_id },
-                RestRequest::CreateForumPost { channel_id, name, content },
+                RestRequest::CreateForumPost { channel_id, name, content, tags },
             );
             self.composer.clear();
             self.clear_persisted_draft(channel_id);
@@ -7161,6 +7169,54 @@ impl WcordApp {
             (role.id == guild_id || member.roles.contains(&role.id))
                 && role.permissions & 0x18 != 0
         })
+    }
+
+    /// Whether our member holds MANAGE_THREADS (or ADMINISTRATOR, or
+    /// owns the guild) — the gate for applying moderated forum tags.
+    pub fn can_manage_threads(&self, guild_id: Snowflake) -> bool {
+        let Some(me) = self.state.me.as_ref().map(|me| me.id) else { return false };
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return false };
+        if guild.owner_id == Some(me) {
+            return true;
+        }
+        let Some(member) = guild
+            .members
+            .iter()
+            .find(|member| member.user.as_ref().map(|u| u.id) == Some(me))
+        else {
+            return false;
+        };
+        // ADMINISTRATOR (1<<3) or MANAGE_THREADS (1<<11); @everyone implicit.
+        guild.roles.iter().any(|role| {
+            (role.id == guild_id || member.roles.contains(&role.id))
+                && role.permissions & 0x808 != 0
+        })
+    }
+
+    /// Forum tags the user may pick for a post in this channel:
+    /// unavailable (archived) tags are hidden, moderated ones too
+    /// unless the member may manage threads.
+    pub fn forum_visible_tags(&self, channel_id: Snowflake) -> Vec<wcord_core::discord::model::ForumTag> {
+        let Some(channel) = self.state.channel(channel_id).cloned() else { return Vec::new() };
+        let can_moderate = channel
+            .guild_id
+            .map(|guild_id| self.can_manage_threads(guild_id))
+            .unwrap_or(false);
+        channel
+            .available_tags
+            .into_iter()
+            .filter(|tag| tag.available != Some(false) && (can_moderate || !tag.moderated))
+            .collect()
+    }
+
+    /// Toggle one tag in the forum post being composed.
+    pub fn toggle_forum_tag(&mut self, tag_id: Snowflake) {
+        if let Some(position) = self.forum_tags.iter().position(|t| *t == tag_id) {
+            self.forum_tags.remove(position);
+        } else {
+            self.forum_tags.push(tag_id);
+        }
+        self.dirty = true;
     }
 
     /// Finish a channel drag: reorder within the guild's channel list and

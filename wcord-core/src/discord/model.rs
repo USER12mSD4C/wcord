@@ -350,6 +350,29 @@ pub struct Channel {
     pub icon: Option<String>,
     #[serde(default)]
     pub permission_overwrites: Vec<PermissionOverwrite>,
+    /// Forum channels (15) only: tags applicable to posts.
+    #[serde(default)]
+    pub available_tags: Vec<ForumTag>,
+}
+
+/// A tag that can be applied to a forum post.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ForumTag {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    /// Moderated tags can only be applied by members with
+    /// MANAGE_THREADS (or ADMINISTRATOR / the guild owner).
+    #[serde(default)]
+    pub moderated: bool,
+    #[serde(default, with = "snowflake::option")]
+    pub emoji_id: Option<Snowflake>,
+    #[serde(default)]
+    pub emoji_name: Option<String>,
+    /// False when the tag can no longer be applied (archived).
+    #[serde(default)]
+    pub available: Option<bool>,
 }
 
 pub const CHANNEL_TEXT: u8 = 0;
