@@ -7951,6 +7951,12 @@ impl WcordApp {
             .unwrap_or(false)
     }
 
+    /// Whether a user is currently broadcasting a stream (go-live or
+    /// screenshare) anywhere we know about.
+    pub fn is_streaming(&self, user_id: Snowflake) -> bool {
+        self.streams.values().any(|stream| stream.owner_id() == Some(user_id))
+    }
+
     pub fn voice_participants(&self, channel_id: Snowflake) -> Vec<(Snowflake, String, String, bool, bool)> {
         let mut out: Vec<(Snowflake, String, String, bool, bool)> = Vec::new();
         let mut add = |user_id: Snowflake, mute: bool, deaf: bool| {

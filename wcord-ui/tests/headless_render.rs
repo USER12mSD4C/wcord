@@ -1940,6 +1940,32 @@ fn forwarded_message_snapshot_card_draws_original() {
 }
 
 #[test]
+fn member_list_marks_streaming_users_live() {
+    use wcord_core::discord::model::Stream;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    assert!(!app.is_streaming(1));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let before = all_text(&canvas);
+    assert!(!before.contains("LIVE"), "no live chip before anyone streams:\n{before}");
+
+    app.streams.insert(
+        "guild:10:11:1".to_string(),
+        Stream { stream_key: "guild:10:11:1".into(), ..Default::default() },
+    );
+    assert!(app.is_streaming(1));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("LIVE"), "streaming member gets a LIVE chip:\n{text}");
+}
+
+#[test]
 fn component_embed_draws_its_container_blocks() {
     let mut app = test_app();
     app.screen = Screen::Main;

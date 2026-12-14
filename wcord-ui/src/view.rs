@@ -7398,6 +7398,15 @@ impl WcordApp {
             paint.circle(Vec2::new(rect.x + 22.0, rect.y + 22.0), 4.5, dot_color(&self.theme, &row.status));
             paint.text_in(Rect::new(rect.x + 32.0, rect.y, rect.w - 40.0, rect.h), &row.name, 13.0, color, false, rect.w - 40.0);
             let mut chip_x = rect.x + 32.0 + text_width(&row.name, 13.0, false) + 6.0;
+            if self.is_streaming(row.user_id) {
+                let chip_w = text_width("LIVE", 9.0, true) + 8.0;
+                let chip = Rect::new(chip_x, rect.y + 8.0, chip_w, 14.0);
+                if chip.right() < rect.right() - 4.0 {
+                    paint.rounded(chip, 3.0, self.theme.danger);
+                    paint.centered_text(chip.x + chip.w / 2.0, chip.y + 11.0, "LIVE", 9.0, [1.0; 4], true);
+                }
+                chip_x += chip_w + 4.0;
+            }
             if row.bot {
                 let chip_w = text_width("BOT", 9.0, true) + 8.0;
                 let chip = Rect::new(chip_x, rect.y + 8.0, chip_w, 14.0);
