@@ -9,7 +9,7 @@ use crate::widgets::{
     icon_baseline, text_width, truncate_width, with_alpha, wrap_text, lighten,
 };
 use glam::{Vec2, Vec4};
-use wcord_core::discord::model::{GifResult, Message, MessageComponent, MessageComponentRow, Reaction, Snowflake, UnfurledMedia};
+use wcord_core::discord::model::{GifResult, Message, MessageComponent, MessageComponentRow, Reaction, Snowflake, SnapshotMessage, UnfurledMedia};
 use wcord_core::state::Connection;
 use yhandi_engine::ui::{FontType, UiCanvas, UiPrimitive, UiTextCommand, UiTextSpan};
 
@@ -468,6 +468,19 @@ fn block_height(block: &BlockPlan, width: f32) -> f32 {
     }
 }
 
+/// A synthetic full message for a snapshot, borrowing the outer
+/// message's identity/channel/author purely as layout context (the
+/// snapshot card never renders a header).
+fn snapshot_synthetic(outer: &Message, snap: &SnapshotMessage) -> Message {
+    let mut value = serde_json::to_value(snap).unwrap_or_default();
+    if let Some(map) = value.as_object_mut() {
+        map.insert("id".into(), serde_json::json!(outer.id.to_string()));
+        map.insert("channel_id".into(), serde_json::json!(outer.channel_id.to_string()));
+        map.insert("author".into(), serde_json::to_value(&outer.author).unwrap_or_default());
+    }
+    serde_json::from_value(value).unwrap_or_default()
+}
+
 /// All Components V2 text-display strings in a message, for mention
 /// token collection (their mentions color like regular content).
 fn collect_v2_texts(message: &Message) -> Vec<String> {
@@ -525,6 +538,19 @@ fn image_slot_h(width: Option<u32>, height: Option<u32>) -> f32 {
     }
 }
 
+/// A forwarded-message snapshot card: the original message's
+/// renderable parts (no author), laid out like a nested message.
+#[derive(Clone)]
+struct SnapshotPlan {
+    time: String,
+    lines: Vec<String>,
+    attachments: Vec<AttachmentPlan>,
+    images: Vec<ImagePlan>,
+    embeds: Vec<EmbedPlan>,
+    blocks: Vec<BlockPlan>,
+    height: f32,
+}
+
 #[derive(Clone)]
 pub struct MsgPlan {
     id: Snowflake,
@@ -551,6 +577,8 @@ pub struct MsgPlan {
     /// Bot-message component blocks (action rows and Components V2
     /// layout, in payload order).
     blocks: Vec<BlockPlan>,
+    /// Forwarded-message snapshot cards.
+    snapshots: Vec<SnapshotPlan>,
     application_id: Snowflake,
     flags: u64,
     embeds: Vec<EmbedPlan>,
@@ -1218,6 +1246,33 @@ impl WcordApp {
             .flat_map(|row| self.blocks_from_row(message, row, width, &mut next_collapsible))
             .collect();
         let v2_texts = collect_v2_texts(message);
+        // Forwarded-message snapshots: layout each as a nested message
+        // plan at card width, keeping only its renderable parts.
+        let snapshots: Vec<SnapshotPlan> = message
+            .message_snapshots
+            .iter()
+            .map(|snap| {
+                let inner_w = (width.min(420.0) - 28.0).max(60.0);
+                let synthetic = snapshot_synthetic(message, &snap.message);
+                let sub = self.plan_message(&synthetic, None, inner_w);
+                let height = 30.0
+                    + sub.content.len() as f32 * MSG_LINE_H
+                    + sub.attachments.len() as f32 * 17.0
+                    + sub.images.iter().map(|i| i.slot_h).sum::<f32>()
+                    + sub.embeds.iter().map(|e| embed_card_height(e) + 4.0).sum::<f32>()
+                    + sub.blocks.iter().map(|b| block_height(b, inner_w) + 4.0).sum::<f32>()
+                    + 8.0;
+                SnapshotPlan {
+                    time: message_time(&snap.message.timestamp),
+                    lines: sub.content,
+                    attachments: sub.attachments,
+                    images: sub.images,
+                    embeds: sub.embeds,
+                    blocks: sub.blocks,
+                    height,
+                }
+            })
+            .collect();
 
         let mentioned = message
             .mentions
@@ -1255,6 +1310,7 @@ impl WcordApp {
         height += images.iter().map(|image| image.slot_h).sum::<f32>();
         height += reaction_rows.len() as f32 * 24.0;
         height += blocks.iter().map(|b| block_height(b, width) + 4.0).sum::<f32>();
+        height += snapshots.iter().map(|s| s.height + 6.0).sum::<f32>();
         for embed in &embeds {
             height += embed_card_height(embed);
         }
@@ -1336,6 +1392,7 @@ impl WcordApp {
             images,
             reaction_rows,
             blocks,
+            snapshots,
             application_id: message.application_id.unwrap_or(message.author.id),
             flags: message.flags,
             embeds,
@@ -5906,6 +5963,51 @@ impl WcordApp {
                     paint.text_top(ex, ey, "(edited)", 10.0, self.theme.text_muted, false);
                 }
             }
+            // Forwarded-message snapshot cards, between the forwarder's
+            // own text and its attachments.
+            let mut spoiler_ord = 0u32;
+            for snap in &plan.snapshots {
+                let card = Rect::new(text_x, line_y, width.min(420.0), snap.height);
+                if line_y + snap.height >= area.y && line_y <= area.bottom() {
+                    paint.rounded(card, 8.0, with_alpha(self.theme.background_secondary, 0.92));
+                    paint.bordered(card, 8.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                    paint.text_top(card.x + 14.0, card.y + 8.0, "Forwarded message", 11.0, self.theme.text_muted, true);
+                    let tw = text_width(&snap.time, 11.0, false);
+                    paint.text_top(card.right() - 14.0 - tw, card.y + 8.0, &snap.time, 11.0, self.theme.text_muted, false);
+                }
+                let inner_x = text_x + 14.0;
+                let inner_w = (width.min(420.0) - 28.0).max(60.0);
+                let mut cy = line_y + 30.0;
+                for line in &snap.lines {
+                    if cy >= area.y && cy + MSG_LINE_H <= area.bottom() {
+                        let line = line.clone();
+                        self.draw_content_line(paint, inner_x, cy + 13.0, &line, content_color, &plan, inner_w);
+                    }
+                    cy += MSG_LINE_H;
+                }
+                for attachment in &snap.attachments {
+                    if cy >= area.y && cy + 17.0 <= area.bottom() {
+                        paint.text_clipped(inner_x, cy + 12.0, &attachment.label, SMALL_FONT, self.theme.text_link, false, inner_w);
+                    }
+                    cy += 17.0;
+                }
+                for image in &snap.images {
+                    if cy >= area.y && cy + image.slot_h <= area.bottom() {
+                        let rect = Rect::new(inner_x, cy, inner_w.min(360.0), (image.slot_h - 4.0).max(40.0));
+                        self.draw_block_image(paint, channel_id, plan.id, image, rect);
+                    }
+                    cy += image.slot_h;
+                }
+                for embed in &snap.embeds {
+                    self.draw_embed_card(paint, channel_id, plan.id, inner_x, cy, inner_w, embed, area);
+                    cy += embed_card_height(embed) + 4.0;
+                }
+                for block in &snap.blocks {
+                    self.draw_block(paint, channel_id, &plan, block, inner_x, cy, inner_w, area, &mut spoiler_ord);
+                    cy += block_height(block, inner_w) + 4.0;
+                }
+                line_y += snap.height + 6.0;
+            }
             for attachment in &plan.attachments {
                 if line_y >= area.y && line_y + 17.0 <= area.bottom() {
                     let has_button = attachment.media != MediaKind::Other;
@@ -5953,89 +6055,8 @@ impl WcordApp {
                 line_y += slot_h;
             }
             for embed in &plan.embeds {
-                let card = Rect::new(text_x, line_y, width.min(420.0), embed_card_height(embed));
-                if line_y >= area.y && card.bottom() <= area.bottom() {
-                    paint.rounded(card, 5.0, with_alpha(self.theme.background_secondary, 0.92));
-                    let bar_color = embed.color.unwrap_or(self.theme.accent);
-                    paint.rounded(Rect::new(card.x + 1.0, card.y + 4.0, 3.0, (card.h - 8.0).max(0.0)), 1.5, bar_color);
-                    let text_x0 = card.x + 14.0;
-                    let mut text_w = card.w - 28.0;
-                    if embed.thumbnail.is_some() {
-                        text_w -= 92.0;
-                    }
-                    let mut y = card.y + 8.0;
-                    if let Some(thumb) = &embed.thumbnail {
-                        let trect = Rect::new(card.right() - 92.0, y, 80.0, 80.0);
-                        if !self.try_draw_avatar_image(paint, trect, Some(thumb.url.clone()), 6.0) {
-                            paint.rounded(trect, 6.0, self.theme.background_tertiary);
-                        }
-                    }
-                    if let Some(author) = &embed.author {
-                        paint.text_clipped(text_x0, y + 3.0, author, 12.0, self.theme.text_bright, true, text_w);
-                        y += 16.0;
-                    }
-                    if !embed.title.is_empty() {
-                        let title_color = if embed.url.is_some() { self.theme.text_link } else { self.theme.text_bright };
-                        paint.text_clipped(text_x0, y + 11.0, &embed.title, 13.0, title_color, false, text_w);
-                        if let Some(url) = &embed.url {
-                            let tw = text_width(&embed.title, 13.0, false).min(text_w);
-                            self.hit.link_buttons.push((url.clone(), Rect::new(text_x0, y, tw, 16.0)));
-                        }
-                        y += 18.0;
-                    }
-                    for line in &embed.lines {
-                        paint.text_clipped(text_x0, y + 11.0, line, 11.0, self.theme.text_muted, false, text_w);
-                        y += 15.0;
-                    }
-                    // Fields, two inline ones side by side like Discord.
-                    let full_w = card.w - 28.0;
-                    let mut i = 0;
-                    while i < embed.fields.len() {
-                        let field = &embed.fields[i];
-                        let draw_field = |paint: &mut Paint, fx: f32, fw: f32, field: &EmbedFieldPlan| {
-                            paint.text_clipped(fx, y + 11.0, &field.name, 12.0, self.theme.text_bright, true, fw);
-                            for (idx, vline) in field.lines.iter().enumerate() {
-                                paint.text_clipped(fx, y + 15.0 + idx as f32 * 14.0 + 11.0, vline, 12.0, self.theme.text_muted, false, fw);
-                            }
-                        };
-                        if field.inline && i + 1 < embed.fields.len() && embed.fields[i + 1].inline {
-                            let col_w = (full_w - 12.0) / 2.0;
-                            draw_field(paint, text_x0, col_w, field);
-                            draw_field(paint, text_x0 + col_w + 12.0, col_w, &embed.fields[i + 1]);
-                            y += embed_field_height(field).max(embed_field_height(&embed.fields[i + 1]));
-                            i += 2;
-                        } else {
-                            draw_field(paint, text_x0, full_w, field);
-                            y += embed_field_height(field);
-                            i += 1;
-                        }
-                    }
-                    if let Some(image) = &embed.image {
-                        let rect = Rect::new(card.x + 10.0, y + 4.0, card.w - 20.0, embed.image_h);
-                        match self.media.get(image.id) {
-                            Some(img) => {
-                                let scale = (rect.w / img.width.max(1) as f32).min(rect.h / img.height.max(1) as f32);
-                                let draw = Rect::new(
-                                    rect.x + (rect.w - img.width as f32 * scale) / 2.0,
-                                    rect.y + (rect.h - img.height as f32 * scale) / 2.0,
-                                    img.width as f32 * scale,
-                                    img.height as f32 * scale,
-                                );
-                                paint.image(image.id, draw, img.width, img.height, img.rgba.clone(), [1.0; 4], 6.0);
-                                self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw, channel_id, plan.id));
-                            }
-                            None => {
-                                self.media.request(image.id, image.url.clone(), 384);
-                                paint.rounded(rect, 6.0, self.theme.background_tertiary);
-                            }
-                        }
-                        y += embed.image_h + 8.0;
-                    }
-                    if let Some(footer) = &embed.footer {
-                        paint.text_clipped(text_x0, y + 11.0, footer, 10.0, self.theme.text_muted, false, full_w);
-                    }
-                }
-                line_y += card.h + 4.0;
+                self.draw_embed_card(paint, channel_id, plan.id, text_x, line_y, width, embed, area);
+                line_y += embed_card_height(embed) + 4.0;
             }
             if let Some(poll) = &plan.poll {
                 let card = Rect::new(text_x, line_y, width.min(420.0), poll_card_height(poll));
@@ -6152,7 +6173,6 @@ impl WcordApp {
                 }
                 line_y += 24.0;
             }
-            let mut spoiler_ord = 0u32;
             for block in &plan.blocks {
                 self.draw_block(paint, channel_id, &plan, block, text_x, line_y, width, area, &mut spoiler_ord);
                 line_y += block_height(block, width) + 4.0;
@@ -6451,6 +6471,93 @@ impl WcordApp {
                         cy += child_h;
                     }
                 }
+            }
+        }
+    }
+
+    /// Draw one embed card at (`x`, `y`); consumed height is
+    /// `embed_card_height(embed)` (callers add their own gap).
+    fn draw_embed_card(&mut self, paint: &mut Paint, channel_id: Snowflake, message_id: Snowflake, x: f32, y: f32, width: f32, embed: &EmbedPlan, area: Rect) {
+        let card = Rect::new(x, y, width.min(420.0), embed_card_height(embed));
+        if y >= area.y && card.bottom() <= area.bottom() {
+            paint.rounded(card, 5.0, with_alpha(self.theme.background_secondary, 0.92));
+            let bar_color = embed.color.unwrap_or(self.theme.accent);
+            paint.rounded(Rect::new(card.x + 1.0, card.y + 4.0, 3.0, (card.h - 8.0).max(0.0)), 1.5, bar_color);
+            let text_x0 = card.x + 14.0;
+            let mut text_w = card.w - 28.0;
+            if embed.thumbnail.is_some() {
+                text_w -= 92.0;
+            }
+            let mut y = card.y + 8.0;
+            if let Some(thumb) = &embed.thumbnail {
+                let trect = Rect::new(card.right() - 92.0, y, 80.0, 80.0);
+                if !self.try_draw_avatar_image(paint, trect, Some(thumb.url.clone()), 6.0) {
+                    paint.rounded(trect, 6.0, self.theme.background_tertiary);
+                }
+            }
+            if let Some(author) = &embed.author {
+                paint.text_clipped(text_x0, y + 3.0, author, 12.0, self.theme.text_bright, true, text_w);
+                y += 16.0;
+            }
+            if !embed.title.is_empty() {
+                let title_color = if embed.url.is_some() { self.theme.text_link } else { self.theme.text_bright };
+                paint.text_clipped(text_x0, y + 11.0, &embed.title, 13.0, title_color, false, text_w);
+                if let Some(url) = &embed.url {
+                    let tw = text_width(&embed.title, 13.0, false).min(text_w);
+                    self.hit.link_buttons.push((url.clone(), Rect::new(text_x0, y, tw, 16.0)));
+                }
+                y += 18.0;
+            }
+            for line in &embed.lines {
+                paint.text_clipped(text_x0, y + 11.0, line, 11.0, self.theme.text_muted, false, text_w);
+                y += 15.0;
+            }
+            // Fields, two inline ones side by side like Discord.
+            let full_w = card.w - 28.0;
+            let mut i = 0;
+            while i < embed.fields.len() {
+                let field = &embed.fields[i];
+                let draw_field = |paint: &mut Paint, fx: f32, fw: f32, field: &EmbedFieldPlan| {
+                    paint.text_clipped(fx, y + 11.0, &field.name, 12.0, self.theme.text_bright, true, fw);
+                    for (idx, vline) in field.lines.iter().enumerate() {
+                        paint.text_clipped(fx, y + 15.0 + idx as f32 * 14.0 + 11.0, vline, 12.0, self.theme.text_muted, false, fw);
+                    }
+                };
+                if field.inline && i + 1 < embed.fields.len() && embed.fields[i + 1].inline {
+                    let col_w = (full_w - 12.0) / 2.0;
+                    draw_field(paint, text_x0, col_w, field);
+                    draw_field(paint, text_x0 + col_w + 12.0, col_w, &embed.fields[i + 1]);
+                    y += embed_field_height(field).max(embed_field_height(&embed.fields[i + 1]));
+                    i += 2;
+                } else {
+                    draw_field(paint, text_x0, full_w, field);
+                    y += embed_field_height(field);
+                    i += 1;
+                }
+            }
+            if let Some(image) = &embed.image {
+                let rect = Rect::new(card.x + 10.0, y + 4.0, card.w - 20.0, embed.image_h);
+                match self.media.get(image.id) {
+                    Some(img) => {
+                        let scale = (rect.w / img.width.max(1) as f32).min(rect.h / img.height.max(1) as f32);
+                        let draw = Rect::new(
+                            rect.x + (rect.w - img.width as f32 * scale) / 2.0,
+                            rect.y + (rect.h - img.height as f32 * scale) / 2.0,
+                            img.width as f32 * scale,
+                            img.height as f32 * scale,
+                        );
+                        paint.image(image.id, draw, img.width, img.height, img.rgba.clone(), [1.0; 4], 6.0);
+                        self.hit.image_buttons.push((image.id, image.url.clone(), image.filename.clone(), draw, channel_id, message_id));
+                    }
+                    None => {
+                        self.media.request(image.id, image.url.clone(), 384);
+                        paint.rounded(rect, 6.0, self.theme.background_tertiary);
+                    }
+                }
+                y += embed.image_h + 8.0;
+            }
+            if let Some(footer) = &embed.footer {
+                paint.text_clipped(text_x0, y + 11.0, footer, 10.0, self.theme.text_muted, false, full_w);
             }
         }
     }

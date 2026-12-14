@@ -515,6 +515,10 @@ pub struct EmbedMedia {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MessageReference {
+    /// Reference kind: 0 = reply (coupled `referenced_message`),
+    /// 1 = forward (coupled `message_snapshots`).
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<u8>,
     #[serde(default, with = "snowflake::option")]
     pub message_id: Option<Snowflake>,
     #[serde(default, with = "snowflake::option")]
@@ -914,9 +918,48 @@ pub struct Message {
     /// Interactive components (buttons, select menus) bots attach.
     #[serde(default)]
     pub components: Vec<MessageComponentRow>,
+    /// Forwarded-message snapshots (message_reference type FORWARD):
+    /// immutable copies of the original message's renderable fields.
+    #[serde(default)]
+    pub message_snapshots: Vec<MessageSnapshot>,
     /// Local-only flag for optimistic messages that have not been confirmed.
     #[serde(skip)]
     pub pending: bool,
+}
+
+/// A forwarded-message snapshot wrapper.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MessageSnapshot {
+    #[serde(default)]
+    pub message: SnapshotMessage,
+}
+
+/// The minimal message subset carried by a snapshot (author excluded;
+/// interactive components arrive artificially disabled).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SnapshotMessage {
+    #[serde(rename = "type", default)]
+    pub raw_type: u8,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub mentions: Vec<User>,
+    #[serde(default, with = "snowflake::vec")]
+    pub mention_roles: Vec<Snowflake>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub embeds: Vec<Embed>,
+    #[serde(default)]
+    pub flags: u64,
+    #[serde(default)]
+    pub sticker_items: Vec<StickerItem>,
+    #[serde(default)]
+    pub components: Vec<MessageComponentRow>,
 }
 
 /// A top-level message component entry: an action row (type 1), a
@@ -1438,6 +1481,34 @@ mod tests {
         let row = &container.components[5];
         assert_eq!(row.raw_type, 1);
         assert_eq!(row.components[0].label.as_deref(), Some("Approve"));
+    }
+
+    #[test]
+    fn message_snapshot_parses() {
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "5", "channel_id": "2", "content": "my take",
+            "author": {"id": "7", "username": "me"},
+            "timestamp": "2026-12-13T12:00:00+00:00", "flags": 16384,
+            "message_reference": {"type": 1, "message_id": "99", "channel_id": "3", "guild_id": "4"},
+            "message_snapshots": [
+                {"message": {
+                    "type": 0, "content": "original words",
+                    "timestamp": "2026-12-12T10:00:00+00:00", "edited_timestamp": null,
+                    "mentions": [], "mention_roles": ["42"],
+                    "attachments": [{"id": "8", "filename": "a.txt", "size": 3, "url": "https://cdn.example/a.txt"}],
+                    "embeds": [{"title": "Orig embed"}],
+                    "flags": 0, "components": []
+                }}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(message.message_snapshots.len(), 1);
+        let snap = &message.message_snapshots[0].message;
+        assert_eq!(snap.content, "original words");
+        assert_eq!(snap.mention_roles, vec![42]);
+        assert_eq!(snap.attachments[0].filename, "a.txt");
+        assert_eq!(snap.embeds[0].title.as_deref(), Some("Orig embed"));
+        assert_eq!(message.message_reference.as_ref().unwrap().kind, Some(1));
     }
 
     #[test]

@@ -1847,3 +1847,44 @@ fn components_v2_message_draws_text_sections_and_buttons() {
         assert!(hit.rect.w >= 64.0 && hit.rect.h >= 32.0, "nodegenerate button hitbox: {hit:?}");
     }
 }
+
+#[test]
+fn forwarded_message_snapshot_card_draws_original() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let message: Message = serde_json::from_value(serde_json::json!({
+        "id": "31", "channel_id": "11", "content": "my take on this", "flags": 16384,
+        "author": {"id": "1", "username": "alice"},
+        "timestamp": "2026-12-13T12:00:00+00:00",
+        "message_reference": {"type": 1, "message_id": "99", "channel_id": "11", "guild_id": "10"},
+        "message_snapshots": [
+            {"message": {
+                "type": 0, "content": "original words from the source",
+                "timestamp": "2026-12-12T10:00:00+00:00", "edited_timestamp": null,
+                "mentions": [], "mention_roles": [],
+                "attachments": [{"id": "8", "filename": "notes.txt", "size": 3, "url": "https://cdn.example/notes.txt", "content_type": "text/plain"}],
+                "embeds": [{"title": "Orig embed", "description": "from the source server"}],
+                "flags": 0,
+                "components": [
+                    {"type": 1, "components": [
+                        {"type": 2, "style": 2, "label": "Dead Button", "custom_id": "dead", "disabled": true}
+                    ]}
+                ]
+            }}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    for needle in ["my take on this", "Forwarded message", "original words from the source", "Orig embed", "from the source server", "notes.txt", "Dead Button"] {
+        assert!(text.contains(needle), "forward should draw {needle:?}\n{text}");
+    }
+    assert!(
+        !app.hit.component_buttons.iter().any(|b| b.custom_id == "dead"),
+        "snapshot interactive components stay unclickable (server-disabled)"
+    );
+}
