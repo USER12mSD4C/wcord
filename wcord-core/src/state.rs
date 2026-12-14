@@ -418,6 +418,15 @@ impl ClientState {
             .filter(|name| !name.is_empty())
     }
 
+    /// The first rich activity (playing/streaming/listening/watching)
+    /// a user is broadcasting, excluding custom-status entries.
+    pub fn rich_activity_of(&self, user_id: Snowflake) -> Option<&Activity> {
+        self.presences
+            .values()
+            .find(|p| p.user.as_ref().map(|u| u.id) == Some(user_id))
+            .and_then(|p| p.activities.iter().find(|a| a.kind != 4 && !a.name.is_empty()))
+    }
+
     /// Custom status text (activity type 4) currently set by a user.
     pub fn custom_status_of(&self, user_id: Snowflake) -> Option<String> {
         self.presences
@@ -1470,11 +1479,19 @@ mod tests {
         let presence: Presence = serde_json::from_value(json!({
             "user": {"id": "5", "username": "alice"},
             "status": "online",
-            "activities": [{"name": "Rocket League", "type": 0}]
+            "activities": [
+                {"name": "Custom!", "type": 4, "state": "vibing"},
+                {"name": "Rocket League", "type": 0, "details": "Ranked Duel 2v2", "state": "In match", "timestamps": {"start": 1700000000000u64}}
+            ]
         }))
         .unwrap();
         state.apply(&GatewayEvent::PresenceUpdate { guild_id: None, presence });
-        assert_eq!(state.activity_of(5).as_deref(), Some("Rocket League"));
+        assert_eq!(state.activity_of(5).as_deref(), Some("Custom!"));
+        assert_eq!(state.custom_status_of(5).as_deref(), Some("vibing"));
+        let rich = state.rich_activity_of(5).expect("rich activity skips custom status");
+        assert_eq!(rich.name, "Rocket League");
+        assert_eq!(rich.details.as_deref(), Some("Ranked Duel 2v2"));
+        assert_eq!(rich.timestamps.as_ref().and_then(|t| t.start), Some(1700000000000));
         assert_eq!(state.activity_of(99), None);
         assert_eq!(state.status_of(5), "online");
     }

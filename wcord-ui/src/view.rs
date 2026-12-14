@@ -7555,6 +7555,41 @@ impl WcordApp {
             paint.text_top(area.x + 16.0, y, &custom, 12.0, self.theme.text_normal, false);
             y += 18.0;
         }
+        if let Some(activity) = self.state.rich_activity_of(user.id).cloned() {
+            let verb = match activity.kind {
+                1 => "STREAMING",
+                2 => "LISTENING TO",
+                3 => "WATCHING",
+                5 => "COMPETING IN",
+                _ => "PLAYING",
+            };
+            paint.text_top(area.x + 16.0, y, verb, 10.0, self.theme.text_muted, true);
+            y += 16.0;
+            paint.text_clipped(area.x + 16.0, y, &activity.name, 13.0, self.theme.text_bright, true, area.w - 32.0);
+            y += 18.0;
+            if let Some(details) = &activity.details {
+                if !details.is_empty() {
+                    paint.text_clipped(area.x + 16.0, y, details, 12.0, self.theme.text_muted, false, area.w - 32.0);
+                    y += 16.0;
+                }
+            }
+            if let Some(state_text) = &activity.state {
+                if !state_text.is_empty() {
+                    paint.text_clipped(area.x + 16.0, y, state_text, 12.0, self.theme.text_muted, false, area.w - 32.0);
+                    y += 16.0;
+                }
+            }
+            if let Some(start) = activity.timestamps.as_ref().and_then(|t| t.start) {
+                let elapsed = now_millis().saturating_sub(start) / 1000;
+                let h = elapsed / 3600;
+                let m = (elapsed % 3600) / 60;
+                let s = elapsed % 60;
+                let label = if h > 0 { format!("{h}:{m:02}:{s:02} elapsed") } else { format!("{m}:{s:02} elapsed") };
+                paint.text_top(area.x + 16.0, y, &label, 11.0, self.theme.text_muted, false);
+                y += 16.0;
+            }
+            y += 4.0;
+        }
         if self.can_edit_nickname(user.id) {
             paint.text_top(area.x + 16.0, y, "NICKNAME", 10.0, self.theme.text_muted, true);
             y += 16.0;

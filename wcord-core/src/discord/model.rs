@@ -238,6 +238,19 @@ pub struct Activity {
     /// Custom-status text (activity type 4) and similar free text.
     #[serde(default)]
     pub state: Option<String>,
+    #[serde(default)]
+    pub details: Option<String>,
+    #[serde(default)]
+    pub timestamps: Option<ActivityTimestamps>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ActivityTimestamps {
+    /// Unix epoch milliseconds.
+    #[serde(default)]
+    pub start: Option<u64>,
+    #[serde(default)]
+    pub end: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

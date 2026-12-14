@@ -1495,6 +1495,56 @@ fn profile_popout_shows_editable_note_field() {
 }
 
 #[test]
+fn profile_popout_shows_rich_activity() {
+    use wcord_core::discord::model::{Presence, ProfileDetails, UserProfile};
+    use wcord_ui::app::{now_millis, ProfileView};
+    use wcord_ui::widgets::TextInput;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let started = now_millis() - 65_000;
+    let presence: Presence = serde_json::from_value(serde_json::json!({
+        "user": {"id": "2", "username": "bob"},
+        "status": "online",
+        "activities": [
+            {"name": "Custom!", "type": 4, "state": "vibing"},
+            {"name": "Rocket League", "type": 0, "details": "Ranked Duel 2v2", "state": "In match", "timestamps": {"start": started}}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::PresenceUpdate { guild_id: Some(10), presence });
+
+    let profile = UserProfile {
+        user: serde_json::from_value::<User>(serde_json::json!({"id": "2", "username": "bob"})).unwrap(),
+        user_profile: Some(ProfileDetails { bio: None, banner: None, accent_color: None, pronouns: None }),
+        mutual_guilds: Vec::new(),
+        guild_member: None,
+    };
+    app.profile = Some(ProfileView {
+        user_id: 2,
+        loading: false,
+        data: Some(profile),
+        note: TextInput::default(),
+        note_focus: false,
+        nick: TextInput::default(),
+        nick_focus: false,
+        bio: TextInput::default(),
+        bio_focus: false,
+    });
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("vibing"), "custom status still shown:\n{text}");
+    assert!(text.contains("PLAYING"), "activity verb shown:\n{text}");
+    assert!(text.contains("Rocket League"), "{text}");
+    assert!(text.contains("Ranked Duel 2v2"), "{text}");
+    assert!(text.contains("In match"), "{text}");
+    assert!(text.contains("1:05 elapsed"), "elapsed since activity start:\n{text}");
+}
+
+#[test]
 fn own_profile_hides_the_note_field() {
     use wcord_core::discord::model::{ProfileDetails, UserProfile};
     use wcord_ui::app::ProfileView;
