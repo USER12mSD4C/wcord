@@ -808,9 +808,58 @@ impl ClientState {
             GatewayEvent::MessageDelete { id, channel_id } => {
                 self.remove_message(*channel_id, *id);
             }
+            GatewayEvent::MessageDeleteBulk { ids, channel_id } => {
+                for id in ids {
+                    self.remove_message(*channel_id, *id);
+                }
+            }
+            GatewayEvent::GuildEmojisUpdate { guild_id, emojis } => {
+                if let Some(guild) = self.guilds.get_mut(guild_id) {
+                    guild.emojis = emojis.clone();
+                }
+            }
+            GatewayEvent::GuildStickersUpdate { guild_id, stickers } => {
+                if let Some(guild) = self.guilds.get_mut(guild_id) {
+                    guild.stickers = stickers.clone();
+                }
+            }
+            GatewayEvent::UserUpdate(user) => {
+                // USER_UPDATE payloads are partial: only fields that
+                // are present (non-default here) overwrite.
+                fn merge(target: &mut User, user: &User) {
+                    if !user.username.is_empty() {
+                        target.username = user.username.clone();
+                    }
+                    if user.global_name.is_some() {
+                        target.global_name = user.global_name.clone();
+                    }
+                    if user.avatar.is_some() {
+                        target.avatar = user.avatar.clone();
+                    }
+                    if user.discriminator.is_some() {
+                        target.discriminator = user.discriminator.clone();
+                    }
+                    if user.bot {
+                        target.bot = true;
+                    }
+                }
+                if let Some(me) = &mut self.me {
+                    if me.id == user.id {
+                        merge(me, user);
+                    }
+                }
+                if let Some(existing) = self.users.get_mut(&user.id) {
+                    merge(existing, user);
+                }
+            }
             GatewayEvent::MessageAck { id, channel_id } => {
                 self.mark_read(*channel_id, Some(*id));
             }
+            // Pins are fetched on demand and invites live in the
+            // settings UI; both refresh from their app-level handlers.
+            GatewayEvent::ChannelPinsUpdate { .. }
+            | GatewayEvent::InviteCreate(_)
+            | GatewayEvent::InviteDelete { .. } => {}
             GatewayEvent::ReactionAdd { channel_id, message_id, user_id, emoji } => {
                 let by_me = self.me.as_ref().map(|m| m.id == *user_id).unwrap_or(false);
                 self.update_reaction(*channel_id, *message_id, emoji, 1, by_me);
@@ -1064,6 +1113,51 @@ mod tests {
             "read_state": []
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn bulk_delete_emoji_update_and_partial_user_update_apply() {
+        let mut state = ClientState::new(100);
+        state.apply(&GatewayEvent::Ready(Box::new(ready())));
+        let guild: Guild = serde_json::from_value(json!({
+            "id": "10",
+            "name": "G",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10"}],
+            "emojis": [{"id": "30", "name": "old"}]
+        }))
+        .unwrap();
+        state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        for id in [20u64, 21, 22] {
+            let message: Message = serde_json::from_value(json!({
+                "id": id.to_string(), "channel_id": "11", "content": "x",
+                "author": {"id": "1", "username": "me"},
+                "timestamp": "2026-01-01T00:00:00+00:00"
+            }))
+            .unwrap();
+            state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+        }
+        assert_eq!(state.messages(11).count(), 3);
+
+        state.apply(&GatewayEvent::MessageDeleteBulk { ids: vec![20, 22], channel_id: 11 });
+        let remaining: Vec<u64> = state.messages(11).map(|m| m.id).collect();
+        assert_eq!(remaining, vec![21], "bulk delete removes exactly the listed ids");
+
+        state.apply(&GatewayEvent::GuildEmojisUpdate {
+            guild_id: 10,
+            emojis: vec![GuildEmoji { id: 31, name: "new".into(), animated: false, available: None }],
+        });
+        let guild = state.guilds.get(&10).unwrap();
+        assert_eq!(guild.emojis.len(), 1);
+        assert_eq!(guild.emojis[0].name, "new");
+
+        // A partial USER_UPDATE (username only) must not wipe the
+        // avatar that the payload omitted.
+        state.me.as_mut().unwrap().avatar = Some("ava123".into());
+        let partial: User = serde_json::from_value(json!({"id": "1", "username": "renamed"})).unwrap();
+        state.apply(&GatewayEvent::UserUpdate(Box::new(partial)));
+        let me = state.me.as_ref().unwrap();
+        assert_eq!(me.username, "renamed");
+        assert_eq!(me.avatar.as_deref(), Some("ava123"), "omitted avatar survives a partial update");
     }
 
     #[test]

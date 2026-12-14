@@ -101,6 +101,13 @@ pub enum GatewayEvent {
     MessageCreate(Box<Message>),
     MessageUpdate(Box<MessageUpdate>),
     MessageDelete { id: Snowflake, channel_id: Snowflake },
+    MessageDeleteBulk { ids: Vec<Snowflake>, channel_id: Snowflake },
+    GuildEmojisUpdate { guild_id: Snowflake, emojis: Vec<GuildEmoji> },
+    GuildStickersUpdate { guild_id: Snowflake, stickers: Vec<Sticker> },
+    UserUpdate(Box<User>),
+    ChannelPinsUpdate { channel_id: Snowflake },
+    InviteCreate(Box<Invite>),
+    InviteDelete { channel_id: Snowflake, code: String },
     MessageAck { id: Snowflake, channel_id: Snowflake },
     ReactionAdd { channel_id: Snowflake, message_id: Snowflake, user_id: Snowflake, emoji: ReactionEmoji },
     ReactionRemove { channel_id: Snowflake, message_id: Snowflake, user_id: Snowflake, emoji: ReactionEmoji },
@@ -796,6 +803,62 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
             }
             return;
         }
+        "MESSAGE_DELETE_BULK" => {
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let ids: Vec<Snowflake> = d
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().and_then(|s| s.parse().ok())).collect())
+                .unwrap_or_default();
+            if let Some(channel_id) = channel_id {
+                if !ids.is_empty() {
+                    emit(GatewayEvent::MessageDeleteBulk { ids, channel_id });
+                }
+            }
+            return;
+        }
+        "GUILD_EMOJIS_UPDATE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let emojis = d.get("emojis").cloned().and_then(|v| serde_json::from_value::<Vec<GuildEmoji>>(v).ok());
+            if let (Some(guild_id), Some(emojis)) = (guild_id, emojis) {
+                emit(GatewayEvent::GuildEmojisUpdate { guild_id, emojis });
+            }
+            return;
+        }
+        "GUILD_STICKERS_UPDATE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let stickers = d.get("stickers").cloned().and_then(|v| serde_json::from_value::<Vec<Sticker>>(v).ok());
+            if let (Some(guild_id), Some(stickers)) = (guild_id, stickers) {
+                emit(GatewayEvent::GuildStickersUpdate { guild_id, stickers });
+            }
+            return;
+        }
+        "USER_UPDATE" => {
+            if let Ok(user) = serde_json::from_value::<User>(d.clone()) {
+                emit(GatewayEvent::UserUpdate(Box::new(user)));
+            }
+            return;
+        }
+        "CHANNEL_PINS_UPDATE" => {
+            if let Some(channel_id) = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()) {
+                emit(GatewayEvent::ChannelPinsUpdate { channel_id });
+            }
+            return;
+        }
+        "INVITE_CREATE" => {
+            if let Ok(invite) = serde_json::from_value::<Invite>(d.clone()) {
+                emit(GatewayEvent::InviteCreate(Box::new(invite)));
+            }
+            return;
+        }
+        "INVITE_DELETE" => {
+            let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let code = d.get("code").and_then(|v| v.as_str()).map(str::to_string);
+            if let (Some(channel_id), Some(code)) = (channel_id, code) {
+                emit(GatewayEvent::InviteDelete { channel_id, code });
+            }
+            return;
+        }
         "MESSAGE_ACK" => {
             let id = d.get("message_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
             let channel_id = d.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
@@ -1031,6 +1094,48 @@ mod tests {
         assert!(matches!(events[1], GatewayEvent::MessageCreate(_)));
         assert!(matches!(events[2], GatewayEvent::MessageUpdate(_)));
         assert!(matches!(events[3], GatewayEvent::MessageDelete { .. }));
+    }
+
+    #[test]
+    fn dispatches_bulk_delete_emoji_user_pins_and_invite_events() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+
+        dispatch("MESSAGE_DELETE_BULK", json!({"ids": ["20", "21"], "channel_id": "11"}), &emit);
+        dispatch(
+            "GUILD_EMOJIS_UPDATE",
+            json!({"guild_id": "10", "emojis": [{"id": "30", "name": "wave"}]}),
+            &emit,
+        );
+        dispatch(
+            "GUILD_STICKERS_UPDATE",
+            json!({"guild_id": "10", "stickers": [{"id": "40", "name": "hi", "format_type": 3}]}),
+            &emit,
+        );
+        dispatch("USER_UPDATE", json!({"id": "1", "username": "renamed"}), &emit);
+        dispatch("CHANNEL_PINS_UPDATE", json!({"channel_id": "11", "last_pin_timestamp": "2026-01-01T00:00:00+00:00"}), &emit);
+        dispatch("INVITE_CREATE", json!({"code": "abc", "channel": {"id": "11", "name": "chat", "type": 0}}), &emit);
+        dispatch("INVITE_DELETE", json!({"channel_id": "11", "code": "abc"}), &emit);
+        // Malformed bulk ids are filtered, not fatal.
+        dispatch("MESSAGE_DELETE_BULK", json!({"ids": ["x"], "channel_id": "11"}), &emit);
+
+        let events = events.into_inner();
+        assert_eq!(events.len(), 7, "empty bulk delete emits nothing: {events:?}");
+        let GatewayEvent::MessageDeleteBulk { ids, channel_id } = &events[0] else { panic!("bulk: {:?}", events[0]) };
+        assert_eq!(ids, &vec![20, 21]);
+        assert_eq!(*channel_id, 11);
+        let GatewayEvent::GuildEmojisUpdate { guild_id, emojis } = &events[1] else { panic!("emojis: {:?}", events[1]) };
+        assert_eq!(*guild_id, 10);
+        assert_eq!(emojis[0].name, "wave");
+        let GatewayEvent::GuildStickersUpdate { guild_id, stickers } = &events[2] else { panic!("stickers: {:?}", events[2]) };
+        assert_eq!(*guild_id, 10);
+        assert_eq!(stickers[0].name, "hi");
+        let GatewayEvent::UserUpdate(user) = &events[3] else { panic!("user: {:?}", events[3]) };
+        assert_eq!(user.username, "renamed");
+        assert!(matches!(events[4], GatewayEvent::ChannelPinsUpdate { channel_id: 11 }));
+        assert!(matches!(&events[5], GatewayEvent::InviteCreate(invite) if invite.code == "abc"));
+        assert!(matches!(&events[6], GatewayEvent::InviteDelete { channel_id: 11, code } if code == "abc"));
     }
 
     #[test]

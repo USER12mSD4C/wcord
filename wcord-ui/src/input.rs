@@ -5948,6 +5948,41 @@ mod tests {
     }
 
     #[test]
+    fn pins_update_refetches_open_pins_and_invites_sync() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Invite;
+
+        let mut app = chat_app();
+        // Pins view open on channel 11: a pins update refetches.
+        app.pinned_channel = Some(11);
+        app.handle_gateway(GatewayEvent::ChannelPinsUpdate { channel_id: 11 });
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Pins { channel_id: 11 })),
+            "open pins view refetches on CHANNEL_PINS_UPDATE"
+        );
+        // Pins update for another channel does nothing.
+        let before = app.pending.len();
+        app.handle_gateway(GatewayEvent::ChannelPinsUpdate { channel_id: 99 });
+        assert_eq!(app.pending.len(), before);
+
+        // Invite create/delete sync the open server-settings list.
+        app.open_server_settings(10);
+        let invite: Invite = serde_json::from_value(serde_json::json!({
+            "code": "abc", "type": 0,
+            "guild": {"id": "10", "name": "G"},
+            "channel": {"id": "11", "name": "general", "type": 0}
+        }))
+        .unwrap();
+        app.handle_gateway(GatewayEvent::InviteCreate(Box::new(invite)));
+        let settings = app.server_settings.as_ref().unwrap();
+        assert_eq!(settings.invites.len(), 1);
+        assert_eq!(settings.invites[0].code, "abc");
+        app.handle_gateway(GatewayEvent::InviteDelete { channel_id: 11, code: "abc".into() });
+        assert!(app.server_settings.as_ref().unwrap().invites.is_empty(), "deleted invite leaves the list");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;

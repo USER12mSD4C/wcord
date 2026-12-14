@@ -2375,6 +2375,30 @@ impl WcordApp {
             GatewayEvent::MessageDelete { id, channel_id } => {
                 self.invalidate_plan(*channel_id, *id);
             }
+            GatewayEvent::MessageDeleteBulk { ids, channel_id } => {
+                for id in ids {
+                    self.invalidate_plan(*channel_id, *id);
+                }
+            }
+            GatewayEvent::ChannelPinsUpdate { channel_id } => {
+                // Pins are fetched on open; refresh the open pins view.
+                if self.pinned_channel == Some(*channel_id) {
+                    self.pins_loading = true;
+                    self.request(Pending::Pins { channel_id: *channel_id }, RestRequest::FetchPins { channel_id: *channel_id });
+                }
+            }
+            GatewayEvent::InviteCreate(invite) => {
+                if let Some(settings) = &mut self.server_settings {
+                    if invite.guild.as_ref().map(|g| g.id) == Some(settings.guild_id) {
+                        settings.invites.push((**invite).clone());
+                    }
+                }
+            }
+            GatewayEvent::InviteDelete { channel_id, code } => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.invites.retain(|i| !(i.channel.as_ref().map(|c| c.id) == Some(*channel_id) && &i.code == code));
+                }
+            }
             GatewayEvent::ReactionAdd { channel_id, message_id, .. }
             | GatewayEvent::ReactionRemove { channel_id, message_id, .. }
             | GatewayEvent::ReactionRemoveAll { channel_id, message_id }
