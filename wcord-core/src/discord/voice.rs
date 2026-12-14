@@ -1408,26 +1408,22 @@ fn mic_loop(
         // A NULL device fails on some PipeWire servers; resolve the default.
         let device = device.or_else(crate::devices::default_input);
         let device_name = device.clone();
-        let device = device.and_then(|name| std::ffi::CString::new(name).ok());
-        let device = device.as_ref().map(|name| name.as_ptr()).unwrap_or(std::ptr::null());
-        let stream = pa_simple_new(
-            std::ptr::null(),
-            b"wcord\0".as_ptr() as *const i8,
+        let stream = crate::pulse::pa_simple_new_timeout(
+            "wcord",
             2, // record
-            device,
-            b"voice-in\0".as_ptr() as *const i8,
+            device_name.as_deref(),
+            "voice-in",
             &spec,
             &map,
-            std::ptr::null(),
-            &mut error,
+            Duration::from_secs(2),
         );
-        if stream.is_null() {
+        let Some(stream) = stream else {
             log::warn!(
-                "voice: microphone open failed (error {error}, device {device_name:?}) - others will not hear you"
+                "voice: microphone open failed (device {device_name:?}) - others will not hear you"
             );
             opus_encoder_destroy(encoder);
             return;
-        }
+        };
         log::info!("voice: microphone capturing (device {device_name:?})");
         let mut pcm = [0i16; FRAME_SAMPLES * 2];
         let mut encoded = [0u8; 4000];

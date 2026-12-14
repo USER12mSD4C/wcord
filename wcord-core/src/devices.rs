@@ -3,7 +3,49 @@
 //! PulseAudio/PipeWire devices are read from `pactl` (shipped by both sound
 //! servers); cameras come from the V4L2 device nodes.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Run a command with a deadline (a hung pactl against a half-dead sound
+/// server must not freeze the UI thread that enumerates devices).
+/// Returns stdout only on a zero exit status.
+fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return Some(out);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn run_pactl(args: &[&str]) -> Option<String> {
+    run_with_timeout("pactl", args, Duration::from_secs(2))
+}
 
 /// Device names from `pactl list short sinks|sources`.
 /// Each line is `index<TAB>name<TAB>driver<TAB>spec...`.
@@ -21,13 +63,10 @@ pub fn parse_pactl_devices(output: &str, skip_monitors: bool) -> Vec<String> {
 }
 
 fn pactl(kind: &str) -> Vec<String> {
-    let Ok(output) = Command::new("pactl").args(["list", "short", kind]).output() else {
+    let Some(output) = run_pactl(&["list", "short", kind]) else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    parse_pactl_devices(&String::from_utf8_lossy(&output.stdout), kind == "sources")
+    parse_pactl_devices(&output, kind == "sources")
 }
 
 /// Playback devices (sinks) available to the sound server.
@@ -54,11 +93,8 @@ pub fn default_output() -> Option<String> {
 }
 
 fn pactl_default(key: &str) -> Option<String> {
-    let output = Command::new("pactl").arg("info").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_pactl_default(&String::from_utf8_lossy(&output.stdout), key)
+    let output = run_pactl(&["info"])?;
+    parse_pactl_default(&output, key)
 }
 
 /// Read `Key: value` from `pactl info` output.
@@ -93,6 +129,20 @@ pub fn cameras() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_with_timeout_bounds_hung_programs() {
+        // Missing binary fails fast.
+        assert_eq!(run_with_timeout("wcord-definitely-not-a-program", &[], Duration::from_secs(2)), None);
+        // Non-zero exit is a failure.
+        assert_eq!(run_with_timeout("false", &[], Duration::from_secs(2)), None);
+        // A program that sleeps past the deadline is killed, not waited on.
+        let started = Instant::now();
+        assert_eq!(run_with_timeout("sleep", &["10"], Duration::from_millis(60)), None);
+        assert!(started.elapsed() < Duration::from_secs(2), "killed promptly: {:?}", started.elapsed());
+        // A quick success returns its stdout.
+        assert_eq!(run_with_timeout("echo", &["hello"], Duration::from_secs(2)), Some("hello\n".to_string()));
+    }
 
     #[test]
     fn pactl_output_lists_device_names() {
