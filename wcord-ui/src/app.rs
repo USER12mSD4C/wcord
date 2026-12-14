@@ -595,6 +595,36 @@ pub struct ComponentHit {
     pub max_values: u32,
     pub default_values: Vec<String>,
     pub rect: Rect,
+    /// Overflow menus (25): per-message identity for popup toggling.
+    pub menu_ordinal: u32,
+    /// Overflow menus (25): (group label, items) for the popup.
+    pub menu_groups: Vec<(Option<String>, Vec<MenuItemPlan>)>,
+}
+
+/// One overflow-menu action item as drawn/chosen by the popup.
+#[derive(Debug, Clone, Default)]
+pub struct MenuItemPlan {
+    pub label: String,
+    pub description: String,
+    pub custom_id: String,
+    pub url: Option<String>,
+    pub emoji_url: Option<String>,
+    pub disabled: bool,
+    /// 1 default, 2 danger, 3 link.
+    pub style: u32,
+}
+
+/// Open overflow-menu popup state.
+#[derive(Debug, Clone)]
+pub struct OpenMenuState {
+    pub channel_id: Snowflake,
+    pub message_id: Snowflake,
+    pub application_id: Snowflake,
+    pub message_flags: u64,
+    pub menu_ordinal: u32,
+    /// Button rect, refreshed every frame so the popup tracks scrolling.
+    pub anchor: Rect,
+    pub groups: Vec<(Option<String>, Vec<MenuItemPlan>)>,
 }
 
 /// Open select-menu popup state.
@@ -833,6 +863,9 @@ pub struct Hitboxes {
     pub modal_file_clears: Vec<(usize, Rect)>,
     /// Hidden Components V2 spoiler blocks: ((channel, message, ordinal), rect).
     pub spoiler_blocks: Vec<((Snowflake, Snowflake, u32), Rect)>,
+    /// Clickable overflow-menu item rows from the open popup.
+    pub menu_item_hits: Vec<ComponentHit>,
+    pub menu_panel: Rect,
     /// Collapsible item headers: ((channel, message, ordinal), rect).
     pub collapsible_headers: Vec<((Snowflake, Snowflake, u32), Rect)>,
     /// Forward picker modal controls.
@@ -1114,6 +1147,8 @@ pub struct WcordApp {
     pub autocomplete_pending: Option<AutocompleteRequest>,
     /// Open bot-message select menu, if any.
     pub open_select: Option<SelectMenuState>,
+    /// Open overflow-menu (25) popup, if any.
+    pub open_menu: Option<OpenMenuState>,
     /// Last drawn canvas size, used to size the screen capture.
     pub viewport: (f32, f32),
     pub relationships: Vec<Relationship>,
@@ -1375,6 +1410,7 @@ impl WcordApp {
             autocomplete_last_key: String::new(),
             autocomplete_pending: None,
             open_select: None,
+            open_menu: None,
             viewport: (1280.0, 720.0),
             relationships: Vec::new(),
             friends_open: false,
@@ -5540,6 +5576,44 @@ impl WcordApp {
             );
             return;
         }
+        if hit.component_type == 25 {
+            // Overflow menu button: toggle its popup.
+            let already_open = self
+                .open_menu
+                .as_ref()
+                .map(|menu| menu.message_id == hit.message_id && menu.menu_ordinal == hit.menu_ordinal)
+                .unwrap_or(false);
+            self.open_menu = if already_open {
+                None
+            } else {
+                self.open_select = None;
+                Some(OpenMenuState {
+                    channel_id: hit.channel_id,
+                    message_id: hit.message_id,
+                    application_id: hit.application_id,
+                    message_flags: hit.message_flags,
+                    menu_ordinal: hit.menu_ordinal,
+                    anchor: hit.rect,
+                    groups: hit.menu_groups.clone(),
+                })
+            };
+            self.dirty = true;
+            return;
+        }
+        if hit.component_type == 26 {
+            // Menu action item (link items already returned via url).
+            self.open_menu = None;
+            self.send_component_interaction(
+                hit.channel_id,
+                hit.message_id,
+                hit.application_id,
+                hit.message_flags,
+                hit.component_type,
+                &hit.custom_id.clone(),
+                None,
+            );
+            return;
+        }
         // Select menu.
         let already_open = self
             .open_select
@@ -5580,6 +5654,7 @@ impl WcordApp {
         } else {
             selected.truncate(hit.max_values as usize);
         }
+        self.open_menu = None;
         self.open_select = Some(SelectMenuState {
             channel_id: hit.channel_id,
             message_id: hit.message_id,

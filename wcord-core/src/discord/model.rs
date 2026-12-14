@@ -1099,6 +1099,18 @@ pub struct MessageComponent {
     /// Container (17) when nested as a component.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_color: Option<u32>,
+    /// Overflow menu (25) item groups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<OverflowMenuGroup>,
+}
+
+/// One group of action items in an overflow menu (25).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct OverflowMenuGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<MessageComponent>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1534,6 +1546,36 @@ mod tests {
         assert_eq!(embed.components[0].components.len(), 2);
         let section = &embed.components[0].components[1];
         assert_eq!(section.accessory.as_ref().unwrap().url.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn overflow_menu_parses() {
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "1", "channel_id": "2", "content": "", "flags": 32768,
+            "author": {"id": "9", "username": "bot"},
+            "timestamp": "2026-12-13T12:00:00+00:00",
+            "components": [
+                {"type": 1, "components": [
+                    {"type": 25, "groups": [
+                        {"label": "Actions", "components": [
+                            {"type": 26, "label": "Do thing", "custom_id": "act", "style": 1},
+                            {"type": 26, "label": "Delete", "custom_id": "del", "style": 2, "description": "irreversible"},
+                            {"type": 26, "label": "Site", "url": "https://example.com", "style": 3}
+                        ]},
+                        {"components": [{"type": 26, "label": "More", "custom_id": "more"}]}
+                    ]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let overflow = &message.components[0].components[0];
+        assert_eq!(overflow.raw_type, 25);
+        assert_eq!(overflow.groups.len(), 2);
+        assert_eq!(overflow.groups[0].label.as_deref(), Some("Actions"));
+        assert_eq!(overflow.groups[0].components.len(), 3);
+        assert_eq!(overflow.groups[0].components[1].description.as_deref(), Some("irreversible"));
+        assert_eq!(overflow.groups[0].components[2].url.as_deref(), Some("https://example.com"));
+        assert_eq!(overflow.groups[1].components[0].label.as_deref(), Some("More"));
     }
 
     #[test]

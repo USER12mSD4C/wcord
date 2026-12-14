@@ -2339,6 +2339,27 @@ impl WcordApp {
             self.open_url(&url);
             return;
         }
+        // Overflow menu: clicks outside items/anchor dismiss it; item
+        // clicks route through click_component (type 26 interactions,
+        // link items open their URL).
+        if self.open_menu.is_some() {
+            let on_item = self.hit.menu_item_hits.iter().any(|h| h.rect.contains(position));
+            let on_anchor = self
+                .hit
+                .component_buttons
+                .iter()
+                .any(|h| h.component_type == 25 && h.rect.contains(position));
+            if !on_item && !on_anchor {
+                self.open_menu = None;
+            }
+        }
+        if let Some(hit) = self.hit.menu_item_hits.iter().find(|h| h.rect.contains(position)).cloned() {
+            if hit.url.is_some() {
+                self.open_menu = None;
+            }
+            self.click_component(&hit);
+            return;
+        }
         if let Some((value, _)) =
             self.hit.select_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
         {
@@ -5983,6 +6004,89 @@ mod tests {
     }
 
     #[test]
+    fn overflow_menu_opens_picks_and_dismisses() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Message;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "62", "channel_id": "11", "content": "menu message", "flags": 32768,
+            "author": {"id": "9", "username": "robot", "bot": true},
+            "timestamp": "2026-12-08T15:53:20.123000+00:00",
+            "application_id": "9",
+            "components": [
+                {"type": 1, "components": [
+                    {"type": 2, "custom_id": "ok", "label": "OK", "style": 1},
+                    {"type": 25, "groups": [
+                        {"label": "Actions", "components": [
+                            {"type": 26, "label": "Do thing", "custom_id": "act", "style": 1},
+                            {"type": 26, "label": "Delete", "custom_id": "del", "style": 2, "description": "irreversible"},
+                            {"type": 26, "label": "Site", "url": "https://example.com", "style": 3},
+                            {"type": 26, "label": "Nope", "custom_id": "nope", "disabled": true}
+                        ]},
+                        {"components": [{"type": 26, "label": "More", "custom_id": "more"}]}
+                    ]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+        let mut canvas = test_canvas();
+        let draw_text = |app: &mut WcordApp, canvas: &mut yhandi_engine::ui::UiCanvas| -> String {
+            canvas.texts.clear();
+            app.draw(canvas);
+            canvas.texts.iter().flat_map(|c| c.spans.iter().map(|s| s.text.clone())).collect::<Vec<_>>().join("\n")
+        };
+        let text = draw_text(&mut app, &mut canvas);
+        assert!(text.contains("..."), "overflow button drawn as ellipsis:\n{text}");
+        assert!(app.open_menu.is_none());
+        assert!(app.hit.menu_item_hits.is_empty(), "menu items only exist while open");
+
+        // Open the popup from the overflow button.
+        let overflow_rect = app
+            .hit
+            .component_buttons
+            .iter()
+            .find(|h| h.component_type == 25)
+            .expect("overflow button hit recorded")
+            .rect;
+        app.on_click(glam::Vec2::new(overflow_rect.x + 5.0, overflow_rect.y + 5.0));
+        assert!(app.open_menu.is_some(), "overflow click opens the menu");
+        let text = draw_text(&mut app, &mut canvas);
+        for needle in ["Actions", "Do thing", "Delete", "irreversible", "Site", "More"] {
+            assert!(text.contains(needle), "popup draws {needle:?}\n{text}");
+        }
+        let ids: Vec<&str> = app.hit.menu_item_hits.iter().map(|h| h.custom_id.as_str()).collect();
+        assert!(ids.contains(&"act") && ids.contains(&"del") && ids.contains(&"more"), "action items clickable: {ids:?}");
+        assert!(!ids.contains(&"nope"), "disabled item has no hitbox");
+
+        // Picking an action item sends its type-3 interaction and closes.
+        let act_rect = app.hit.menu_item_hits.iter().find(|h| h.custom_id == "act").unwrap().rect;
+        app.on_click(glam::Vec2::new(act_rect.x + 5.0, act_rect.y + 5.0));
+        assert!(app.open_menu.is_none(), "picking an item closes the menu");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Component)), "menu pick queued an interaction");
+
+        // Reopen, then an outside click dismisses without picking.
+        let overflow_rect = app
+            .hit
+            .component_buttons
+            .iter()
+            .find(|h| h.component_type == 25)
+            .expect("overflow button still recorded")
+            .rect;
+        app.on_click(glam::Vec2::new(overflow_rect.x + 5.0, overflow_rect.y + 5.0));
+        assert!(app.open_menu.is_some());
+        app.draw(&mut canvas);
+        let before = app.pending.len();
+        app.on_click(glam::Vec2::new(2.0, 2.0));
+        assert!(app.open_menu.is_none(), "outside click dismisses the menu");
+        assert_eq!(app.pending.len(), before, "dismissing sends nothing");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
@@ -6074,6 +6178,8 @@ mod tests {
             max_values: 2,
             default_values: Vec::new(),
             rect: crate::app::Rect::new(10.0, 10.0, 200.0, 32.0),
+            menu_ordinal: 0,
+            menu_groups: Vec::new(),
         };
         app.click_component(&hit);
         assert!(app.open_select.is_some());

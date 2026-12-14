@@ -379,6 +379,12 @@ struct ComponentPlan {
     min_values: u32,
     max_values: u32,
     default_values: Vec<String>,
+    /// Overflow menu (25) only: (group label, item plans).
+    menu_groups: Vec<(Option<String>, Vec<ComponentPlan>)>,
+    /// Menu action item (26) description line.
+    description: String,
+    /// Overflow menu identity within its message (popup toggle key).
+    menu_ordinal: u32,
 }
 
 /// One laid-out block of a message's component tree (Components V2):
@@ -745,11 +751,11 @@ impl WcordApp {
     }
 
     /// One interactive component as a draw plan (button or select bar).
-    fn component_plan_for(component: &MessageComponent) -> Option<ComponentPlan> {
-        if !(2..=8).contains(&component.raw_type) {
+    fn component_plan_for(component: &MessageComponent, next_menu: &mut u32) -> Option<ComponentPlan> {
+        if !(2..=8).contains(&component.raw_type) && !matches!(component.raw_type, 25 | 26) {
             return None;
         }
-        Some(ComponentPlan {
+        let mut plan = ComponentPlan {
             label: component
                 .label
                 .clone()
@@ -787,7 +793,30 @@ impl WcordApp {
                         .filter_map(|value| value.id.map(|id| id.to_string())),
                 )
                 .collect(),
-        })
+            menu_groups: Vec::new(),
+            menu_ordinal: 0,
+            description: component.description.clone().unwrap_or_default(),
+        };
+        if plan.component_type == 25 {
+            plan.menu_ordinal = *next_menu;
+            *next_menu += 1;
+            plan.label = "...".to_string();
+            plan.menu_groups = component
+                .groups
+                .iter()
+                .map(|group| {
+                    (
+                        group.label.clone(),
+                        group
+                            .components
+                            .iter()
+                            .filter_map(|item| Self::component_plan_for(item, next_menu))
+                            .collect(),
+                    )
+                })
+                .collect();
+        }
+        Some(plan)
     }
 
     /// Wrapped lines for a Components V2 text display.
@@ -802,6 +831,7 @@ impl WcordApp {
         children: &[MessageComponent],
         accessory: Option<&MessageComponent>,
         width: f32,
+        next_menu: &mut u32,
     ) -> BlockPlan {
         let text_w = if accessory.is_some() { (width - 88.0).max(60.0) } else { width };
         let mut texts = Vec::new();
@@ -817,7 +847,7 @@ impl WcordApp {
         }
         let (accessory_plan, thumbnail) = match accessory {
             Some(a) if a.raw_type == 11 => (None, a.media.as_ref().and_then(Self::media_image_plan)),
-            Some(a) => (Self::component_plan_for(a).map(Box::new), None),
+            Some(a) => (Self::component_plan_for(a, next_menu).map(Box::new), None),
             None => (None, None),
         };
         let thumbnail_spoiler = matches!(accessory, Some(a) if a.raw_type == 11 && a.spoiler);
@@ -826,15 +856,15 @@ impl WcordApp {
 
     /// Blocks for one component inside a container (or a section-less
     /// top-level equivalent).
-    fn blocks_from_component(&self, message: &Message, component: &MessageComponent, width: f32, next_collapsible: &mut u32) -> Vec<BlockPlan> {
+    fn blocks_from_component(&self, message: &Message, component: &MessageComponent, width: f32, next_collapsible: &mut u32, next_menu: &mut u32) -> Vec<BlockPlan> {
         match component.raw_type {
             // Action rows nested in containers (or sections' siblings).
             1 => {
-                let plans: Vec<ComponentPlan> = component.components.iter().filter_map(Self::component_plan_for).collect();
+                let plans: Vec<ComponentPlan> = component.components.iter().filter_map(|c| Self::component_plan_for(c, &mut *next_menu)).collect();
                 if plans.is_empty() { Vec::new() } else { vec![BlockPlan::Buttons(plans)] }
             }
-            2..=8 => Self::component_plan_for(component).map(|plan| vec![BlockPlan::Buttons(vec![plan])]).unwrap_or_default(),
-            9 => vec![self.section_block(message, &component.components, component.accessory.as_deref(), width)],
+            2..=8 | 25 => Self::component_plan_for(component, next_menu).map(|plan| vec![BlockPlan::Buttons(vec![plan])]).unwrap_or_default(),
+            9 => vec![self.section_block(message, &component.components, component.accessory.as_deref(), width, &mut *next_menu)],
             10 => match &component.content {
                 Some(content) => {
                     let lines = self.v2_lines(message, content, width);
@@ -869,7 +899,7 @@ impl WcordApp {
                 let children = component
                     .components
                     .iter()
-                    .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible))
+                    .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible, &mut *next_menu))
                     .collect();
                 Self::maybe_spoil(
                     vec![BlockPlan::Container { accent: component.accent_color.map(accent_color), children }],
@@ -881,11 +911,11 @@ impl WcordApp {
     }
 
     /// Blocks for one top-level message component entry.
-    fn blocks_from_row(&self, message: &Message, row: &MessageComponentRow, width: f32, next_collapsible: &mut u32) -> Vec<BlockPlan> {
+    fn blocks_from_row(&self, message: &Message, row: &MessageComponentRow, width: f32, next_collapsible: &mut u32, next_menu: &mut u32) -> Vec<BlockPlan> {
         match row.raw_type {
             // Legacy action row.
             1 => {
-                let plans: Vec<ComponentPlan> = row.components.iter().filter_map(Self::component_plan_for).collect();
+                let plans: Vec<ComponentPlan> = row.components.iter().filter_map(|c| Self::component_plan_for(c, &mut *next_menu)).collect();
                 if plans.is_empty() { Vec::new() } else { vec![BlockPlan::Buttons(plans)] }
             }
             17 => {
@@ -893,14 +923,14 @@ impl WcordApp {
                 let children = row
                     .components
                     .iter()
-                    .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible))
+                    .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible, &mut *next_menu))
                     .collect();
                 Self::maybe_spoil(
                     vec![BlockPlan::Container { accent: row.accent_color.map(accent_color), children }],
                     row.spoiler,
                 )
             }
-            9 => vec![self.section_block(message, &row.components, row.accessory.as_deref(), width)],
+            9 => vec![self.section_block(message, &row.components, row.accessory.as_deref(), width, &mut *next_menu)],
             10 => match &row.content {
                 Some(content) => {
                     let lines = self.v2_lines(message, content, width);
@@ -923,7 +953,7 @@ impl WcordApp {
                     spoiler: row.spoiler,
                     ..Default::default()
                 };
-                self.blocks_from_component(message, &pseudo, width, &mut *next_collapsible)
+                self.blocks_from_component(message, &pseudo, width, &mut *next_collapsible, &mut *next_menu)
             }
             // Collapsible (24): items expand/collapse around their
             // children; expanded state resolves against the user's
@@ -941,7 +971,7 @@ impl WcordApp {
                         let inner = (width - 16.0).max(40.0);
                         item.components
                             .iter()
-                            .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible))
+                            .flat_map(|child| self.blocks_from_component(message, child, inner, &mut *next_collapsible, &mut *next_menu))
                             .collect()
                     } else {
                         Vec::new()
@@ -960,7 +990,7 @@ impl WcordApp {
             _ => row
                 .components
                 .iter()
-                .flat_map(|child| self.blocks_from_component(message, child, width, &mut *next_collapsible))
+                .flat_map(|child| self.blocks_from_component(message, child, width, &mut *next_collapsible, &mut *next_menu))
                 .collect(),
         }
     }
@@ -1080,6 +1110,7 @@ impl WcordApp {
             }
         }
         let mut next_collapsible = 0u32;
+        let mut next_menu = 0u32;
         let mut embeds: Vec<EmbedPlan> = message
             .embeds
             .iter()
@@ -1158,7 +1189,7 @@ impl WcordApp {
                 let blocks: Vec<BlockPlan> = embed
                     .components
                     .iter()
-                    .flat_map(|row| self.blocks_from_row(message, row, text_w, &mut next_collapsible))
+                    .flat_map(|row| self.blocks_from_row(message, row, text_w, &mut next_collapsible, &mut next_menu))
                     .collect();
                 let blocks_h: f32 = blocks.iter().map(|b| block_height(b, text_w) + 4.0).sum();
                 EmbedPlan {
@@ -1271,7 +1302,7 @@ impl WcordApp {
             .components
             .iter()
             .take(40)
-            .flat_map(|row| self.blocks_from_row(message, row, width, &mut next_collapsible))
+            .flat_map(|row| self.blocks_from_row(message, row, width, &mut next_collapsible, &mut next_menu))
             .collect();
         let v2_texts = collect_v2_texts(message);
         // Forwarded-message snapshots: layout each as a nested message
@@ -6224,6 +6255,7 @@ impl WcordApp {
             paint.text_top(area.x + 24.0, area.y + 8.0, &format!("[{}] {note}", self.state.connection.label()), 11.0, self.theme.warning, false);
         }
         self.draw_select_popup(paint, area);
+        self.draw_menu_popup(paint, area);
         paint.clip = old_clip;
     }
 
@@ -6231,6 +6263,10 @@ impl WcordApp {
     /// Width and label for a button/select bar at the given available
     /// width (selects stretch to fill, buttons shrink-wrap).
     fn component_bar(component: &ComponentPlan, width: f32) -> (f32, String) {
+        // Overflow menus render as a compact "..." button.
+        if component.component_type == 25 {
+            return (40.0, "...".to_string());
+        }
         let is_select = component.component_type != 2;
         let bar_label = if is_select {
             let picked: Vec<String> = component
@@ -6270,7 +6306,7 @@ impl WcordApp {
 
     /// Draw one button/select bar into `rect` and record its hitbox.
     fn draw_component_button(&mut self, paint: &mut Paint, channel_id: Snowflake, plan: &MsgPlan, component: &ComponentPlan, rect: Rect, bar_label: &str) {
-        let is_select = component.component_type != 2;
+        let is_select = component.component_type != 2 && component.component_type != 25;
         let (mut bg, fg) = match component.style {
             1 => (self.theme.accent, [1.0, 1.0, 1.0, 1.0] as Color),
             3 => ([0.16, 0.62, 0.34, 1.0] as Color, [1.0, 1.0, 1.0, 1.0]),
@@ -6306,6 +6342,13 @@ impl WcordApp {
                 }
             }
         }
+        if component.component_type == 25 {
+            if let Some(menu) = self.open_menu.as_mut() {
+                if menu.message_id == plan.id && menu.menu_ordinal == component.menu_ordinal {
+                    menu.anchor = rect;
+                }
+            }
+        }
         if !component.disabled {
             self.hit.component_buttons.push(crate::app::ComponentHit {
                 channel_id,
@@ -6321,6 +6364,28 @@ impl WcordApp {
                 max_values: component.max_values,
                 default_values: component.default_values.clone(),
                 rect,
+                menu_ordinal: component.menu_ordinal,
+                menu_groups: component
+                    .menu_groups
+                    .iter()
+                    .map(|(label, items)| {
+                        (
+                            label.clone(),
+                            items
+                                .iter()
+                                .map(|item| crate::app::MenuItemPlan {
+                                    label: item.label.clone(),
+                                    description: item.description.clone(),
+                                    custom_id: item.custom_id.clone(),
+                                    url: item.url.clone(),
+                                    emoji_url: item.emoji_url.clone(),
+                                    disabled: item.disabled,
+                                    style: item.style,
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
             });
         }
     }
@@ -6600,6 +6665,96 @@ impl WcordApp {
             }
             if let Some(footer) = &embed.footer {
                 paint.text_clipped(text_x0, y + 11.0, footer, 10.0, self.theme.text_muted, false, full_w);
+            }
+        }
+    }
+
+    /// Popup for the open overflow menu (25), anchored to its button:
+    /// grouped action items, link items opening their URL on click.
+    fn draw_menu_popup(&mut self, paint: &mut Paint, area: Rect) {
+        self.hit.menu_item_hits.clear();
+        let Some(menu) = self.open_menu.clone() else { return };
+        let width = 260.0f32.min((area.w - 16.0).max(160.0));
+        let row_h = 36.0f32;
+        let mut rows_h = 12.0f32;
+        for (label, items) in &menu.groups {
+            if label.is_some() {
+                rows_h += 20.0;
+            }
+            rows_h += items.len() as f32 * row_h;
+        }
+        let height = rows_h.min((area.h * 0.7).max(row_h + 12.0));
+        let mut x = menu.anchor.x.clamp(area.x + 4.0, (area.right() - width - 4.0).max(area.x + 4.0));
+        if x.is_nan() {
+            x = area.x + 4.0;
+        }
+        let mut y = menu.anchor.bottom() + 4.0;
+        if y + height > area.bottom() {
+            y = menu.anchor.y - height - 4.0;
+        }
+        y = y.clamp(area.y + 4.0, (area.bottom() - height - 4.0).max(area.y + 4.0));
+        let panel = Rect::new(x, y, width, height);
+        paint.rounded(panel, 6.0, self.theme.background_secondary);
+        paint.bordered(panel, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.menu_panel = panel;
+        let mut row_y = panel.y + 6.0;
+        for (group_label, items) in &menu.groups {
+            if let Some(label) = group_label {
+                if row_y > panel.y + 6.0 {
+                    paint.rect(Rect::new(panel.x + 10.0, row_y, panel.w - 20.0, 1.0), with_alpha(self.theme.border, 0.7));
+                    row_y += 8.0;
+                }
+                paint.text_top(panel.x + 14.0, row_y + 3.0, label, 10.0, self.theme.text_muted, true);
+                row_y += 20.0;
+            }
+            for item in items {
+                let row = Rect::new(panel.x + 4.0, row_y, panel.w - 8.0, row_h);
+                if row.bottom() > panel.bottom() - 2.0 {
+                    break;
+                }
+                if !item.disabled && hovered(self.mouse, row) {
+                    paint.rounded(row, 4.0, self.theme.background_hover);
+                }
+                let mut lx = row.x + 10.0;
+                if let Some(url) = &item.emoji_url {
+                    let id = crate::media::url_id(url);
+                    self.media.request(id, url.clone(), 36);
+                    if let Some(image) = self.media.get(id) {
+                        paint.image(id, Rect::new(lx, row.y + 9.0, 18.0, 18.0), image.width, image.height, image.rgba.clone(), [1.0; 4], 0.0);
+                    }
+                    lx += 24.0;
+                }
+                let label_color = if item.disabled {
+                    with_alpha(self.theme.text_muted, 0.6)
+                } else if item.style == 2 {
+                    self.theme.danger
+                } else {
+                    self.theme.text_normal
+                };
+                paint.text_clipped(lx, row.y + 5.0, &item.label, 12.0, label_color, false, row.right() - lx - 8.0);
+                if !item.description.is_empty() {
+                    paint.text_clipped(lx, row.y + 20.0, &item.description, 10.0, with_alpha(self.theme.text_muted, 0.8), false, row.right() - lx - 8.0);
+                }
+                if !item.disabled {
+                    self.hit.menu_item_hits.push(crate::app::ComponentHit {
+                        channel_id: menu.channel_id,
+                        message_id: menu.message_id,
+                        application_id: menu.application_id,
+                        message_flags: menu.message_flags,
+                        custom_id: item.custom_id.clone(),
+                        component_type: 26,
+                        url: item.url.clone(),
+                        options: Vec::new(),
+                        placeholder: String::new(),
+                        min_values: 0,
+                        max_values: 0,
+                        default_values: Vec::new(),
+                        rect: row,
+                        menu_ordinal: menu.menu_ordinal,
+                        menu_groups: Vec::new(),
+                    });
+                }
+                row_y += row_h;
             }
         }
     }
