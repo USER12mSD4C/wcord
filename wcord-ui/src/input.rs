@@ -1595,6 +1595,13 @@ impl WcordApp {
             }
             return;
         }
+        // Spoiler blocks reveal on click (checked before the message
+        // row handling below would claim the click).
+        if let Some((key, _)) = self.hit.spoiler_blocks.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+            self.revealed_spoilers.insert(key);
+            self.dirty = true;
+            return;
+        }
         // Forward picker modal captures clicks while open.
         if self.forward_picker.is_some() {
             if let Some((dest, _)) = self.hit.forward_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
@@ -5876,6 +5883,57 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::Component)),
             "button click queued an interaction"
         );
+    }
+
+    #[test]
+    fn spoiler_blocks_hide_until_clicked() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Message;
+
+        let mut app = chat_app();
+        app.state.gateway_session_id = "sess".into();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "60", "channel_id": "11", "content": "", "flags": 32768,
+            "author": {"id": "9", "username": "robot", "bot": true},
+            "timestamp": "2026-12-08T15:53:20.123000+00:00",
+            "application_id": "9",
+            "components": [
+                {"type": 17, "spoiler": true, "components": [
+                    {"type": 10, "content": "the secret ending is revealed"},
+                    {"type": 1, "components": [
+                        {"type": 2, "custom_id": "inner", "label": "Inner", "style": 1}
+                    ]}
+                ]},
+                {"type": 13, "spoiler": true, "file": {"url": "https://cdn.example/report.pdf", "filename": "report.pdf", "content_type": "application/pdf"}}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::MessageCreate(Box::new(message)));
+
+        let text_of = |app: &mut WcordApp, canvas: &mut yhandi_engine::ui::UiCanvas| -> String {
+            app.draw(canvas);
+            canvas.texts.iter().flat_map(|c| c.spans.iter().map(|s| s.text.clone())).collect::<Vec<_>>().join("\n")
+        };
+        let mut canvas = test_canvas();
+        let text = text_of(&mut app, &mut canvas);
+        assert!(!text.contains("secret ending"), "spoiler container content stays hidden:\n{text}");
+        assert!(!text.contains("report.pdf"), "spoiler file stays hidden");
+        assert!(text.contains("SPOILER"), "spoiler covers are labelled");
+        assert_eq!(app.hit.spoiler_blocks.len(), 2, "container + file covers recorded");
+        assert!(
+            !app.hit.component_buttons.iter().any(|b| b.custom_id == "inner"),
+            "buttons inside a hidden spoiler are not clickable"
+        );
+
+        // Clicking the container cover reveals just that block.
+        let (key, rect) = app.hit.spoiler_blocks[0].clone();
+        app.on_click(glam::Vec2::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
+        assert!(app.revealed_spoilers.contains(&key), "click reveals the spoiler");
+        let text = text_of(&mut app, &mut canvas);
+        assert!(text.contains("secret ending"), "revealed container shows its text");
+        assert!(app.hit.component_buttons.iter().any(|b| b.custom_id == "inner"), "revealed buttons become clickable");
+        assert_eq!(app.hit.spoiler_blocks.len(), 1, "the file spoiler is still hidden");
+        assert!(!text.contains("report.pdf"), "file still hidden after container reveal");
     }
 
     #[test]

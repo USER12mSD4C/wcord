@@ -829,6 +829,8 @@ pub struct Hitboxes {
     pub modal_option_rows: Vec<(usize, String, Rect)>,
     /// "Clear" (×) buttons on modal file-upload fields: (field index, rect).
     pub modal_file_clears: Vec<(usize, Rect)>,
+    /// Hidden Components V2 spoiler blocks: ((channel, message, ordinal), rect).
+    pub spoiler_blocks: Vec<((Snowflake, Snowflake, u32), Rect)>,
     /// Forward picker modal controls.
     pub forward_panel: Rect,
     pub forward_input: Rect,
@@ -1192,6 +1194,9 @@ pub struct WcordApp {
     pub plugin_tick_at: Instant,
     pub message_overrides: HashMap<(Snowflake, Snowflake), String>,
     pub message_highlights: HashMap<(Snowflake, Snowflake), Color>,
+    /// Spoiler blocks (Components V2) the user has clicked to reveal,
+    /// keyed by (channel, message, per-message spoiler ordinal).
+    pub revealed_spoilers: HashSet<(Snowflake, Snowflake, u32)>,
     pub auto_selected: bool,
     pub dirty: bool,
     pub should_quit: bool,
@@ -1434,6 +1439,7 @@ impl WcordApp {
             plugin_tick_at: Instant::now() + Duration::from_secs(1),
             message_overrides: HashMap::new(),
             message_highlights: HashMap::new(),
+            revealed_spoilers: HashSet::new(),
             auto_selected: false,
             dirty: true,
             should_quit: false,

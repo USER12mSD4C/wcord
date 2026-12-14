@@ -944,6 +944,14 @@ pub struct MessageComponentRow {
     /// A bare text display (10) as a top-level entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Bare thumbnail (11) / file (13) / gallery (12) top-level entries
+    /// carry their media at the row level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<UnfurledMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<UnfurledMedia>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<UnfurledMedia>,
 }
 
 fn is_false(value: &bool) -> bool {

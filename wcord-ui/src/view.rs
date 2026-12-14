@@ -395,8 +395,12 @@ enum BlockPlan {
         texts: Vec<Vec<String>>,
         accessory: Option<Box<ComponentPlan>>,
         thumbnail: Option<ImagePlan>,
+        thumbnail_spoiler: bool,
     },
     Container { accent: Option<Color>, children: Vec<BlockPlan> },
+    /// A spoiler-hidden block: drawn covered until clicked. Height is
+    /// the inner block's, so revealing never shifts layout.
+    Spoiler(Box<BlockPlan>),
 }
 
 /// A container's 0xRRGGBB accent color as a paint color.
@@ -420,7 +424,7 @@ fn block_height(block: &BlockPlan, width: f32) -> f32 {
         }
         BlockPlan::Image(image) => image.slot_h,
         BlockPlan::FileRow { .. } => 24.0,
-        BlockPlan::Section { texts, accessory, thumbnail } => {
+        BlockPlan::Section { texts, accessory, thumbnail, .. } => {
             let text_h: f32 = texts.iter().map(|lines| lines.len() as f32 * MSG_LINE_H).sum();
             let side_h = if thumbnail.is_some() { 80.0 } else if accessory.is_some() { 36.0 } else { 0.0 };
             text_h.max(side_h)
@@ -436,6 +440,7 @@ fn block_height(block: &BlockPlan, width: f32) -> f32 {
             }
             h
         }
+        BlockPlan::Spoiler(inner) => block_height(inner, width),
     }
 }
 
@@ -658,6 +663,15 @@ impl WcordApp {
         (mentions, self_mentions)
     }
 
+    /// Wrap blocks in a spoiler cover when the source component is one.
+    fn maybe_spoil(blocks: Vec<BlockPlan>, spoiler: bool) -> Vec<BlockPlan> {
+        if spoiler {
+            blocks.into_iter().map(|b| BlockPlan::Spoiler(Box::new(b))).collect()
+        } else {
+            blocks
+        }
+    }
+
     /// One interactive component as a draw plan (button or select bar).
     fn component_plan_for(component: &MessageComponent) -> Option<ComponentPlan> {
         if !(2..=8).contains(&component.raw_type) {
@@ -734,7 +748,8 @@ impl WcordApp {
             Some(a) => (Self::component_plan_for(a).map(Box::new), None),
             None => (None, None),
         };
-        BlockPlan::Section { texts, accessory: accessory_plan, thumbnail }
+        let thumbnail_spoiler = matches!(accessory, Some(a) if a.raw_type == 11 && a.spoiler);
+        BlockPlan::Section { texts, accessory: accessory_plan, thumbnail, thumbnail_spoiler }
     }
 
     /// Blocks for one component inside a container (or a section-less
@@ -755,18 +770,24 @@ impl WcordApp {
                 }
                 None => Vec::new(),
             },
-            11 => component.media.as_ref().and_then(Self::media_image_plan).map(|img| vec![BlockPlan::Image(img)]).unwrap_or_default(),
+            11 => Self::maybe_spoil(
+                component.media.as_ref().and_then(Self::media_image_plan).map(|img| vec![BlockPlan::Image(img)]).unwrap_or_default(),
+                component.spoiler,
+            ),
             12 => component.items.iter().filter_map(Self::media_image_plan).map(BlockPlan::Image).collect(),
-            13 => match &component.file {
-                Some(media) if Self::media_is_image(media) => {
-                    Self::media_image_plan(media).map(|img| vec![BlockPlan::Image(img)]).unwrap_or_default()
-                }
-                Some(media) => vec![BlockPlan::FileRow {
-                    filename: Self::media_filename(media),
-                    url: media.url.clone(),
-                }],
-                None => Vec::new(),
-            },
+            13 => Self::maybe_spoil(
+                match &component.file {
+                    Some(media) if Self::media_is_image(media) => {
+                        Self::media_image_plan(media).map(|img| vec![BlockPlan::Image(img)]).unwrap_or_default()
+                    }
+                    Some(media) => vec![BlockPlan::FileRow {
+                        filename: Self::media_filename(media),
+                        url: media.url.clone(),
+                    }],
+                    None => Vec::new(),
+                },
+                component.spoiler,
+            ),
             14 => vec![BlockPlan::Separator {
                 divider: component.divider.unwrap_or(true),
                 spacing: component.spacing.unwrap_or(1),
@@ -778,7 +799,10 @@ impl WcordApp {
                     .iter()
                     .flat_map(|child| self.blocks_from_component(message, child, inner))
                     .collect();
-                vec![BlockPlan::Container { accent: component.accent_color.map(accent_color), children }]
+                Self::maybe_spoil(
+                    vec![BlockPlan::Container { accent: component.accent_color.map(accent_color), children }],
+                    component.spoiler,
+                )
             }
             _ => Vec::new(),
         }
@@ -799,7 +823,10 @@ impl WcordApp {
                     .iter()
                     .flat_map(|child| self.blocks_from_component(message, child, inner))
                     .collect();
-                vec![BlockPlan::Container { accent: row.accent_color.map(accent_color), children }]
+                Self::maybe_spoil(
+                    vec![BlockPlan::Container { accent: row.accent_color.map(accent_color), children }],
+                    row.spoiler,
+                )
             }
             9 => vec![self.section_block(message, &row.components, row.accessory.as_deref(), width)],
             10 => match &row.content {
@@ -813,6 +840,19 @@ impl WcordApp {
                 divider: row.divider.unwrap_or(true),
                 spacing: row.spacing.unwrap_or(1),
             }],
+            // Bare thumbnail/gallery/file entries carry their media at
+            // the row level; convert them through the component path.
+            11 | 12 | 13 => {
+                let pseudo = MessageComponent {
+                    raw_type: row.raw_type,
+                    media: row.media.clone(),
+                    file: row.file.clone(),
+                    items: row.items.clone(),
+                    spoiler: row.spoiler,
+                    ..Default::default()
+                };
+                self.blocks_from_component(message, &pseudo, width)
+            }
             // Unknown top-level entries: keep any recognizable children.
             _ => row
                 .components
@@ -6052,8 +6092,9 @@ impl WcordApp {
                 }
                 line_y += 24.0;
             }
+            let mut spoiler_ord = 0u32;
             for block in &plan.blocks {
-                self.draw_block(paint, channel_id, &plan, block, text_x, line_y, width, area);
+                self.draw_block(paint, channel_id, &plan, block, text_x, line_y, width, area, &mut spoiler_ord);
                 line_y += block_height(block, width) + 4.0;
             }
             self.hit.message_rows.push((channel_id, plan.id, visible_row));
@@ -6198,7 +6239,7 @@ impl WcordApp {
     /// Draw one component block at (`x`, `y`) spanning `width`.
     /// Heights consumed always match `block_height`.
     #[allow(clippy::too_many_arguments)]
-    fn draw_block(&mut self, paint: &mut Paint, channel_id: Snowflake, plan: &MsgPlan, block: &BlockPlan, x: f32, y: f32, width: f32, area: Rect) {
+    fn draw_block(&mut self, paint: &mut Paint, channel_id: Snowflake, plan: &MsgPlan, block: &BlockPlan, x: f32, y: f32, width: f32, area: Rect, spoiler_ord: &mut u32) {
         let visible = |by: f32, bh: f32| by + bh >= area.y && by <= area.bottom();
         match block {
             BlockPlan::Text(lines) => {
@@ -6241,7 +6282,7 @@ impl WcordApp {
                     paint.text_clipped(rect.x + 10.0, rect.y + 5.0, filename, SMALL_FONT, self.theme.text_link, false, rect.w - 20.0);
                 }
             }
-            BlockPlan::Section { texts, accessory, thumbnail } => {
+            BlockPlan::Section { texts, accessory, thumbnail, thumbnail_spoiler, .. } => {
                 let side = accessory.is_some() || thumbnail.is_some();
                 let text_w = if side { (width - 88.0).max(60.0) } else { width };
                 let color = if plan.pending { with_alpha(self.theme.text_normal, 0.55) } else { self.theme.text_normal };
@@ -6262,9 +6303,25 @@ impl WcordApp {
                     }
                 }
                 if let Some(image) = thumbnail {
+                    // Ordinal assigned in traversal order even off-screen,
+                    // so reveal keys are stable across frames.
+                    let spoiler_key = if *thumbnail_spoiler {
+                        let ord = *spoiler_ord;
+                        *spoiler_ord += 1;
+                        Some((channel_id, plan.id, ord))
+                    } else {
+                        None
+                    };
                     if visible(y, 80.0) {
                         let rect = Rect::new(x + width - 80.0, y, 80.0, 80.0);
-                        self.draw_block_image(paint, channel_id, plan.id, image, rect);
+                        match spoiler_key {
+                            Some(key) if !self.revealed_spoilers.contains(&key) => {
+                                paint.rounded(rect, 6.0, self.theme.background_tertiary);
+                                paint.centered_text(rect.x + rect.w / 2.0, rect.y + 34.0, "SPOILER", 10.0, self.theme.text_muted, true);
+                                self.hit.spoiler_blocks.push((key, rect));
+                            }
+                            _ => self.draw_block_image(paint, channel_id, plan.id, image, rect),
+                        }
                     }
                 }
             }
@@ -6285,8 +6342,30 @@ impl WcordApp {
                         cy += 8.0;
                     }
                     let child_h = block_height(child, inner_w);
-                    self.draw_block(paint, channel_id, plan, child, x + 12.0, cy, inner_w, area);
+                    self.draw_block(paint, channel_id, plan, child, x + 12.0, cy, inner_w, area, spoiler_ord);
                     cy += child_h;
+                }
+            }
+            BlockPlan::Spoiler(inner) => {
+                // Ordinal in traversal order (assigned even off-screen,
+                // so reveal keys are stable as the list scrolls).
+                let ord = *spoiler_ord;
+                *spoiler_ord += 1;
+                let key = (channel_id, plan.id, ord);
+                if self.revealed_spoilers.contains(&key) {
+                    self.draw_block(paint, channel_id, plan, inner, x, y, width, area, spoiler_ord);
+                } else if visible(y, block_height(block, width)) {
+                    let cover = Rect::new(x, y, width, block_height(block, width));
+                    paint.rounded(cover, 6.0, self.theme.background_tertiary);
+                    paint.centered_text(
+                        cover.x + cover.w / 2.0,
+                        cover.y + (cover.h / 2.0 - 6.0).max(4.0),
+                        "SPOILER",
+                        11.0,
+                        self.theme.text_muted,
+                        true,
+                    );
+                    self.hit.spoiler_blocks.push((key, cover));
                 }
             }
         }
