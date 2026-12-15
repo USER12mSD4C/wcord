@@ -560,6 +560,7 @@ pub enum Pending {
     StageMute { guild_id: Snowflake, channel_id: Snowflake, user_id: Snowflake, prev_mute: bool },
     StageInstanceFetch { channel_id: Snowflake },
     CreateStage { channel_id: Snowflake },
+    EditStage { channel_id: Snowflake },
     EndStage { channel_id: Snowflake },
     EventInterest { guild_id: Snowflake, event_id: Snowflake, prev: bool },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
@@ -873,6 +874,7 @@ pub struct Hitboxes {
     pub stage_mute: Rect,
     pub stage_request_speak: Rect,
     pub stage_start: Rect,
+    pub stage_edit_topic: Rect,
     pub stage_end: Rect,
     pub stage_topic_panel: Rect,
     pub stage_topic_input: Rect,
@@ -2852,6 +2854,11 @@ impl WcordApp {
                             self.stage_instance = Some((*channel_id, i.id, i.topic.clone().unwrap_or_default()));
                         }
                         self.toast_text("stage started");
+                    }
+                    Pending::EditStage { channel_id } => {
+                        if let Some(i) = &instance {
+                            self.stage_instance = Some((*channel_id, i.id, i.topic.clone().unwrap_or_default()));
+                        }
                     }
                     _ => {}
                 }
@@ -7266,7 +7273,21 @@ impl WcordApp {
         self.dirty = true;
     }
 
-    /// Create the stage instance with the prompted topic.
+    /// Open the topic prompt prefilled with the live topic (edit), or
+    /// empty when starting a new stage.
+    pub fn begin_stage_edit(&mut self, channel_id: Snowflake) {
+        let topic = self
+            .stage_instance
+            .as_ref()
+            .filter(|(ch, _, _)| *ch == channel_id)
+            .map(|(_, _, topic)| topic.clone())
+            .unwrap_or_default();
+        self.stage_topic_prompt = Some((channel_id, TextInput::new(topic)));
+        self.dirty = true;
+    }
+
+    /// Create the stage instance with the prompted topic, or edit the
+    /// live instance's topic when one is active in this channel.
     pub fn save_stage_topic(&mut self) {
         let Some((channel_id, input)) = self.stage_topic_prompt.take() else { return };
         let topic = input.text.trim().to_string();
@@ -7274,10 +7295,25 @@ impl WcordApp {
             self.toast_text("add a topic for the stage");
             return;
         }
-        self.request(
-            Pending::CreateStage { channel_id },
-            RestRequest::CreateStageInstance { channel_id, topic },
-        );
+        let live_instance = self
+            .stage_instance
+            .as_ref()
+            .filter(|(ch, _, _)| *ch == channel_id)
+            .map(|(_, id, _)| *id);
+        match live_instance {
+            Some(instance_id) => {
+                self.request(
+                    Pending::EditStage { channel_id },
+                    RestRequest::EditStageInstance { channel_id, instance_id, topic },
+                );
+            }
+            None => {
+                self.request(
+                    Pending::CreateStage { channel_id },
+                    RestRequest::CreateStageInstance { channel_id, topic },
+                );
+            }
+        }
     }
 
     /// End the active stage in the viewed stage channel.

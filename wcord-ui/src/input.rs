@@ -2449,6 +2449,12 @@ impl WcordApp {
             self.end_stage();
             return;
         }
+        if self.hit.stage_edit_topic.w > 0.0 && self.hit.stage_edit_topic.contains(position) {
+            if let Some(channel) = self.active_channel {
+                self.begin_stage_edit(channel);
+            }
+            return;
+        }
         if self.hit.stage_request_speak.w > 0.0 && self.hit.stage_request_speak.contains(position) {
             self.toggle_request_speak();
             return;
@@ -7080,6 +7086,18 @@ mod tests {
         assert!(text.contains("Launch Q&A"), "topic shown:\n{text}");
         assert!(text.contains("End stage"), "{text}");
         assert!(app.hit.stage_end.w > 0.0);
+
+        // Edit topic opens the prompt prefilled; saving edits the live instance.
+        let edit_btn = app.hit.stage_edit_topic;
+        assert!(edit_btn.w > 0.0, "edit topic button drawn for moderators");
+        app.on_click(glam::Vec2::new(edit_btn.x + 5.0, edit_btn.y + 5.0));
+        assert_eq!(app.stage_topic_prompt.as_ref().unwrap().1.text, "Launch Q&A");
+        app.stage_topic_prompt.as_mut().unwrap().1.set("Launch Q&A - updated");
+        app.save_stage_topic();
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::EditStage { channel_id: 25 })),
+            "topic edit queued against the live instance"
+        );
 
         // Ending clears locally and queues the DELETE.
         let end_btn = app.hit.stage_end;

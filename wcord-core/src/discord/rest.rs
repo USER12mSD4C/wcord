@@ -64,6 +64,7 @@ pub enum RestRequest {
     InviteSpeaker { channel_id: Snowflake, instance_id: Snowflake, user_id: Snowflake },
     CreateStageInstance { channel_id: Snowflake, topic: String },
     EndStageInstance { channel_id: Snowflake, instance_id: Snowflake },
+    EditStageInstance { channel_id: Snowflake, instance_id: Snowflake, topic: String },
     AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
     SendTyping { channel_id: Snowflake },
     CreateDm { recipient_id: Snowflake },
@@ -288,7 +289,7 @@ impl RestRequest {
             RestRequest::CreateStageInstance { .. } => "POST",
             RestRequest::EndStageInstance { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
-            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } | RestRequest::SetGuildMemberVoice { .. } => "PATCH",
+            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } | RestRequest::SetGuildMemberVoice { .. } | RestRequest::EditStageInstance { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
             RestRequest::JoinThread { .. } | RestRequest::AddMemberRole { .. } => "PUT",
             RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } => "DELETE",
@@ -468,6 +469,9 @@ impl RestRequest {
             RestRequest::EndStageInstance { channel_id, instance_id } => {
                 format!("{api_base}/channels/{channel_id}/stage-instances/{instance_id}")
             }
+            RestRequest::EditStageInstance { channel_id, instance_id, .. } => {
+                format!("{api_base}/channels/{channel_id}/stage-instances/{instance_id}")
+            }
             RestRequest::InviteSpeaker { channel_id, instance_id, user_id } => {
                 format!("{api_base}/channels/{channel_id}/stage-instances/{instance_id}/speakers/{user_id}")
             }
@@ -524,6 +528,7 @@ impl RestRequest {
             RestRequest::FetchStageInstance { channel_id } => format!("GET /channels/{channel_id}/stage-instances/active"),
             RestRequest::SetScheduledEventInterest { guild_id, event_id, .. } => format!("PUT /guilds/{guild_id}/scheduled-events/{event_id}/users/@me"),
             RestRequest::CreateStageInstance { channel_id, .. } => format!("POST /channels/{channel_id}/stage-instances"),
+            RestRequest::EditStageInstance { channel_id, .. } => format!("PATCH /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
             RestRequest::InviteSpeaker { channel_id, .. } => format!("PUT /channels/{channel_id}/stage-instances/speakers"),
             RestRequest::SearchMessages { guild_id: Some(guild_id), .. } => format!("GET /guilds/{guild_id}/messages/search"),
@@ -699,6 +704,9 @@ impl RestRequest {
                     body.insert("deaf".into(), json!(deaf));
                 }
                 RequestBody::Json(Value::Object(body))
+            }
+            RestRequest::EditStageInstance { topic, .. } => {
+                RequestBody::Json(json!({ "topic": topic }))
             }
             RestRequest::CreateStageInstance { topic, .. } => {
                 RequestBody::Json(json!({
@@ -1435,7 +1443,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
         RestRequest::MoveVoiceMember { .. } | RestRequest::SetGuildMemberVoice { .. } => RestOutcome::Done,
         RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } => RestOutcome::Done,
-        RestRequest::FetchStageInstance { .. } | RestRequest::CreateStageInstance { .. } => serde_json::from_value::<StageInstance>(value)
+        RestRequest::FetchStageInstance { .. } | RestRequest::CreateStageInstance { .. } | RestRequest::EditStageInstance { .. } => serde_json::from_value::<StageInstance>(value)
             .map(|instance| RestOutcome::StageInstance(Some(Box::new(instance))))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad stage instance payload: {e}"), retry_after: None }),
         RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
@@ -2381,6 +2389,13 @@ mod tests {
                 assert_eq!(body["topic"], "Launch Q&A");
                 assert_eq!(body["send_notification_to_all"], false);
             }
+            _ => panic!("expected a JSON body"),
+        }
+        let edit_stage = RestRequest::EditStageInstance { channel_id: 25, instance_id: 900, topic: "New topic".into() };
+        assert_eq!(edit_stage.method(), "PATCH");
+        assert_eq!(edit_stage.path("https://x/api"), "https://x/api/channels/25/stage-instances/900");
+        match edit_stage.body() {
+            RequestBody::Json(body) => assert_eq!(body["topic"], "New topic"),
             _ => panic!("expected a JSON body"),
         }
         let end_stage = RestRequest::EndStageInstance { channel_id: 25, instance_id: 900 };

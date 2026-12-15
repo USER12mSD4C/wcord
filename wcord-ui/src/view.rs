@@ -5859,7 +5859,7 @@ impl WcordApp {
             if let Some((_, _, topic)) = &instance {
                 if !topic.is_empty() {
                     let topic_x = state_x + 20.0 + text_width(state, 12.0, false) + 10.0;
-                    let reserve = if moderator { 110.0 } else { 16.0 };
+                    let reserve = if moderator { 206.0 } else { 16.0 };
                     paint.text_clipped(topic_x, panel.y + 11.0, topic, 12.0, self.theme.text_muted, false, (panel.right() - topic_x - reserve).max(40.0));
                 }
             }
@@ -5869,6 +5869,11 @@ impl WcordApp {
                     paint.rounded(end, 6.0, with_alpha(self.theme.danger, 0.85));
                     paint.centered_text(end.x + end.w / 2.0, end.y + 19.0, "End stage", 11.0, [1.0; 4], true);
                     self.hit.stage_end = end;
+                    let edit = Rect::new(panel.right() - 200.0, panel.y + 8.0, 88.0, 28.0);
+                    paint.rounded(edit, 6.0, self.theme.background_hover);
+                    paint.bordered(edit, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                    paint.centered_text(edit.x + edit.w / 2.0, edit.y + 19.0, "Edit topic", 11.0, self.theme.text_normal, true);
+                    self.hit.stage_edit_topic = edit;
                 } else {
                     let start = Rect::new(panel.right() - 104.0, panel.y + 8.0, 92.0, 28.0);
                     paint.rounded(start, 6.0, self.theme.accent);
