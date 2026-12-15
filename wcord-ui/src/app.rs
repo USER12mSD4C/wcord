@@ -72,6 +72,8 @@ pub enum SettingsEntry {
     CycleInput,
     CycleCamera,
     CycleCameraResolution,
+    TogglePttMode,
+    CyclePttKey,
     RefreshDevices,
     Logout,
     ToggleEmailReveal,
@@ -393,6 +395,14 @@ pub struct ViewerImage {
     pub view_w: f32,
     pub view_h: f32,
 }
+
+/// Push-to-talk key choices: (config id, label).
+pub const PTT_KEYS: [(&str, &str); 4] = [
+    ("alt_right", "Right Alt"),
+    ("alt_left", "Left Alt"),
+    ("ctrl_right", "Right Ctrl"),
+    ("caps_lock", "Caps Lock"),
+];
 
 /// AutoMod rule presets offered in the create form:
 /// (trigger_type, label, default rule name).
@@ -9731,6 +9741,10 @@ impl WcordApp {
         self.voice_server = None;
         self.voice_started = false;
         self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf, None);
+        if self.config.ptt_mode {
+            // Start gated shut; the key press opens the mic.
+            self.network.voice_set_ptt(false);
+        }
         log::debug!("join_voice: requested channel {channel_id} (guild {guild_id:?})");
         self.status_line = "joining voice...".into();
         self.dirty = true;

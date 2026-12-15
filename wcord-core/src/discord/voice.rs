@@ -80,6 +80,9 @@ pub enum VoiceCommand {
     SetMute { muted: bool },
     /// Deafen locally: incoming audio is not played while true.
     SetDeafened { deafened: bool },
+    /// Push-to-talk gate: mic audio only flows while true (and the
+    /// speaking flag broadcast to the server follows it).
+    SetPtt { transmitting: bool },
     /// Per-user playback volume multiplier (1.0 = unchanged, 0..=2).
     SetUserVolume { user_id: Snowflake, volume: f32 },
     /// Leave the current connection.
@@ -243,6 +246,7 @@ fn voice_session(
     let mut receiving = false;
     let mut server_addr: Option<SocketAddr> = None;
     let muted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ptt_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut deafened = false;
     let mut _microphone: Option<MicSender> = None;
     // DAVE (E2EE) state: the MLS session, the negotiated protocol version
@@ -326,6 +330,11 @@ fn voice_session(
                 }
                 Ok(VoiceCommand::SetDeafened { deafened: now_deafened }) => {
                     deafened = now_deafened;
+                }
+                Ok(VoiceCommand::SetPtt { transmitting }) => {
+                    ptt_gate.store(transmitting, std::sync::atomic::Ordering::Relaxed);
+                    let speaking = if transmitting && !muted.load(std::sync::atomic::Ordering::Relaxed) { 1 } else { 0 };
+                    let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": speaking, "delay": 0, "ssrc": ssrc } }));
                 }
                 Ok(VoiceCommand::StartScreenShare { x, y, width, height, fps }) => {
                     if screen_share.is_none() {
@@ -573,8 +582,9 @@ fn voice_session(
                             debug!("voice: no audio sink (playback device unavailable)");
                         }
                         if streams.is_none() {
-                            // Announce that we speak, then start the microphone.
-                            let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }));
+                            // Announce speaking state, then start the microphone.
+                            let speaking = if ptt_gate.load(std::sync::atomic::Ordering::Relaxed) && !muted.load(std::sync::atomic::Ordering::Relaxed) { 1 } else { 0 };
+                            let _ = send_json(&mut socket, &json!({ "op": 5, "d": { "speaking": speaking, "delay": 0, "ssrc": ssrc } }));
                             if let (Some(socket_udp), Some(server)) = (udp.as_ref(), server_addr) {
                                 if let Ok(send_socket) = socket_udp.try_clone() {
                                     _microphone = MicSender::start(
@@ -583,6 +593,7 @@ fn voice_session(
                                         key_bytes,
                                         ssrc,
                                         muted.clone(),
+                                        ptt_gate.clone(),
                                         dave.clone(),
                                         audio_input.map(str::to_string),
                                     );
@@ -1139,6 +1150,7 @@ impl MicSender {
         key: [u8; 32],
         ssrc: u32,
         muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ptt_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
         dave: SharedDave,
         device: Option<String>,
     ) -> Option<Self> {
@@ -1146,7 +1158,7 @@ impl MicSender {
         let stop_thread = stop.clone();
         let handle = std::thread::Builder::new()
             .name("wcord-mic".into())
-            .spawn(move || mic_loop(socket, server, key, ssrc, muted, dave, stop_thread, device))
+            .spawn(move || mic_loop(socket, server, key, ssrc, muted, ptt_gate, dave, stop_thread, device))
             .ok()?;
         Some(Self { stop, _handle: Some(handle) })
     }
@@ -1398,6 +1410,7 @@ fn mic_loop(
     key: [u8; 32],
     ssrc: u32,
     muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ptt_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dave: SharedDave,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     device: Option<String>,
@@ -1450,7 +1463,7 @@ fn mic_loop(
                 log::warn!("voice: microphone read failed (error {error}) - capture stopped");
                 break;
             }
-            if muted.load(Ordering::Relaxed) {
+            if muted.load(Ordering::Relaxed) || !ptt_gate.load(Ordering::Relaxed) {
                 continue;
             }
             let len = opus_encode(encoder, pcm.as_ptr(), FRAME_SAMPLES as i32, encoded.as_mut_ptr(), encoded.len() as i32);

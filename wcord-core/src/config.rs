@@ -92,6 +92,12 @@ pub struct Config {
     /// Camera capture height in pixels (480, 720, or 1080).
     #[serde(default = "default_camera_height")]
     pub camera_height: u32,
+    /// Push-to-talk voice mode (false = open mic).
+    #[serde(default)]
+    pub ptt_mode: bool,
+    /// PTT key id: alt_right, alt_left, ctrl_right, caps_lock.
+    #[serde(default = "default_ptt_key")]
+    pub ptt_key: String,
     /// Locally muted channels (no notifications or mention badges).
     pub muted_channels: Vec<u64>,
     /// Locally muted guilds (every channel inside them).
@@ -191,6 +197,8 @@ impl Default for Config {
             ui_scale: 1.15,
             share_fps: 30,
             camera_height: 720,
+            ptt_mode: false,
+            ptt_key: "alt_right".to_string(),
             muted_channels: Vec::new(),
             muted_guilds: Vec::new(),
             media_volume: 1.0,
@@ -226,6 +234,10 @@ fn default_share_fps() -> u32 {
 
 fn default_camera_height() -> u32 {
     720
+}
+
+fn default_ptt_key() -> String {
+    "alt_right".to_string()
 }
 
 fn default_media_volume() -> f32 {

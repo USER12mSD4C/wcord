@@ -9718,6 +9718,15 @@ impl WcordApp {
                 let camera = self.config.camera.clone().unwrap_or_else(|| "First available".into());
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleCamera, "Camera", &camera, false);
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleCameraResolution, "Camera resolution", &format!("{}p", self.config.camera_height), false);
+                self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::TogglePttMode, "Voice mode", if self.config.ptt_mode { "Push to talk" } else { "Open mic" }, false);
+                if self.config.ptt_mode {
+                    let ptt_label = crate::app::PTT_KEYS
+                        .iter()
+                        .find(|(id, _)| *id == self.config.ptt_key)
+                        .map(|(_, label)| *label)
+                        .unwrap_or("Right Alt");
+                    self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CyclePttKey, "Push-to-talk key", ptt_label, false);
+                }
                 let counts = format!("{} outputs - {} inputs - {} cameras", self.audio_outputs.len(), self.audio_inputs.len(), self.cameras.len());
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::RefreshDevices, "Refresh device list", &counts, false);
                 y += 4.0;

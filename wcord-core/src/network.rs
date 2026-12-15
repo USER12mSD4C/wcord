@@ -356,6 +356,11 @@ impl Network {
         let _ = self.voice_tx.send(VoiceCommand::SetMute { muted });
     }
 
+    /// Push-to-talk gate for the voice worker.
+    pub fn voice_set_ptt(&self, transmitting: bool) {
+        let _ = self.voice_tx.send(VoiceCommand::SetPtt { transmitting });
+    }
+
     pub fn submit_mfa(&self, code: &str, ticket: &str) {
         let _ = self.auth_tx.send(LoginCommand::Mfa {
             code: code.to_string(),

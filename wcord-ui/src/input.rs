@@ -162,6 +162,8 @@ impl WcordApp {
                     if event.state == ElementState::Pressed {
                         self.on_key(event);
                         self.dirty = true;
+                    } else {
+                        self.on_key_released(event);
                     }
                 }
                 WindowEvent::DroppedFile(path) => {
@@ -230,7 +232,35 @@ impl WcordApp {
 
     // ---------------------------------------------------------------- input
 
+    /// Whether this keyboard event is the configured push-to-talk key.
+    fn ptt_matches(&self, key: &KeyEvent) -> bool {
+        if !self.config.ptt_mode {
+            return false;
+        }
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let code = match key.physical_key {
+            PhysicalKey::Code(code) => code,
+            PhysicalKey::Unidentified(_) => return false,
+        };
+        match self.config.ptt_key.as_str() {
+            "alt_left" => code == KeyCode::AltLeft,
+            "ctrl_right" => code == KeyCode::ControlRight,
+            "caps_lock" => code == KeyCode::CapsLock,
+            _ => code == KeyCode::AltRight,
+        }
+    }
+
+    fn on_key_released(&mut self, key: &KeyEvent) {
+        if self.ptt_matches(key) {
+            self.network.voice_set_ptt(false);
+            self.dirty = true;
+        }
+    }
+
     fn on_key(&mut self, key: &KeyEvent) {
+        if self.ptt_matches(key) && !key.repeat {
+            self.network.voice_set_ptt(true);
+        }
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
@@ -2993,6 +3023,24 @@ impl WcordApp {
                 self.save_config();
                 self.dirty = true;
             }
+            SettingsEntry::TogglePttMode => {
+                self.config.ptt_mode = !self.config.ptt_mode;
+                if !self.config.ptt_mode {
+                    // Open mic again: lift the gate immediately.
+                    self.network.voice_set_ptt(true);
+                } else {
+                    self.network.voice_set_ptt(false);
+                }
+                self.save_config();
+                self.dirty = true;
+            }
+            SettingsEntry::CyclePttKey => {
+                let ids: Vec<&str> = crate::app::PTT_KEYS.iter().map(|(id, _)| *id).collect();
+                let current = ids.iter().position(|id| *id == self.config.ptt_key).unwrap_or(0);
+                self.config.ptt_key = ids[(current + 1) % ids.len()].to_string();
+                self.save_config();
+                self.dirty = true;
+            }
             SettingsEntry::RefreshDevices => self.refresh_devices(),
             SettingsEntry::Logout => {
                 self.logout();
@@ -4200,6 +4248,7 @@ mod tests {
             SettingsEntry::CycleInput,
             SettingsEntry::CycleCamera,
             SettingsEntry::RefreshDevices,
+            SettingsEntry::TogglePttMode,
         ] {
             assert!(
                 app.settings_entries.iter().any(|entry| std::mem::discriminant(entry) == std::mem::discriminant(&expected)),
@@ -8529,6 +8578,29 @@ mod tests {
         assert_eq!(app.state.automod_rules[&86][0].id, 80, "rollback restores index");
         app.state.apply(&GatewayEvent::AutoModRuleDelete { guild_id: 86, rule_id: 80 });
         assert_eq!(app.state.automod_rules[&86].len(), 2, "gateway delete removes");
+    }
+
+    #[test]
+    fn ptt_settings_toggle_and_key_cycle() {
+        use crate::app::SettingsEntry;
+
+        let mut app = chat_app();
+        assert!(!app.config.ptt_mode, "open mic by default");
+        assert_eq!(app.config.ptt_key, "alt_right");
+
+        app.activate_settings(SettingsEntry::TogglePttMode);
+        assert!(app.config.ptt_mode);
+        app.activate_settings(SettingsEntry::CyclePttKey);
+        assert_eq!(app.config.ptt_key, "alt_left");
+        app.activate_settings(SettingsEntry::CyclePttKey);
+        assert_eq!(app.config.ptt_key, "ctrl_right");
+        app.activate_settings(SettingsEntry::CyclePttKey);
+        assert_eq!(app.config.ptt_key, "caps_lock");
+        app.activate_settings(SettingsEntry::CyclePttKey);
+        assert_eq!(app.config.ptt_key, "alt_right", "key cycle wraps");
+
+        app.activate_settings(SettingsEntry::TogglePttMode);
+        assert!(!app.config.ptt_mode);
     }
 
     #[test]
