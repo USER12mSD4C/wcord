@@ -127,6 +127,12 @@ pub enum RestRequest {
     FetchGuildMembers { guild_id: Snowflake, after: Option<Snowflake>, limit: u16 },
 
     GuildEdit { guild_id: Snowflake, name: String, icon: Option<String> },
+    GuildSettingsEdit {
+        guild_id: Snowflake,
+        verification_level: Option<u8>,
+        explicit_content_filter: Option<u8>,
+        default_message_notifications: Option<u8>,
+    },
     CreateGuildChannel { guild_id: Snowflake, name: String, kind: u8 },
     /// Edit a channel's name, topic, slowmode and permission overwrites.
     EditChannel {
@@ -343,7 +349,7 @@ impl RestRequest {
             RestRequest::SendTyping { .. } | RestRequest::AckMessage { .. } => "POST",
             RestRequest::CreateDm { .. } | RestRequest::JoinInvite { .. } => "POST",
             RestRequest::JoinGuild { .. } => "PUT",
-                    RestRequest::GuildEdit { .. } => "PATCH",
+                    RestRequest::GuildEdit { .. } | RestRequest::GuildSettingsEdit { .. } => "PATCH",
             RestRequest::SendSticker { .. } => "POST",
             RestRequest::FetchGuildApplicationCommands { .. } | RestRequest::FetchChannelApplicationCommands { .. } => "GET",
             RestRequest::RunApplicationCommand { .. } => "POST",
@@ -481,7 +487,7 @@ impl RestRequest {
                     )
                 }
             }
-                    RestRequest::GuildEdit { guild_id, .. } => format!("{api_base}/guilds/{guild_id}"),
+                    RestRequest::GuildEdit { guild_id, .. } | RestRequest::GuildSettingsEdit { guild_id, .. } => format!("{api_base}/guilds/{guild_id}"),
             RestRequest::CreateGuildChannel { guild_id, .. } => format!("{api_base}/guilds/{guild_id}/channels"),
             RestRequest::DeleteChannel { channel_id } | RestRequest::EditChannel { channel_id, .. } => {
                 format!("{api_base}/channels/{channel_id}")
@@ -662,7 +668,7 @@ impl RestRequest {
             RestRequest::JoinGuild { .. } => "PUT /guilds/members/@me".into(),
             RestRequest::FetchDiscoverableGuilds { .. } => "GET /discoverable-guilds".into(),
             RestRequest::FetchGuildMembers { guild_id, .. } => format!("GET /guilds/{guild_id}/members"),
-                    RestRequest::GuildEdit { guild_id, .. } => format!("PATCH /guilds/{guild_id}"),
+                    RestRequest::GuildEdit { guild_id, .. } | RestRequest::GuildSettingsEdit { guild_id, .. } => format!("PATCH /guilds/{guild_id}"),
             RestRequest::CreateGuildChannel { guild_id, .. } => format!("POST /guilds/{guild_id}/channels"),
             RestRequest::DeleteChannel { channel_id } | RestRequest::EditChannel { channel_id, .. } => {
                 format!("{} /channels/{channel_id}", self.method())
@@ -757,6 +763,24 @@ impl RestRequest {
                 let mut body = json!({ "name": name });
                 if let Some(icon) = icon {
                     body["icon"] = json!(icon);
+                }
+                RequestBody::Json(body)
+            }
+            RestRequest::GuildSettingsEdit {
+                verification_level,
+                explicit_content_filter,
+                default_message_notifications,
+                ..
+            } => {
+                let mut body = json!({});
+                if let Some(level) = verification_level {
+                    body["verification_level"] = json!(level);
+                }
+                if let Some(filter) = explicit_content_filter {
+                    body["explicit_content_filter"] = json!(filter);
+                }
+                if let Some(notifications) = default_message_notifications {
+                    body["default_message_notifications"] = json!(notifications);
                 }
                 RequestBody::Json(body)
             }
@@ -1705,7 +1729,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
                 Err(e) => RestOutcome::Error { status: None, message: format!("bad gif payload: {e}"), retry_after: None },
             }
         }
-            RestRequest::GuildEdit { .. } => RestOutcome::Done,
+            RestRequest::GuildEdit { .. } | RestRequest::GuildSettingsEdit { .. } => RestOutcome::Done,
         RestRequest::CreateGuildChannel { .. } => serde_json::from_value::<Channel>(value)
             .map(RestOutcome::ChannelCreated)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad channel payload: {e}"), retry_after: None }),
@@ -2343,6 +2367,25 @@ mod tests {
             }
             _ => panic!("expected a JSON body"),
         }
+        let settings_edit = RestRequest::GuildSettingsEdit {
+            guild_id: 10,
+            verification_level: Some(3),
+            explicit_content_filter: None,
+            default_message_notifications: Some(1),
+        };
+        assert_eq!(settings_edit.method(), "PATCH");
+        assert_eq!(settings_edit.path("https://x/api"), "https://x/api/guilds/10");
+        match settings_edit.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["verification_level"], 3);
+                assert_eq!(body["default_message_notifications"], 1);
+                assert!(body.get("explicit_content_filter").is_none(), "only set fields are sent");
+                assert!(body.get("name").is_none(), "settings edit does not send a name");
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        assert!(matches!(outcome_from_json(&settings_edit, json!({})), RestOutcome::Done));
+
         let edit_icon = RestRequest::GuildEdit {
             guild_id: 10,
             name: "New".into(),

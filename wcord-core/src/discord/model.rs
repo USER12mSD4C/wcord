@@ -297,6 +297,15 @@ pub struct Guild {
     pub scheduled_events: Vec<GuildScheduledEvent>,
     #[serde(default)]
     pub unavailable: bool,
+    /// 0 none, 1 low, 2 medium, 3 high, 4 very high.
+    #[serde(default)]
+    pub verification_level: u8,
+    /// 0 scan nothing, 1 members without media, 2 all members.
+    #[serde(default)]
+    pub explicit_content_filter: u8,
+    /// 0 all messages, 1 mentions only.
+    #[serde(default)]
+    pub default_message_notifications: u8,
 }
 
 /// A guild scheduled event (stage/voice/text happening at a time).

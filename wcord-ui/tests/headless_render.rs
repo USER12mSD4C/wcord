@@ -2198,6 +2198,44 @@ fn members_tab_lists_members_with_search_and_status() {
 }
 
 #[test]
+fn overview_shows_guild_safety_setting_cycles() {
+    use wcord_ui::app::ServerSettingsAction;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    // Owner alice (id 1) with non-default safety settings.
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild", "owner_id": "1",
+        "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": [],
+        "verification_level": 2,
+        "explicit_content_filter": 1,
+        "default_message_notifications": 0
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+    app.state.me = Some(me);
+    app.open_server_settings(10);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Verification level"), "verification row:\n{text}");
+    assert!(text.contains("Medium"), "current verification value:\n{text}");
+    assert!(text.contains("Explicit content filter"), "filter row:\n{text}");
+    assert!(text.contains("No-media members"), "current filter value:\n{text}");
+    assert!(text.contains("Default notifications"), "notifications row:\n{text}");
+    assert!(text.contains("All messages"), "current notifications value:\n{text}");
+    assert!(
+        app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::CycleVerification)),
+        "verification cycle hitbox"
+    );
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::ServerSettingsTab;
 

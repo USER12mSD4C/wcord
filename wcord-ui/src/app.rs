@@ -269,6 +269,9 @@ pub enum ServerSettingsAction {
     UploadEmoji,
     DeleteEmoji(Snowflake),
     FocusMemberQuery,
+    CycleVerification,
+    CycleContentFilter,
+    CycleNotifications,
     ViewMember(Snowflake),
     KickMember(Snowflake),
     BanMember(Snowflake),
@@ -7025,6 +7028,54 @@ impl WcordApp {
             }
             Err(error) => self.toast_text(format!("could not read icon file: {error}")),
         }
+    }
+
+    /// Whether our member can edit guild settings (MANAGE_GUILD or
+    /// ADMINISTRATOR, or the guild owner).
+    pub fn can_manage_guild(&self, guild_id: Snowflake) -> bool {
+        self.guild_perm_check(guild_id, (1u64 << 5) | (1 << 3))
+    }
+
+    /// Cycle one guild safety setting (0 verification, 1 content
+    /// filter, 2 notifications) and PATCH it; optimistic, gated by
+    /// MANAGE_GUILD/ADMINISTRATOR/owner.
+    pub fn cycle_guild_setting(&mut self, kind: u8) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        if !self.can_manage_guild(guild_id) {
+            return;
+        }
+        let mut request = RestRequest::GuildSettingsEdit {
+            guild_id,
+            verification_level: None,
+            explicit_content_filter: None,
+            default_message_notifications: None,
+        };
+        {
+            let Some(guild) = self.state.guilds.get_mut(&guild_id) else { return };
+            match kind {
+                0 => {
+                    guild.verification_level = (guild.verification_level + 1) % 5;
+                    if let RestRequest::GuildSettingsEdit { verification_level, .. } = &mut request {
+                        *verification_level = Some(guild.verification_level);
+                    }
+                }
+                1 => {
+                    guild.explicit_content_filter = (guild.explicit_content_filter + 1) % 3;
+                    if let RestRequest::GuildSettingsEdit { explicit_content_filter, .. } = &mut request {
+                        *explicit_content_filter = Some(guild.explicit_content_filter);
+                    }
+                }
+                _ => {
+                    guild.default_message_notifications = (guild.default_message_notifications + 1) % 2;
+                    if let RestRequest::GuildSettingsEdit { default_message_notifications, .. } = &mut request {
+                        *default_message_notifications = Some(guild.default_message_notifications);
+                    }
+                }
+            }
+        }
+        self.request(Pending::Server, request);
+        self.dirty = true;
     }
 
     pub fn save_server_name(&mut self) {

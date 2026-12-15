@@ -5132,6 +5132,47 @@ impl WcordApp {
                 y += 24.0;
                 paint.text_top(content.x + 4.0, y, &format!("{members} members - {channels} channels"), 12.0, self.theme.text_normal, false);
                 y += 24.0;
+                // Guild safety settings (MANAGE_GUILD): click value to cycle.
+                if self.can_manage_guild(settings.guild_id) {
+                    const VERIFICATION: [&str; 5] = ["None", "Low", "Medium", "High", "Very high"];
+                    const CONTENT_FILTER: [&str; 3] = ["Don't scan", "No-media members", "All members"];
+                    const NOTIFICATIONS: [&str; 2] = ["All messages", "Mentions only"];
+                    let guild_now = self.state.guilds.get(&settings.guild_id);
+                    let rows_spec: [(ServerSettingsAction, &str, String); 3] = [
+                        (
+                            ServerSettingsAction::CycleVerification,
+                            "Verification level",
+                            VERIFICATION[guild_now.map(|g| g.verification_level as usize).unwrap_or(0).min(4)].to_string(),
+                        ),
+                        (
+                            ServerSettingsAction::CycleContentFilter,
+                            "Explicit content filter",
+                            CONTENT_FILTER[guild_now.map(|g| g.explicit_content_filter as usize).unwrap_or(0).min(2)].to_string(),
+                        ),
+                        (
+                            ServerSettingsAction::CycleNotifications,
+                            "Default notifications",
+                            NOTIFICATIONS[guild_now.map(|g| g.default_message_notifications as usize).unwrap_or(0).min(1)].to_string(),
+                        ),
+                    ];
+                    for (action, label, value) in rows_spec {
+                        let row = Rect::new(content.x, y, content.w, 34.0);
+                        max_y = max_y.max(row.bottom());
+                        if row.bottom() >= content.y && row.y <= content.bottom() {
+                            if hovered(self.mouse, row) {
+                                paint.rounded(row, 5.0, self.theme.background_hover);
+                            }
+                            paint.text_top(row.x + 4.0, row.y + 9.0, label, 12.0, self.theme.text_normal, false);
+                            let pill_w = (text_width(&value, 12.0, false) + 28.0).max(110.0);
+                            let pill = Rect::new(row.right() - pill_w, row.y + 3.0, pill_w, 28.0);
+                            paint.rounded(pill, 6.0, self.theme.background_selected);
+                            paint.centered_text(pill.x + pill.w / 2.0 - 6.0, pill.y + 19.0, &value, 12.0, self.theme.text_normal, false);
+                            paint.text_top(pill.right() - 20.0, pill.y + 8.0, ">", 13.0, self.theme.text_muted, false);
+                            self.hit.server_settings_rows.push((action, row));
+                        }
+                        y += 38.0;
+                    }
+                }
             }
             ServerSettingsTab::Channels => {
                 paint.text_top(content.x + 4.0, y, "New channel", 12.0, self.theme.text_muted, false);

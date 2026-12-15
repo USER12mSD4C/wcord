@@ -3587,6 +3587,9 @@ impl WcordApp {
                 }
             }
             Action::SaveName => self.save_server_name(),
+            Action::CycleVerification => self.cycle_guild_setting(0),
+            Action::CycleContentFilter => self.cycle_guild_setting(1),
+            Action::CycleNotifications => self.cycle_guild_setting(2),
             Action::ChangeGuildIcon => self.change_guild_icon(),
             Action::CreateText => self.create_server_channel(wcord_core::discord::model::CHANNEL_TEXT),
             Action::CreateVoice => self.create_server_channel(wcord_core::discord::model::CHANNEL_VOICE),
@@ -7935,6 +7938,58 @@ mod tests {
         app.on_click(glam::Vec2::new(row_rect.x + 6.0, row_rect.y + 6.0));
         assert!(app.server_settings.is_none(), "settings closes on view member");
         assert!(app.profile.is_some(), "profile popout opens");
+    }
+
+    #[test]
+    fn guild_setting_cycles_wrap_and_require_manage_guild() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User};
+
+        fn settings_app(with_power: bool) -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let my_roles = if with_power {
+                serde_json::json!(["20"])
+            } else {
+                serde_json::json!([])
+            };
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "81", "name": "Settings",
+                "channels": [{"id": "61", "type": 0, "name": "chat", "guild_id": "81", "position": 0}],
+                "members": [{"user": {"id": "1", "username": "alice"}, "roles": my_roles}],
+                // MANAGE_GUILD = 1<<5 = 32.
+                "roles": [{"id": "20", "name": "mod", "permissions": "32"}],
+                "verification_level": 4,
+                "explicit_content_filter": 2,
+                "default_message_notifications": 1
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+            app.state.me = Some(me);
+            app.open_server_settings(81);
+            app
+        }
+
+        // No MANAGE_GUILD: cycling is a no-op (no state change, no PATCH).
+        let mut app = settings_app(false);
+        assert!(!app.can_manage_guild(81));
+        app.cycle_guild_setting(0);
+        assert_eq!(app.state.guilds[&81].verification_level, 4);
+        assert!(!app.pending.values().any(|p| matches!(p, Pending::Server)));
+
+        // With power: each cycle wraps and queues a PATCH.
+        let mut app = settings_app(true);
+        assert!(app.can_manage_guild(81));
+        app.cycle_guild_setting(0);
+        assert_eq!(app.state.guilds[&81].verification_level, 0, "verification wraps 4 -> 0");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "PATCH queued");
+        app.cycle_guild_setting(1);
+        assert_eq!(app.state.guilds[&81].explicit_content_filter, 0, "content filter wraps 2 -> 0");
+        app.cycle_guild_setting(2);
+        assert_eq!(app.state.guilds[&81].default_message_notifications, 0, "notifications wraps 1 -> 0");
+        app.cycle_guild_setting(2);
+        assert_eq!(app.state.guilds[&81].default_message_notifications, 1);
     }
 
     #[test]
