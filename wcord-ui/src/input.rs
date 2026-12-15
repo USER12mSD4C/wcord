@@ -8686,6 +8686,44 @@ mod tests {
     }
 
     #[test]
+    fn user_volumes_persist_and_restore() {
+        use std::sync::Arc;
+        use wcord_core::discord::voice::VoiceEvent;
+        use wcord_core::{Config, Network};
+        use yhandi_engine::ui::TextMeasurer;
+
+        let mut app = chat_app();
+        app.set_user_volume(42, 1.5);
+        app.set_user_volume(7, 0.25);
+        assert_eq!(app.user_volume(42), 1.5);
+        assert!(app.config.user_volumes.contains(&(42, 1.5)), "{:?}", app.config.user_volumes);
+        assert!(app.config.user_volumes.contains(&(7, 0.25)));
+        // Re-setting the same rounded value is a no-op for storage.
+        app.set_user_volume(42, 1.504);
+        assert_eq!(app.config.user_volumes.iter().filter(|(id, _)| *id == 42).count(), 1);
+
+        // A fresh app built from the same config restores the volumes.
+        let waker: wcord_core::Waker = Arc::new(|| {});
+        let network = Network::spawn(waker.clone(), "ws://127.0.0.1:1".into(), "http://127.0.0.1:1".into(), None);
+        let restored = crate::app::WcordApp::new(
+            network,
+            app.config.clone(),
+            TextMeasurer::new(7.5, 9.6),
+            waker,
+        );
+        assert_eq!(restored.user_volume(42), 1.5, "volume restored from config");
+        assert_eq!(restored.user_volume(7), 0.25);
+        assert_eq!(restored.user_volume(99), 1.0, "unknown user defaults to unity");
+
+        // Connected replays the voice mode without panicking.
+        let mut app = chat_app();
+        app.config.voice_mode = "activity".to_string();
+        app.handle_voice(VoiceEvent::Connected { ssrc: 1 });
+        assert!(app.voice_connected);
+        let _ = Config::default();
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;

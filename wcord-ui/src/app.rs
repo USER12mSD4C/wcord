@@ -1576,6 +1576,8 @@ impl WcordApp {
         let collapsed_categories: std::collections::HashSet<Snowflake> =
             config.collapsed_categories.iter().copied().collect();
         let last_channel: HashMap<Snowflake, Snowflake> = config.last_channels.iter().copied().collect();
+        let restored_user_volumes: std::collections::HashMap<Snowflake, f32> =
+            config.user_volumes.iter().copied().collect();
         let restored_drafts: HashMap<Snowflake, Draft> = config
             .drafts
             .iter()
@@ -1708,7 +1710,7 @@ impl WcordApp {
             collapsed_categories,
             drafts: restored_drafts,
             speaking: std::collections::HashMap::new(),
-            user_volumes: std::collections::HashMap::new(),
+            user_volumes: restored_user_volumes,
             volume_drag_user: None,
             settings_volume_drag: false,
             settings_sensitivity_drag: false,
@@ -4050,10 +4052,26 @@ impl WcordApp {
     }
 
     /// Set (and remember) one user's playback volume, 0..=2.
+    /// Persisted to config (rounded to 2dp; unchanged values at that
+    /// precision skip the write so slider drags stay cheap).
     pub fn set_user_volume(&mut self, user_id: Snowflake, volume: f32) {
         let volume = volume.clamp(0.0, 2.0);
         self.user_volumes.insert(user_id, volume);
         self.network.set_user_volume(user_id, volume);
+        let rounded = (volume * 100.0).round() / 100.0;
+        let previous = self
+            .config
+            .user_volumes
+            .iter()
+            .find(|(id, _)| *id == user_id)
+            .map(|(_, value)| *value);
+        if previous != Some(rounded) {
+            match self.config.user_volumes.iter_mut().find(|(id, _)| *id == user_id) {
+                Some(entry) => entry.1 = rounded,
+                None => self.config.user_volumes.push((user_id, rounded)),
+            }
+            self.save_config();
+        }
         self.dirty = true;
     }
 
@@ -10096,6 +10114,9 @@ impl WcordApp {
                 self.voice_connected = true;
                 self.status_line = "voice connected".into();
                 log::debug!("app: voice connected (ssrc {ssrc})");
+                // Mode commands sent before the session existed are
+                // dropped by the voice worker; replay them now.
+                self.apply_voice_mode();
             }
             VoiceEvent::Receiving { .. } => self.voice_connected = true,
             VoiceEvent::Speaking { user_id, speaking } => {

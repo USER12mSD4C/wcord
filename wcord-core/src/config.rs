@@ -95,6 +95,9 @@ pub struct Config {
     /// Voice input mode: "open", "ptt", or "activity".
     #[serde(default = "default_voice_mode")]
     pub voice_mode: String,
+    /// Remembered per-user voice playback volumes (user id, 0..=2).
+    #[serde(default)]
+    pub user_volumes: Vec<(u64, f32)>,
     /// RNNoise microphone noise suppression.
     #[serde(default)]
     pub noise_suppression: bool,
@@ -209,6 +212,7 @@ impl Default for Config {
             ptt_key: "alt_right".to_string(),
             muted_channels: Vec::new(),
             muted_guilds: Vec::new(),
+            user_volumes: Vec::new(),
             media_volume: 1.0,
             sounds_enabled: true,
             sound_overrides: std::collections::HashMap::new(),
