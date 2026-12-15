@@ -144,6 +144,7 @@ pub enum RestRequest {
     CreateInvite { channel_id: Snowflake },
     FetchGuildInvites { guild_id: Snowflake },
     FetchGuildBans { guild_id: Snowflake },
+    FetchAuditLog { guild_id: Snowflake },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
     FetchScheduledEvents { guild_id: Snowflake },
     DeleteInvite { code: String },
@@ -195,6 +196,7 @@ pub enum RestOutcome {
     InviteCreated(Box<Invite>),
     GuildInvites(Vec<Invite>),
     GuildBans(Vec<GuildBan>),
+    AuditLog { entries: Vec<AuditLogEntry>, users: Vec<User> },
     ScheduledEvents { guild_id: Snowflake, events: Vec<GuildScheduledEvent> },
     StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
@@ -318,7 +320,7 @@ impl RestRequest {
             RestRequest::SubmitModalWithFiles { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
-            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } => "GET",
+            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } | RestRequest::FetchAuditLog { .. } => "GET",
             RestRequest::SetScheduledEventInterest { interested, .. } => if *interested { "PUT" } else { "DELETE" },
 }
     }
@@ -457,6 +459,7 @@ impl RestRequest {
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
             RestRequest::FetchGuildBans { guild_id } => format!("{api_base}/guilds/{guild_id}/bans?limit=100"),
+            RestRequest::FetchAuditLog { guild_id } => format!("{api_base}/guilds/{guild_id}/audit-logs?limit=50"),
             RestRequest::UnbanMember { guild_id, user_id } => format!("{api_base}/guilds/{guild_id}/bans/{user_id}"),
             RestRequest::FetchScheduledEvents { guild_id } => format!("{api_base}/guilds/{guild_id}/scheduled-events?with_user_count=true"),
             RestRequest::SetVoiceMemberMute { channel_id, user_id, .. } => {
@@ -605,6 +608,7 @@ impl RestRequest {
             RestRequest::CreateInvite { channel_id } => format!("POST /channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("GET /guilds/{guild_id}/invites"),
             RestRequest::FetchGuildBans { guild_id } => format!("GET /guilds/{guild_id}/bans"),
+            RestRequest::FetchAuditLog { guild_id } => format!("GET /guilds/{guild_id}/audit-logs"),
             RestRequest::UnbanMember { guild_id, user_id } => format!("DELETE /guilds/{guild_id}/bans/{user_id}"),
             RestRequest::FetchScheduledEvents { guild_id } => format!("GET /guilds/{guild_id}/scheduled-events"),
             RestRequest::DeleteInvite { code } => format!("DELETE /invites/{code}"),
@@ -1590,6 +1594,19 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::FetchGuildInvites { .. } => serde_json::from_value::<Vec<Invite>>(value)
             .map(RestOutcome::GuildInvites)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad invites payload: {e}"), retry_after: None }),
+        RestRequest::FetchAuditLog { .. } => {
+            let entries = value
+                .get("audit_log_entries")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<AuditLogEntry>>(v).ok())
+                .unwrap_or_default();
+            let users = value
+                .get("users")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<User>>(v).ok())
+                .unwrap_or_default();
+            RestOutcome::AuditLog { entries, users }
+        }
         RestRequest::FetchGuildBans { .. } => serde_json::from_value::<Vec<GuildBan>>(value)
             .map(RestOutcome::GuildBans)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad bans payload: {e}"), retry_after: None }),
@@ -2480,6 +2497,26 @@ mod tests {
         let unban = RestRequest::UnbanMember { guild_id: 10, user_id: 42 };
         assert_eq!(unban.method(), "DELETE");
         assert_eq!(unban.path("https://x/api"), "https://x/api/guilds/10/bans/42");
+
+        let audit = RestRequest::FetchAuditLog { guild_id: 10 };
+        assert_eq!(audit.method(), "GET");
+        assert_eq!(audit.path("https://x/api"), "https://x/api/guilds/10/audit-logs?limit=50");
+        match outcome_from_json(
+            &audit,
+            json!({
+                "audit_log_entries": [{"id": "100", "target_id": "11", "action_type": 8, "user_id": "7",
+                    "changes": [{"key": "name", "old_value": "old", "new_value": "new"}]}],
+                "users": [{"id": "7", "username": "mod"}]
+            }),
+        ) {
+            RestOutcome::AuditLog { entries, users } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].action_type, 8);
+                assert_eq!(entries[0].changes[0].key, "name");
+                assert_eq!(users[0].username, "mod");
+            }
+            other => panic!("expected audit log, got {other:?}"),
+        }
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

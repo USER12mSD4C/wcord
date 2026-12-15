@@ -2013,6 +2013,39 @@ fn server_settings_overview_shows_icon_change() {
 }
 
 #[test]
+fn audit_log_tab_lists_entries_with_changes() {
+    use wcord_ui::app::ServerSettingsTab;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.open_server_settings(10);
+    // 2026-12-20T18:00:00Z in snowflake form.
+    let entry_id = ((1_797_789_600_000u64 - 1_420_070_400_000) << 22) | 12345;
+    app.server_settings.as_mut().unwrap().audit_entries = vec![serde_json::from_value(serde_json::json!({
+        "id": entry_id.to_string(), "target_id": "11", "action_type": 3, "user_id": "1",
+        "changes": [
+            {"key": "name", "old_value": "chat", "new_value": "general"},
+            {"key": "topic", "old_value": "old topic", "new_value": "new topic"},
+            {"key": "nsfw", "old_value": false, "new_value": true},
+            {"key": "rate_limit_per_user", "old_value": 0, "new_value": 5}
+        ]
+    }))
+    .unwrap()];
+    app.server_settings.as_mut().unwrap().tab = ServerSettingsTab::AuditLog;
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Audit Log"), "{text}");
+    assert!(text.contains("alice"), "actor name shown:\n{text}");
+    assert!(text.contains("updated channel"), "action text:\n{text}");
+    assert!(text.contains("general"), "target channel name:\n{text}");
+    assert!(text.contains("name: chat"), "change summary:\n{text}");
+    assert!(text.contains("12-20 18:00"), "snowflake time:\n{text}");
+}
+
+#[test]
 fn component_embed_draws_its_container_blocks() {
     let mut app = test_app();
     app.screen = Screen::Main;

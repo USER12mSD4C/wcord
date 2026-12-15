@@ -1603,6 +1603,107 @@ pub fn strip_markdown(text: &str) -> String {
     out
 }
 
+/// Human text for an audit-log action type (common subset; unknown
+/// types fall back to a generic label).
+fn audit_action_text(action_type: u32) -> String {
+    let text = match action_type {
+        1 => "updated the server",
+        2 => "created channel",
+        3 => "updated channel",
+        4 => "deleted channel",
+        5 => "created a channel permission overwrite on",
+        6 => "updated a channel permission overwrite on",
+        7 => "deleted a channel permission overwrite on",
+        8 => "kicked",
+        9 => "pruned members from",
+        10 => "banned",
+        11 => "unbanned",
+        12 => "updated member",
+        13 => "updated roles of",
+        14 => "moved",
+        15 => "disconnected",
+        16 => "added bot",
+        17 => "created role",
+        18 => "updated role",
+        19 => "deleted role",
+        20 => "created invite for",
+        21 => "updated invite for",
+        22 => "deleted invite for",
+        23 => "created webhook",
+        24 => "updated webhook",
+        25 => "deleted webhook",
+        26 => "created emoji",
+        27 => "updated emoji",
+        28 => "deleted emoji",
+        29 => "deleted a message in",
+        30 => "bulk-deleted messages in",
+        31 => "pinned a message in",
+        32 => "unpinned a message in",
+        33 => "created integration",
+        34 => "updated integration",
+        35 => "deleted integration",
+        36 => "created stage instance in",
+        37 => "updated stage instance in",
+        38 => "deleted stage instance in",
+        40 => "created thread",
+        41 => "updated thread",
+        42 => "deleted thread",
+        44 => "updated application command permissions",
+        50 => "created auto-moderation rule",
+        51 => "updated auto-moderation rule",
+        52 => "deleted auto-moderation rule",
+        56 => "created guild scheduled event",
+        57 => "updated guild scheduled event",
+        58 => "deleted guild scheduled event",
+        62 => "created soundboard sound",
+        63 => "updated soundboard sound",
+        64 => "deleted soundboard sound",
+        _ => return format!("action {action_type} on"),
+    };
+    text.to_string()
+}
+
+/// One-line summary of an audit entry's changes (first few scalar
+/// changes; arrays summarized by length).
+fn audit_changes_summary(entry: &wcord_core::discord::model::AuditLogEntry) -> String {
+    fn scalar(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::String(s) => Some(truncate_width(s, 90.0, 11.0, false)),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            serde_json::Value::Array(a) => Some(format!("{} items", a.len())),
+            _ => None,
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for change in entry.changes.iter().take(3) {
+        let old = change.old_value.as_ref().and_then(scalar);
+        let new = change.new_value.as_ref().and_then(scalar);
+        let part = match (old, new) {
+            (Some(old), Some(new)) if old != new => format!("{}: {old} → {new}", change.key),
+            (None, Some(new)) => format!("{} → {new}", change.key),
+            (Some(old), None) => format!("{} removed ({old})", change.key),
+            _ => continue,
+        };
+        parts.push(part);
+    }
+    if entry.changes.len() > 3 {
+        parts.push(format!("+{} more", entry.changes.len() - 3));
+    }
+    parts.join("; ")
+}
+
+/// Short date/time for a snowflake id's creation millisecond.
+fn snowflake_time(id: Snowflake) -> String {
+    let ms = (id >> 22) as i64 + 1_420_070_400_000;
+    let iso = wcord_core::discord::gateway::iso8601_from_ms(ms);
+    if iso.len() >= 16 {
+        format!("{} {}", &iso[5..10], &iso[11..16])
+    } else {
+        iso
+    }
+}
+
 // --------------------------------------------------------------------- draw
 
 impl WcordApp {
@@ -4745,7 +4846,24 @@ impl WcordApp {
         }
     }
 
-    /// Server settings overlay: overview, channels and invites.
+    /// Best-known display name for an audit-log target id (channel,
+    /// role, then user), falling back to the raw id.
+    fn audit_target_name(&self, guild_id: Snowflake, target_id: Snowflake) -> String {
+        if let Some(channel) = self.state.channel(target_id) {
+            return channel.display_name(self.state.me.as_ref());
+        }
+        if let Some(guild) = self.state.guilds.get(&guild_id) {
+            if let Some(role) = guild.roles.iter().find(|r| r.id == target_id) {
+                return role.name.clone();
+            }
+        }
+        if self.state.users.contains_key(&target_id) {
+            return self.state.user_name(target_id);
+        }
+        target_id.to_string()
+    }
+
+    /// Server settings overlay: overview, channels, roles, invites, bans, audit log.
     fn draw_server_settings(&mut self, paint: &mut Paint, screen: Rect) {
         let Some(settings) = self.server_settings.clone() else { return };
         paint.rect(screen, [0.0, 0.0, 0.0, 0.5]);
@@ -4775,6 +4893,7 @@ impl WcordApp {
             (ServerSettingsTab::Roles, "Roles"),
             (ServerSettingsTab::Invites, "Invites"),
             (ServerSettingsTab::Bans, "Bans"),
+            (ServerSettingsTab::AuditLog, "Audit Log"),
         ];
         let mut tab_y = nav.y + 66.0;
         for (tab, label) in tabs {
@@ -4797,6 +4916,7 @@ impl WcordApp {
             ServerSettingsTab::Roles => "Roles",
             ServerSettingsTab::Invites => "Invites",
             ServerSettingsTab::Bans => "Bans",
+            ServerSettingsTab::AuditLog => "Audit Log",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
         paint.rect(Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0), with_alpha(self.theme.border, 0.8));
@@ -5246,6 +5366,53 @@ impl WcordApp {
                     paint.rounded(unban, 6.0, self.theme.background_selected);
                     paint.centered_text(unban.x + unban.w / 2.0, unban.y + 19.0, "Unban", 12.0, self.theme.text_normal, false);
                     self.hit.server_settings_rows.push((ServerSettingsAction::UnbanMember(ban.user.id), unban));
+                }
+            }
+            ServerSettingsTab::AuditLog => {
+                let refresh = Rect::new(content.x, y, 100.0, 30.0);
+                paint.rounded(refresh, 6.0, self.theme.background_hover);
+                paint.centered_text(refresh.x + refresh.w / 2.0, refresh.y + 7.0, "Refresh", 12.0, self.theme.text_normal, false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::FetchAuditLog, refresh));
+                y += 42.0;
+                if settings.audit_loading {
+                    paint.text_top(content.x + 4.0, y, "Loading...", 12.0, self.theme.text_muted, false);
+                    y += 22.0;
+                } else if settings.audit_entries.is_empty() {
+                    paint.text_top(content.x + 4.0, y, "No audit entries.", 12.0, self.theme.text_muted, false);
+                    y += 22.0;
+                }
+                for entry in &settings.audit_entries {
+                    let row = Rect::new(content.x, y, content.w, 52.0);
+                    y += 54.0;
+                    max_y = max_y.max(row.bottom());
+                    if row.bottom() < content.y || row.y > content.bottom() {
+                        continue;
+                    }
+                    if hovered(self.mouse, row) {
+                        paint.rounded(row, 5.0, self.theme.background_hover);
+                    }
+                    let actor = entry.user_id.and_then(|id| self.state.user(id));
+                    let avatar_rect = Rect::new(row.x + 8.0, row.y + 10.0, 32.0, 32.0);
+                    let avatar_url = actor.and_then(|u| crate::media::avatar_url(u, 64));
+                    if !self.try_draw_avatar_image(paint, avatar_rect, avatar_url, 16.0) {
+                        paint.circle(Vec2::new(avatar_rect.x + 16.0, avatar_rect.y + 16.0), 16.0, avatar_color(entry.user_id.unwrap_or(0)));
+                    }
+                    let actor_name = entry.user_id.map(|id| self.state.user_name(id)).unwrap_or_else(|| "Someone".to_string());
+                    let target = entry.target_id.map(|id| self.audit_target_name(settings.guild_id, id)).unwrap_or_default();
+                    let action = audit_action_text(entry.action_type);
+                    let headline = if target.is_empty() {
+                        format!("{actor_name} {action}")
+                    } else {
+                        format!("{actor_name} {action} {target}")
+                    };
+                    paint.text_clipped(row.x + 50.0, row.y + 5.0, &headline, 13.0, self.theme.text_normal, false, row.w - 160.0);
+                    let summary = audit_changes_summary(entry);
+                    if !summary.is_empty() {
+                        paint.text_clipped(row.x + 50.0, row.y + 26.0, &summary, 11.0, self.theme.text_muted, false, row.w - 160.0);
+                    }
+                    let when = snowflake_time(entry.id);
+                    let tw = text_width(&when, 10.0, false);
+                    paint.text_top(row.right() - tw - 8.0, row.y + 6.0, &when, 10.0, self.theme.text_muted, false);
                 }
             }
         }

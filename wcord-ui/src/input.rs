@@ -3421,6 +3421,9 @@ impl WcordApp {
                 if tab == ServerSettingsTab::Bans {
                     self.fetch_server_bans();
                 }
+                if tab == ServerSettingsTab::AuditLog {
+                    self.fetch_audit_log();
+                }
             }
             Action::FocusName => {
                 if let Some(settings) = &mut self.server_settings {
@@ -3513,6 +3516,7 @@ impl WcordApp {
             Action::CreateInvite => self.create_server_invite(),
             Action::FetchInvites => self.fetch_server_invites(),
             Action::FetchBans => self.fetch_server_bans(),
+            Action::FetchAuditLog => self.fetch_audit_log(),
             Action::UnbanMember(user_id) => self.unban_member(user_id),
             Action::RevokeInvite(code) => self.revoke_server_invite(code),
         }
@@ -7707,7 +7711,7 @@ mod tests {
         assert!(app.server_settings.is_some());
         app.draw(&mut canvas);
         assert!(app.hit.server_settings_panel.w > 700.0);
-        assert_eq!(app.hit.server_settings_tabs.len(), 5, "overview/channels/roles/invites/bans");
+        assert_eq!(app.hit.server_settings_tabs.len(), 6, "overview/channels/roles/invites/bans/audit");
 
         // Channels tab: focus the name field, type, create.
         let (_, channels_tab) = app

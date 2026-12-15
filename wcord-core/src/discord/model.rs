@@ -828,6 +828,33 @@ pub struct CallVoiceState {
 }
 
 /// A resolved Discord invite.
+/// One audit-log entry in a guild.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AuditLogEntry {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, with = "snowflake::option")]
+    pub target_id: Option<Snowflake>,
+    #[serde(rename = "action_type", default)]
+    pub action_type: u32,
+    #[serde(default, with = "snowflake::option")]
+    pub user_id: Option<Snowflake>,
+    #[serde(default)]
+    pub changes: Vec<AuditLogChange>,
+}
+
+/// One field change inside an audit-log entry (values kept raw; the
+/// UI stringifies scalars and summarizes arrays).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AuditLogChange {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub old_value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub new_value: Option<serde_json::Value>,
+}
+
 /// One guild ban-list entry.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GuildBan {

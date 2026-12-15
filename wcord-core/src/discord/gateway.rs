@@ -205,7 +205,7 @@ pub fn iso8601_now() -> String {
     iso8601_from_ms(ms)
 }
 
-fn iso8601_from_ms(ms: i64) -> String {
+pub fn iso8601_from_ms(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let rem = ms.rem_euclid(1000);
     let days = secs.div_euclid(86_400);

@@ -223,6 +223,7 @@ pub enum ServerSettingsTab {
     Roles,
     Invites,
     Bans,
+    AuditLog,
 }
 
 /// What a server settings row does.
@@ -260,6 +261,7 @@ pub enum ServerSettingsAction {
     FetchInvites,
     RevokeInvite(String),
     FetchBans,
+    FetchAuditLog,
     UnbanMember(Snowflake),
 }
 
@@ -299,6 +301,8 @@ pub struct ServerSettings {
     pub invites_loading: bool,
     pub bans: Vec<wcord_core::discord::model::GuildBan>,
     pub bans_loading: bool,
+    pub audit_entries: Vec<wcord_core::discord::model::AuditLogEntry>,
+    pub audit_loading: bool,
     pub scroll: f32,
     pub max_scroll: f32,
 }
@@ -2919,6 +2923,16 @@ impl WcordApp {
                     settings.bans = bans;
                     settings.bans_loading = false;
                 }
+            }
+            RestOutcome::AuditLog { entries, users } => {
+                for user in users {
+                    self.state.users.insert(user.id, user);
+                }
+                if let Some(settings) = &mut self.server_settings {
+                    settings.audit_entries = entries;
+                    settings.audit_loading = false;
+                }
+                self.dirty = true;
             }
             RestOutcome::Threads { channel_id, threads } => {
                 if self.threads_channel == Some(channel_id) {
@@ -6879,6 +6893,13 @@ impl WcordApp {
             Pending::UnbanMember { guild_id, user_id, index, ban },
             RestRequest::UnbanMember { guild_id, user_id },
         );
+    }
+
+    pub fn fetch_audit_log(&mut self) {
+        let Some(settings) = &mut self.server_settings else { return };
+        settings.audit_loading = true;
+        let guild_id = settings.guild_id;
+        self.request(Pending::Server, RestRequest::FetchAuditLog { guild_id });
     }
 
     pub fn fetch_server_invites(&mut self) {
