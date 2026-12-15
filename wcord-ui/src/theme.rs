@@ -36,6 +36,8 @@ pub struct Theme {
     pub status_dnd: Color,
     pub status_offline: Color,
     pub mention_bg: Color,
+    /// Boost/premium pink.
+    pub premium: Color,
 }
 
 fn c(hex: u32) -> Color {
@@ -71,6 +73,7 @@ impl Theme {
             status_dnd: c(0xf23f43ff),
             status_offline: c(0x80848eff),
             mention_bg: c(0x2f3540ff),
+            premium: c(0xf47fffff),
         }
     }
 
@@ -99,6 +102,7 @@ impl Theme {
             status_dnd: c(0xf23f43ff),
             status_offline: c(0x80848eff),
             mention_bg: c(0xfff0b5ff),
+            premium: c(0xf47fffff),
         }
     }
 
@@ -141,6 +145,7 @@ impl Theme {
             status_dnd: c(0xbf616aff),
             status_offline: c(0x616e88ff),
             mention_bg: c(0x3f4859ff),
+            premium: c(0xf47fffff),
         }
     }
 
@@ -177,6 +182,7 @@ impl Theme {
             "status_dnd" => &mut self.status_dnd,
             "status_offline" => &mut self.status_offline,
             "mention_bg" => &mut self.mention_bg,
+            "premium" => &mut self.premium,
             _ => return false,
         };
         *slot = color;
@@ -207,6 +213,7 @@ impl Theme {
             "status_dnd" => self.status_dnd,
             "status_offline" => self.status_offline,
             "mention_bg" => self.mention_bg,
+            "premium" => self.premium,
             _ => return None,
         })
     }

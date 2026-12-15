@@ -5154,6 +5154,25 @@ impl WcordApp {
                 y += 24.0;
                 paint.text_top(content.x + 4.0, y, &format!("{members} members - {channels} channels"), 12.0, self.theme.text_normal, false);
                 y += 24.0;
+                if let Some(guild) = self.state.guilds.get(&settings.guild_id) {
+                    let tier = guild.premium_tier;
+                    let boosts = guild.premium_subscription_count;
+                    if tier > 0 || boosts > 0 {
+                        let level_text = if tier > 0 { format!("Level {tier}") } else { "No level yet".to_string() };
+                        let next_at = match tier {
+                            0 => Some(2),
+                            1 => Some(7),
+                            2 => Some(14),
+                            _ => None,
+                        };
+                        let boost_text = match next_at {
+                            Some(needed) => format!("{level_text} · {boosts} boosts ({needed} for next level)"),
+                            None => format!("{level_text} · {boosts} boosts"),
+                        };
+                        paint.text_top(content.x + 4.0, y, &boost_text, 12.0, self.theme.premium, false);
+                        y += 24.0;
+                    }
+                }
                 // Guild safety settings (MANAGE_GUILD): click value to cycle.
                 if self.can_manage_guild(settings.guild_id) {
                     const VERIFICATION: [&str; 5] = ["None", "Low", "Medium", "High", "Very high"];

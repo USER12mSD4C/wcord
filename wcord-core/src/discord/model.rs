@@ -309,6 +309,12 @@ pub struct Guild {
     /// 0 all messages, 1 mentions only.
     #[serde(default)]
     pub default_message_notifications: u8,
+    /// Server boost level: 0 none, 1 tier 1, 2 tier 2, 3 tier 3.
+    #[serde(default)]
+    pub premium_tier: u8,
+    /// Current boost count.
+    #[serde(default)]
+    pub premium_subscription_count: u32,
 }
 
 /// A guild scheduled event (stage/voice/text happening at a time).

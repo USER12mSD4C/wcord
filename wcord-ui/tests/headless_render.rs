@@ -2237,7 +2237,9 @@ fn overview_shows_guild_safety_setting_cycles() {
         "roles": [],
         "verification_level": 2,
         "explicit_content_filter": 1,
-        "default_message_notifications": 0
+        "default_message_notifications": 0,
+        "premium_tier": 1,
+        "premium_subscription_count": 5
     }))
     .unwrap();
     app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
@@ -2258,6 +2260,7 @@ fn overview_shows_guild_safety_setting_cycles() {
         app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::CycleVerification)),
         "verification cycle hitbox"
     );
+    assert!(text.contains("Level 1 · 5 boosts (7 for next level)"), "boost line:\n{text}");
     assert!(text.contains("Server banner"), "banner row:\n{text}");
     assert!(text.contains("Change banner"), "banner button:\n{text}");
 }
