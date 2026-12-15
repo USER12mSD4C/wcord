@@ -4257,7 +4257,6 @@ impl WcordApp {
                 }
             }
         }
-        drop(message);
         self.request(
             Pending::Server,
             RestRequest::VotePoll { channel_id, message_id, answer_id },
@@ -4679,8 +4678,8 @@ impl WcordApp {
     pub fn viewer_pan_by(&mut self, delta: Vec2) {
         let Some(viewer) = &mut self.viewer else { return };
         let Some(scale) = viewer.zoom else { return };
-        let max_x = ((viewer.view_w * scale - self.screen_size.x).max(0.0) / 2.0 + 80.0);
-        let max_y = ((viewer.view_h * scale - self.screen_size.y).max(0.0) / 2.0 + 80.0);
+        let max_x = (viewer.view_w * scale - self.screen_size.x).max(0.0) / 2.0 + 80.0;
+        let max_y = (viewer.view_h * scale - self.screen_size.y).max(0.0) / 2.0 + 80.0;
         viewer.pan = (
             (viewer.pan.0 + delta.x).clamp(-max_x, max_x),
             (viewer.pan.1 + delta.y).clamp(-max_y, max_y),
@@ -4749,7 +4748,7 @@ impl WcordApp {
         };
         let mut fields: Vec<ModalFieldState> = Vec::new();
         let mut items: Vec<ModalItem> = Vec::new();
-        let mut push_field = |field: &ModalField, row_group: usize, row_is_label: bool, row_label: String, row_description: String, fields: &mut Vec<ModalFieldState>, items: &mut Vec<ModalItem>| {
+        let push_field = |field: &ModalField, row_group: usize, row_is_label: bool, row_label: String, row_description: String, fields: &mut Vec<ModalFieldState>, items: &mut Vec<ModalItem>| {
             let label = field
                 .label
                 .clone()
@@ -9109,7 +9108,7 @@ impl WcordApp {
             }
         };
         let mut out: Vec<SidebarRow> = Vec::new();
-        let mut emit_bucket = |parent: Snowflake, out: &mut Vec<SidebarRow>| {
+        let emit_bucket = |parent: Snowflake, out: &mut Vec<SidebarRow>| {
             let mut bucket: Vec<&Group> = groups.iter().filter(|g| effective_parent(g) == parent).collect();
             bucket.sort_by_key(|g| rank.get(&g.head).copied().unwrap_or(usize::MAX));
             for group in bucket {
@@ -9376,7 +9375,7 @@ impl WcordApp {
         // local override, and (when we may manage channels) also move the
         // channel on the server so every client agrees.
         let mut server_move: Option<(Option<Snowflake>, Option<i32>)> = None;
-        let mut drag_parent_before: Option<Snowflake> = None;
+        let drag_parent_before: Option<Snowflake>;
         {
             let rows = self.ordered_sidebar_rows(guild_id);
             let mut target_parent: Snowflake = 0;

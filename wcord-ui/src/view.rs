@@ -7900,11 +7900,14 @@ impl WcordApp {
                     self.draw_block_image(paint, channel_id, plan.id, image, rect);
                 }
             }
-            BlockPlan::FileRow { filename, .. } => {
+            BlockPlan::FileRow { filename, url } => {
                 if visible(y, 24.0) {
                     let rect = Rect::new(x, y, width.min(420.0), 24.0);
                     paint.rounded(rect, 6.0, self.theme.background_tertiary);
                     paint.text_clipped(rect.x + 10.0, rect.y + 5.0, filename, SMALL_FONT, self.theme.text_link, false, rect.w - 20.0);
+                    if !url.is_empty() {
+                        self.hit.link_buttons.push((url.clone(), rect));
+                    }
                 }
             }
             BlockPlan::Section { texts, accessory, thumbnail, thumbnail_spoiler, .. } => {

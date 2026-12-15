@@ -1238,7 +1238,7 @@ pub fn decode_audio_track_pcm(path: &std::path::Path, stop: &AtomicBool) -> Resu
             avformat_close_input(&mut format);
             return Err("could not allocate the audio decoder".into());
         }
-        let mut cleanup = DecoderCleanup {
+        let cleanup = DecoderCleanup {
             format: Some(format),
             context: None,
             audio_context: Some(context),
