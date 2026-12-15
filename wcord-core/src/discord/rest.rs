@@ -196,6 +196,8 @@ pub enum RestRequest {
     },
     DeleteAutoModRule { guild_id: Snowflake, rule_id: Snowflake },
     DeleteGuildEmoji { guild_id: Snowflake, emoji_id: Snowflake },
+    LeaveGuild { guild_id: Snowflake },
+    DeleteGuild { guild_id: Snowflake },
     FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake>, action_type: Option<u32>, user_id: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
     FetchScheduledEvents { guild_id: Snowflake },
@@ -384,8 +386,8 @@ impl RestRequest {
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
             RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } | RestRequest::FetchAuditLog { .. } | RestRequest::FetchGuildWebhooks { .. } | RestRequest::FetchAutoModRules { .. } => "GET",
-            RestRequest::CreateWebhook { .. } | RestRequest::CreateGuildSticker { .. } | RestRequest::CreateAutoModRule { .. } => "POST",
-            RestRequest::DeleteAutoModRule { .. } => "DELETE",
+            RestRequest::CreateWebhook { .. } | RestRequest::CreateGuildSticker { .. } | RestRequest::CreateAutoModRule { .. } | RestRequest::DeleteGuild { .. } => "POST",
+            RestRequest::DeleteAutoModRule { .. } | RestRequest::LeaveGuild { .. } => "DELETE",
             RestRequest::DeleteGuildSticker { .. } => "DELETE",
             RestRequest::DeleteWebhook { .. } => "DELETE",
             RestRequest::SetScheduledEventInterest { interested, .. } => if *interested { "PUT" } else { "DELETE" },
@@ -553,6 +555,8 @@ impl RestRequest {
             RestRequest::DeleteAutoModRule { guild_id, rule_id } => {
                 format!("{api_base}/guilds/{guild_id}/auto-moderation/rules/{rule_id}")
             }
+            RestRequest::LeaveGuild { guild_id } => format!("{api_base}/users/@me/guilds/{guild_id}"),
+            RestRequest::DeleteGuild { guild_id } => format!("{api_base}/guilds/{guild_id}/delete"),
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => {
                 format!("{api_base}/guilds/{guild_id}/emojis/{emoji_id}")
             }
@@ -664,6 +668,8 @@ impl RestRequest {
             RestRequest::FetchAutoModRules { guild_id } => format!("GET /guilds/{guild_id}/auto-moderation/rules"),
             RestRequest::CreateAutoModRule { guild_id, .. } => format!("POST /guilds/{guild_id}/auto-moderation/rules"),
             RestRequest::DeleteAutoModRule { guild_id, rule_id } => format!("DELETE /guilds/{guild_id}/auto-moderation/rules/{rule_id}"),
+            RestRequest::LeaveGuild { guild_id } => format!("DELETE /users/@me/guilds/{guild_id}"),
+            RestRequest::DeleteGuild { guild_id } => format!("POST /guilds/{guild_id}/delete"),
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => format!("DELETE /guilds/{guild_id}/emojis/{emoji_id}"),
             RestRequest::EditStageInstance { channel_id, .. } => format!("PATCH /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
@@ -1936,7 +1942,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::CreateWebhook { .. } => serde_json::from_value::<Webhook>(value)
             .map(|webhook| RestOutcome::WebhookCreated(Box::new(webhook)))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad webhook payload: {e}"), retry_after: None }),
-        RestRequest::DeleteGuildSticker { .. } | RestRequest::DeleteAutoModRule { .. } => RestOutcome::Done,
+        RestRequest::DeleteGuildSticker { .. } | RestRequest::DeleteAutoModRule { .. } | RestRequest::LeaveGuild { .. } | RestRequest::DeleteGuild { .. } => RestOutcome::Done,
         RestRequest::FetchAutoModRules { guild_id } => serde_json::from_value::<Vec<AutoModRule>>(value)
             .map(|rules| RestOutcome::GuildAutoModRules { guild_id: *guild_id, rules })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad automod rules payload: {e}"), retry_after: None }),
@@ -2028,7 +2034,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } | RestRequest::UnbanMember { .. } | RestRequest::DeleteWebhook { .. } | RestRequest::DeleteGuildSticker { .. } | RestRequest::DeleteGuildEmoji { .. } | RestRequest::DeleteAutoModRule { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } | RestRequest::UnbanMember { .. } | RestRequest::DeleteWebhook { .. } | RestRequest::DeleteGuildSticker { .. } | RestRequest::DeleteGuildEmoji { .. } | RestRequest::DeleteAutoModRule { .. } | RestRequest::LeaveGuild { .. } | RestRequest::DeleteGuild { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -3153,6 +3159,14 @@ mod tests {
         let delete_automod = RestRequest::DeleteAutoModRule { guild_id: 10, rule_id: 80 };
         assert_eq!(delete_automod.method(), "DELETE");
         assert_eq!(delete_automod.path("https://x/api"), "https://x/api/guilds/10/auto-moderation/rules/80");
+
+        let leave_guild = RestRequest::LeaveGuild { guild_id: 10 };
+        assert_eq!(leave_guild.method(), "DELETE");
+        assert_eq!(leave_guild.path("https://x/api"), "https://x/api/users/@me/guilds/10");
+        assert!(matches!(outcome_from_json(&leave_guild, json!({})), RestOutcome::Done));
+        let delete_guild = RestRequest::DeleteGuild { guild_id: 10 };
+        assert_eq!(delete_guild.method(), "POST");
+        assert_eq!(delete_guild.path("https://x/api"), "https://x/api/guilds/10/delete");
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

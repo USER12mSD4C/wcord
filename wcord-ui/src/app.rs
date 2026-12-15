@@ -202,6 +202,9 @@ pub enum ContextAction {
     TimeoutMember(Snowflake),
     TimeoutFor { user: Snowflake, seconds: u64 },
     ConfirmKick(Snowflake),
+    InvitePeople(Snowflake),
+    LeaveGuild(Snowflake),
+    ConfirmLeaveGuild(Snowflake),
     ConfirmBan(Snowflake),
     CancelAction,
     ToggleServerFolder(usize),
@@ -782,6 +785,7 @@ pub enum Pending {
     CreateSticker,
     DeleteSticker { guild_id: Snowflake, index: usize, sticker: wcord_core::discord::model::Sticker },
     CreateAutoMod,
+    InvitePeopleCopy,
     DeleteAutoMod { guild_id: Snowflake, index: usize, rule: wcord_core::discord::model::AutoModRule },    DeleteEmoji { guild_id: Snowflake, index: usize, emoji: wcord_core::discord::model::GuildEmoji },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
@@ -3270,10 +3274,15 @@ impl WcordApp {
                 self.toast_text("channel created");
             }
             RestOutcome::InviteCreated(invite) => {
-                if let Some(settings) = &mut self.server_settings {
-                    settings.invites.push(*invite);
+                if matches!(pending, Pending::InvitePeopleCopy) {
+                    let url = format!("https://discord.com/invite/{}", invite.code);
+                    self.copy_text(&url);
+                } else {
+                    if let Some(settings) = &mut self.server_settings {
+                        settings.invites.push((*invite).clone());
+                    }
+                    self.toast_text("invite created");
                 }
-                self.toast_text("invite created");
             }
             RestOutcome::GuildInvites(invites) => {
                 if let Some(settings) = &mut self.server_settings {
@@ -9876,6 +9885,54 @@ impl WcordApp {
             self.self_deaf,
             request,
         );
+        self.dirty = true;
+    }
+
+    /// Create an invite for the guild's first text-like channel and
+    /// copy the link to the clipboard when it arrives.
+    pub fn invite_people(&mut self, guild_id: Snowflake) {
+        use wcord_core::discord::model::{CHANNEL_ANNOUNCEMENT, CHANNEL_FORUM, CHANNEL_TEXT};
+        let target = self
+            .state
+            .guild_channels(guild_id)
+            .into_iter()
+            .find(|channel_id| {
+                self.state
+                    .channel(*channel_id)
+                    .map(|c| matches!(c.kind, CHANNEL_TEXT | CHANNEL_ANNOUNCEMENT | CHANNEL_FORUM))
+                    .unwrap_or(false)
+            });
+        let Some(channel_id) = target else {
+            self.toast_text("no text channel to invite to");
+            return;
+        };
+        self.request(Pending::InvitePeopleCopy, RestRequest::CreateInvite { channel_id });
+    }
+
+    /// Leave a guild (or delete it when we own it), applied locally
+    /// right away; the gateway echo confirms.
+    pub fn leave_guild(&mut self, guild_id: Snowflake) {
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return };
+        let name = guild.name.clone();
+        let is_owner = guild.owner_id.is_some() && self.state.me.as_ref().map(|me| me.id) == guild.owner_id;
+        if is_owner {
+            self.request(Pending::Server, RestRequest::DeleteGuild { guild_id });
+            self.toast_text(format!("deleting {name}"));
+        } else {
+            self.request(Pending::Server, RestRequest::LeaveGuild { guild_id });
+            self.toast_text(format!("leaving {name}"));
+        }
+        if self.voice_guild == Some(guild_id) {
+            self.leave_voice();
+        }
+        if self.active_guild == Some(guild_id) {
+            self.active_guild = None;
+            self.active_channel = None;
+        }
+        self.state
+            .apply(&wcord_core::discord::gateway::GatewayEvent::GuildDelete { id: guild_id, unavailable: false });
+        self.config.last_guild = None;
+        self.save_config();
         self.dirty = true;
     }
 

@@ -2011,6 +2011,30 @@ impl WcordApp {
                         self.context_menu = Some(menu);
                     }
                     self.dirty = true;
+                } else if let crate::app::ContextAction::LeaveGuild(guild) = action {
+                    // Leaving/deleting a server also asks once more.
+                    let name = self.state.guilds.get(&guild).map(|g| g.name.clone()).unwrap_or_else(|| "this server".into());
+                    let is_owner = self
+                        .state
+                        .guilds
+                        .get(&guild)
+                        .and_then(|g| g.owner_id)
+                        .map(|owner_id| self.state.me.as_ref().map(|me| me.id) == Some(owner_id))
+                        .unwrap_or(false);
+                    if let Some(mut menu) = menu_snapshot {
+                        use crate::app::{ContextAction, ContextEntry, ContextIcon};
+                        menu.entries = vec![
+                            ContextEntry::new(
+                                format!("Confirm {} of {name}", if is_owner { "deletion" } else { "leaving" }),
+                                ContextIcon::Delete,
+                                ContextAction::ConfirmLeaveGuild(guild),
+                            )
+                            .danger(),
+                            ContextEntry::new("Cancel", ContextIcon::Close, ContextAction::CancelAction),
+                        ];
+                        self.context_menu = Some(menu);
+                    }
+                    self.dirty = true;
                 } else if let crate::app::ContextAction::TimeoutMember(user) = action {
                     // Swap the menu for duration choices.
                     if let Some(mut menu) = menu_snapshot {
@@ -3379,6 +3403,11 @@ impl WcordApp {
                 ContextAction::ServerSettings(guild),
             ));
             entries.push(ContextEntry::new(
+                "Invite people",
+                ContextIcon::Join,
+                ContextAction::InvitePeople(guild),
+            ));
+            entries.push(ContextEntry::new(
                 "Copy server ID",
                 ContextIcon::Copy,
                 ContextAction::CopyText(guild.to_string()),
@@ -3422,6 +3451,21 @@ impl WcordApp {
                     ));
                 }
             }
+            let is_owner = self
+                .state
+                .guilds
+                .get(&guild)
+                .and_then(|g| g.owner_id)
+                .map(|owner_id| self.state.me.as_ref().map(|me| me.id) == Some(owner_id))
+                .unwrap_or(false);
+            entries.push(
+                ContextEntry::new(
+                    if is_owner { "Delete server" } else { "Leave server" },
+                    ContextIcon::Delete,
+                    ContextAction::LeaveGuild(guild),
+                )
+                .danger(),
+            );
         }
         if !entries.is_empty() {
             let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
@@ -3483,6 +3527,8 @@ impl WcordApp {
             }
             ContextAction::DissolveServerFolder(index) => self.dissolve_server_folder(index),
             ContextAction::UserVolume(_) | ContextAction::CancelAction => {}
+            ContextAction::InvitePeople(guild) => self.invite_people(guild),
+            ContextAction::LeaveGuild(guild) | ContextAction::ConfirmLeaveGuild(guild) => self.leave_guild(guild),
             ContextAction::KickMember(user) | ContextAction::ConfirmKick(user) => self.kick_member(user),
             ContextAction::BanMember(user) | ContextAction::ConfirmBan(user) => self.ban_member(user),
             ContextAction::TimeoutFor { user, seconds } => self.timeout_member(user, seconds),
@@ -3927,7 +3973,7 @@ impl WcordApp {
     }
 
     /// Put text on the system clipboard.
-    fn copy_text(&mut self, text: &str) {
+    pub(crate) fn copy_text(&mut self, text: &str) {
         match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_string())) {
             Ok(()) => self.toast_text("copied"),
             Err(error) => self.toast_text(format!("clipboard: {error}")),
@@ -8764,6 +8810,78 @@ mod tests {
         assert!(!app.config.streamer_mode);
         app.activate_settings(SettingsEntry::ToggleEmailReveal);
         assert!(app.email_revealed, "reveal works again with streamer mode off");
+    }
+
+    #[test]
+    fn guild_menu_invite_and_leave_server_flow() {
+        use crate::app::Pending;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.draw(&mut canvas);
+        let (_, guild_rect) = app
+            .hit
+            .guild_buttons
+            .iter()
+            .find(|(id, _)| *id == Some(10))
+            .cloned()
+            .expect("guild button");
+
+        // Invite people queues an invite create for the first text channel.
+        app.on_right_click(glam::Vec2::new(guild_rect.x + 4.0, guild_rect.y + 4.0));
+        app.draw(&mut canvas);
+        let menu = app.context_menu.clone().expect("guild menu");
+        assert!(menu.entries.iter().any(|e| e.label == "Invite people"), "invite entry present");
+        assert!(
+            menu.entries.iter().any(|e| e.label == "Leave server"),
+            "non-owner sees Leave server: {:?}",
+            menu.entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>()
+        );
+        let (_, invite_row) = app
+            .hit
+            .context_rows
+            .iter()
+            .find(|(index, _)| menu.entries.get(*index).map(|e| e.label == "Invite people").unwrap_or(false))
+            .cloned()
+            .expect("invite row");
+        app.on_click(glam::Vec2::new(invite_row.x + 6.0, invite_row.y + 6.0));
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::InvitePeopleCopy)),
+            "invite create queued"
+        );
+
+        // Leave asks for confirmation in place, then removes the guild.
+        app.draw(&mut canvas);
+        app.on_right_click(glam::Vec2::new(guild_rect.x + 4.0, guild_rect.y + 4.0));
+        app.draw(&mut canvas);
+        let menu = app.context_menu.clone().expect("guild menu again");
+        let (_, leave_row) = app
+            .hit
+            .context_rows
+            .iter()
+            .find(|(index, _)| menu.entries.get(*index).map(|e| e.label == "Leave server").unwrap_or(false))
+            .cloned()
+            .expect("leave row");
+        app.on_click(glam::Vec2::new(leave_row.x + 6.0, leave_row.y + 6.0));
+        let confirm_menu = app.context_menu.clone().expect("confirm menu replaces guild menu");
+        assert!(
+            confirm_menu.entries.iter().any(|e| e.label.contains("Confirm")),
+            "confirmation entry shown: {:?}",
+            confirm_menu.entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>()
+        );
+        assert!(app.state.guilds.contains_key(&10), "guild still present before confirming");
+        app.draw(&mut canvas);
+        let (_, confirm_row) = app
+            .hit
+            .context_rows
+            .iter()
+            .find(|(index, _)| confirm_menu.entries.get(*index).map(|e| e.label.contains("Confirm")).unwrap_or(false))
+            .cloned()
+            .expect("confirm row");
+        app.on_click(glam::Vec2::new(confirm_row.x + 6.0, confirm_row.y + 6.0));
+        assert!(!app.state.guilds.contains_key(&10), "guild removed after confirming leave");
+        assert!(app.active_guild != Some(10), "active guild cleared");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "leave request queued");
     }
 
     #[test]
