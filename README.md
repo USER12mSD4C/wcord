@@ -174,8 +174,39 @@ Notes:
   (accept, ignore, cancel, remove, block, unblock) and add-by-username.
 - Sidebar user panel with avatar, name, status and the settings button.
 - Threads: nested under their parent channel, auto-joined when opened, and
-  created from any message with the hover "thread" button.
-- Message search over the cached history (`Ctrl+F`) with jump-to-message.
+  created from any message with the hover "thread" button. The threads
+  browser (Active/Archived tabs with pagination) sits on top.
+- Message search (`Ctrl+F`) with Discord's filter syntax (`from:@user`,
+  `in:#channel`, `has:attachment`, `before:`/`after:`): instant local
+  results plus a debounced server-side search, with jump-to-message.
+- Bots: slash commands (per-guild/per-channel index, `/` popup walking
+  commands → subcommands, positional args, live type-4 autocomplete),
+  message buttons/selects, modal dialogs (text, selects, radio/checkbox
+  groups, color picker, file uploads staged through Discord's upload
+  service), polls, Components V2 messages (containers, sections, galleries,
+  spoilers, collapsibles, overflow menus, forwarded-message cards).
+- Message features: hover actions (reply, react, forward, thread, edit,
+  delete), slowmode gating, local mute of channels/servers, internal
+  jumps for pasted message links and invite-link handling.
+- Calls: DAVE-encrypted voice (mic mute/deafen, per-user volumes that
+  persist, server mute/deafen and move moderation), camera publishing,
+  Go Live screenshare via the PipeWire portal picker or X11 (30/60 FPS),
+  soundboard, stage channels (request-to-speak, speakers, stage topics),
+  incoming-call banner with a looping ringtone. Voice input modes:
+  open mic, push-to-talk (configurable key), voice activity with a
+  sensitivity slider, plus RNNoise noise suppression.
+- UI sounds: built-in notification/mention/sent/join/leave/connect/
+  disconnect sounds and the call ringtone — every one replaceable with
+  your own file in Settings → Voice & Video → Sounds.
+- Server settings: Overview (icon/banner, verification level, content
+  filter, notification defaults, boost level), Channels (edit name/topic/
+  slowmode/NSFW/voice user limit, permission overwrites), Roles (editor
+  with permissions, hoist/mentionable, icons), Invites, Bans (paginate +
+  unban), Audit Log (action + actor filters, pagination), Emojis (upload/
+  delete), Members (search, kick/ban, profiles), Webhooks (create/list/
+  copy URL/delete), Stickers (upload/delete), AutoMod (keyword, mention
+  spam and profanity-preset rules, live-synced), and scheduled guild
+  events (list, RSVP, moderated create/edit/delete).
 - Settings: themes, plugins, accounts, presence, notifications, UI scale,
   logout. The Account page mirrors Discord's (username/email/phone,
   Password & Security, accounts, presence, updates) with a searchable nav.
@@ -301,6 +332,8 @@ primitives and text.
   screensharing, soundboard). MP4 playback includes the audio track
   (resampled to 48 kHz and PTS-paced against the video; a broken or missing
   audio device falls back to silent video instead of failing playback).
+  Push-to-talk only registers while the wcord window is focused (no global
+  hotkey grab).
 - Discord's own saved GIFs live in account settings that the public API does
   not expose; the Saved tab is local to wcord. Trending GIFs come from
   Discord's proxy and can be sparse depending on region/account.

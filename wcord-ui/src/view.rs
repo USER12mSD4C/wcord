@@ -9792,6 +9792,8 @@ impl WcordApp {
                         .map(|(_, label)| *label)
                         .unwrap_or("Right Alt");
                     self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CyclePttKey, "Push-to-talk key", ptt_label, false);
+                    paint.text_top(content.x + 4.0, y + 2.0, &format!("Hold {ptt_label} to talk (works while wcord is focused)."), 11.0, self.theme.text_muted, false);
+                    y += 22.0;
                 }
                 let counts = format!("{} outputs - {} inputs - {} cameras", self.audio_outputs.len(), self.audio_inputs.len(), self.cameras.len());
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::RefreshDevices, "Refresh device list", &counts, false);
