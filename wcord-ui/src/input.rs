@@ -3616,6 +3616,7 @@ impl WcordApp {
             Action::CycleContentFilter => self.cycle_guild_setting(1),
             Action::CycleNotifications => self.cycle_guild_setting(2),
             Action::ChangeGuildIcon => self.change_guild_icon(),
+            Action::ChangeGuildBanner => self.change_guild_banner(),
             Action::CreateText => self.create_server_channel(wcord_core::discord::model::CHANNEL_TEXT),
             Action::CreateVoice => self.create_server_channel(wcord_core::discord::model::CHANNEL_VOICE),
             Action::DeleteChannel(channel_id) => self.delete_server_channel(channel_id),

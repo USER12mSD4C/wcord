@@ -5130,6 +5130,22 @@ impl WcordApp {
                 paint.centered_text(change.x + change.w / 2.0, change.y + 19.0, "Change icon", 12.0, self.theme.text_normal, false);
                 self.hit.server_settings_rows.push((ServerSettingsAction::ChangeGuildIcon, change));
                 y += 64.0;
+                // Guild banner preview + change (data-URI PATCH).
+                let banner_rect = Rect::new(content.x + 4.0, y, 120.0, 54.0);
+                let guild_banner = self
+                    .state
+                    .guilds
+                    .get(&settings.guild_id)
+                    .and_then(|g| g.banner.as_ref().map(|hash| crate::media::guild_banner_url(settings.guild_id, hash, 320)));
+                if !self.try_draw_avatar_image(paint, banner_rect, guild_banner, 6.0) {
+                    paint.rounded(banner_rect, 6.0, self.theme.background_hover);
+                }
+                paint.text_top(banner_rect.right() + 12.0, y + 4.0, "Server banner", 13.0, self.theme.text_bright, false);
+                let change_banner = Rect::new(banner_rect.right() + 12.0, y + 24.0, 116.0, 30.0);
+                paint.rounded(change_banner, 6.0, self.theme.background_selected);
+                paint.centered_text(change_banner.x + change_banner.w / 2.0, change_banner.y + 19.0, "Change banner", 12.0, self.theme.text_normal, false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::ChangeGuildBanner, change_banner));
+                y += 64.0;
                 let members = self.state.guilds.get(&settings.guild_id).map(|g| g.members.len()).unwrap_or(0);
                 let channels = self.state.guild_channels(settings.guild_id).len();
                 paint.text_top(content.x + 4.0, y, &format!("Server ID: {}", settings.guild_id), 12.0, self.theme.text_normal, false);

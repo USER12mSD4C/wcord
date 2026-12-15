@@ -237,6 +237,7 @@ pub enum ServerSettingsAction {
     FocusName,
     SaveName,
     ChangeGuildIcon,
+    ChangeGuildBanner,
     FocusChannel,
     CreateText,
     CreateVoice,
@@ -7312,10 +7313,42 @@ impl WcordApp {
                 let icon = wcord_core::discord::rest::avatar_data_uri(&bytes, &name);
                 self.request(
                     Pending::Server,
-                    RestRequest::GuildEdit { guild_id, name: current_name, icon: Some(icon) },
+                    RestRequest::GuildEdit { guild_id, name: current_name, icon: Some(icon), banner: None },
                 );
             }
             Err(error) => self.toast_text(format!("could not read icon file: {error}")),
+        }
+    }
+
+    /// Pick a new guild banner file (data-URI PATCH with the current
+    /// server name, like the icon).
+    pub fn change_guild_banner(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        let current_name = self
+            .state
+            .guilds
+            .get(&guild_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| settings.name.text.trim().to_string());
+        let mut dialog = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = std::path::PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                dialog = dialog.set_directory(pictures);
+            }
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("banner.png").to_string();
+                let banner = wcord_core::discord::rest::avatar_data_uri(&bytes, &name);
+                self.request(
+                    Pending::Server,
+                    RestRequest::GuildEdit { guild_id, name: current_name, icon: None, banner: Some(banner) },
+                );
+            }
+            Err(error) => self.toast_text(format!("could not read banner file: {error}")),
         }
     }
 
@@ -7374,7 +7407,7 @@ impl WcordApp {
             return;
         }
         let guild_id = settings.guild_id;
-        self.request(Pending::Server, RestRequest::GuildEdit { guild_id, name, icon: None });
+        self.request(Pending::Server, RestRequest::GuildEdit { guild_id, name, icon: None, banner: None });
     }
 
     pub fn create_server_channel(&mut self, kind: u8) {

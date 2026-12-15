@@ -126,7 +126,7 @@ pub enum RestRequest {
     /// A page of guild members, ordered by user id.
     FetchGuildMembers { guild_id: Snowflake, after: Option<Snowflake>, limit: u16 },
 
-    GuildEdit { guild_id: Snowflake, name: String, icon: Option<String> },
+    GuildEdit { guild_id: Snowflake, name: String, icon: Option<String>, banner: Option<String> },
     GuildSettingsEdit {
         guild_id: Snowflake,
         verification_level: Option<u8>,
@@ -796,10 +796,13 @@ impl RestRequest {
                 }
                 RequestBody::Json(body)
             }
-            RestRequest::GuildEdit { name, icon, .. } => {
+            RestRequest::GuildEdit { name, icon, banner, .. } => {
                 let mut body = json!({ "name": name });
                 if let Some(icon) = icon {
                     body["icon"] = json!(icon);
+                }
+                if let Some(banner) = banner {
+                    body["banner"] = json!(banner);
                 }
                 RequestBody::Json(body)
             }
@@ -2484,7 +2487,7 @@ mod tests {
 
     #[test]
     fn server_management_requests_use_admin_endpoints() {
-        let edit = RestRequest::GuildEdit { guild_id: 10, name: "New".into(), icon: None };
+        let edit = RestRequest::GuildEdit { guild_id: 10, name: "New".into(), icon: None, banner: None };
         assert_eq!(edit.method(), "PATCH");
         assert_eq!(edit.path("https://x/api"), "https://x/api/guilds/10");
         match edit.body() {
@@ -2513,10 +2516,25 @@ mod tests {
         }
         assert!(matches!(outcome_from_json(&settings_edit, json!({})), RestOutcome::Done));
 
+        let edit_banner = RestRequest::GuildEdit {
+            guild_id: 10,
+            name: "New".into(),
+            icon: None,
+            banner: Some(avatar_data_uri(b"hi", "banner.png")),
+        };
+        match edit_banner.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["banner"], "data:image/png;base64,aGk=");
+                assert!(body.get("icon").is_none(), "banner-only edit omits icon");
+            }
+            _ => panic!("expected a JSON body"),
+        }
+
         let edit_icon = RestRequest::GuildEdit {
             guild_id: 10,
             name: "New".into(),
             icon: Some(avatar_data_uri(b"hi", "icon.png")),
+            banner: None,
         };
         match edit_icon.body() {
             RequestBody::Json(body) => assert_eq!(body["icon"], "data:image/png;base64,aGk="),

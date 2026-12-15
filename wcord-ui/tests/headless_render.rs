@@ -2258,6 +2258,8 @@ fn overview_shows_guild_safety_setting_cycles() {
         app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::CycleVerification)),
         "verification cycle hitbox"
     );
+    assert!(text.contains("Server banner"), "banner row:\n{text}");
+    assert!(text.contains("Change banner"), "banner button:\n{text}");
 }
 
 #[test]
