@@ -3516,6 +3516,7 @@ impl WcordApp {
             Action::CreateInvite => self.create_server_invite(),
             Action::FetchInvites => self.fetch_server_invites(),
             Action::FetchBans => self.fetch_server_bans(),
+            Action::LoadMoreBans => self.load_more_bans(),
             Action::FetchAuditLog => self.fetch_audit_log(),
             Action::LoadMoreAudit => self.load_more_audit(),
             Action::UnbanMember(user_id) => self.unban_member(user_id),
@@ -7260,7 +7261,7 @@ mod tests {
         // Switching to the Bans tab refetches the live list.
         app.run_server_settings_action(ServerSettingsAction::Tab(ServerSettingsTab::Bans));
         assert!(
-            app.pending.values().any(|p| matches!(p, Pending::Server)),
+            app.pending.values().any(|p| matches!(p, Pending::BansFetch { append: false })),
             "bans fetch queued on tab open"
         );
 
@@ -7347,6 +7348,34 @@ mod tests {
             .expect("LIVE chip watch hitbox");
         app.on_click(glam::Vec2::new(chip.x + 3.0, chip.y + 3.0));
         assert_eq!(app.watching_stream.as_deref(), Some("guild:10:11:1"), "chip click watches the stream");
+    }
+
+    #[test]
+    fn bans_load_more_appends_without_duplicates() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::GuildBan;
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        app.open_server_settings(10);
+        let ban = |id: u64| -> GuildBan {
+            GuildBan {
+                user: serde_json::from_value(serde_json::json!({"id": id.to_string(), "username": format!("u{id}")})).unwrap(),
+                reason: None,
+            }
+        };
+        app.server_settings.as_mut().unwrap().bans = vec![ban(42), ban(43)];
+
+        app.load_more_bans();
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::BansFetch { append: true }).then_some(*id))
+            .expect("load-more bans fetch pending");
+        // Page overlaps the boundary ban (43) and adds 44.
+        app.handle_rest(pending_id, RestOutcome::GuildBans(vec![ban(43), ban(44)]));
+        let ids: Vec<u64> = app.server_settings.as_ref().unwrap().bans.iter().map(|b| b.user.id).collect();
+        assert_eq!(ids, vec![42, 43, 44]);
     }
 
     #[test]

@@ -5367,6 +5367,14 @@ impl WcordApp {
                     paint.centered_text(unban.x + unban.w / 2.0, unban.y + 19.0, "Unban", 12.0, self.theme.text_normal, false);
                     self.hit.server_settings_rows.push((ServerSettingsAction::UnbanMember(ban.user.id), unban));
                 }
+                if settings.bans.len() >= 100 && !settings.bans_loading {
+                    let more = Rect::new(content.x, y, 130.0, 30.0);
+                    paint.rounded(more, 6.0, self.theme.background_selected);
+                    paint.centered_text(more.x + more.w / 2.0, more.y + 20.0, "Load more", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::LoadMoreBans, more));
+                    max_y = max_y.max(more.bottom());
+                    y += 38.0;
+                }
             }
             ServerSettingsTab::AuditLog => {
                 let refresh = Rect::new(content.x, y, 100.0, 30.0);

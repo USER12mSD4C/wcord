@@ -143,7 +143,7 @@ pub enum RestRequest {
     DeleteChannel { channel_id: Snowflake },
     CreateInvite { channel_id: Snowflake },
     FetchGuildInvites { guild_id: Snowflake },
-    FetchGuildBans { guild_id: Snowflake },
+    FetchGuildBans { guild_id: Snowflake, after: Option<Snowflake> },
     FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
     FetchScheduledEvents { guild_id: Snowflake },
@@ -458,7 +458,13 @@ impl RestRequest {
             }
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
-            RestRequest::FetchGuildBans { guild_id } => format!("{api_base}/guilds/{guild_id}/bans?limit=100"),
+            RestRequest::FetchGuildBans { guild_id, after } => {
+                let mut url = format!("{api_base}/guilds/{guild_id}/bans?limit=100");
+                if let Some(after) = after {
+                    url.push_str(&format!("&after={after}"));
+                }
+                url
+            }
             RestRequest::FetchAuditLog { guild_id, before } => {
                 let mut url = format!("{api_base}/guilds/{guild_id}/audit-logs?limit=50");
                 if let Some(before) = before {
@@ -613,7 +619,7 @@ impl RestRequest {
             }
             RestRequest::CreateInvite { channel_id } => format!("POST /channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("GET /guilds/{guild_id}/invites"),
-            RestRequest::FetchGuildBans { guild_id } => format!("GET /guilds/{guild_id}/bans"),
+            RestRequest::FetchGuildBans { guild_id, .. } => format!("GET /guilds/{guild_id}/bans"),
             RestRequest::FetchAuditLog { guild_id, .. } => format!("GET /guilds/{guild_id}/audit-logs"),
             RestRequest::UnbanMember { guild_id, user_id } => format!("DELETE /guilds/{guild_id}/bans/{user_id}"),
             RestRequest::FetchScheduledEvents { guild_id } => format!("GET /guilds/{guild_id}/scheduled-events"),
@@ -2489,9 +2495,11 @@ mod tests {
             _ => panic!("expected a JSON body"),
         }
 
-        let bans = RestRequest::FetchGuildBans { guild_id: 10 };
+        let bans = RestRequest::FetchGuildBans { guild_id: 10, after: None };
         assert_eq!(bans.method(), "GET");
         assert_eq!(bans.path("https://x/api"), "https://x/api/guilds/10/bans?limit=100");
+        let bans_more = RestRequest::FetchGuildBans { guild_id: 10, after: Some(42) };
+        assert_eq!(bans_more.path("https://x/api"), "https://x/api/guilds/10/bans?limit=100&after=42");
         match outcome_from_json(&bans, json!([{"user": {"id": "42", "username": "kai"}, "reason": "spam"}])) {
             RestOutcome::GuildBans(list) => {
                 assert_eq!(list.len(), 1);

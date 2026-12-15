@@ -261,6 +261,7 @@ pub enum ServerSettingsAction {
     FetchInvites,
     RevokeInvite(String),
     FetchBans,
+    LoadMoreBans,
     FetchAuditLog,
     LoadMoreAudit,
     UnbanMember(Snowflake),
@@ -576,6 +577,7 @@ pub enum Pending {
     EndStage { channel_id: Snowflake },
     EventInterest { guild_id: Snowflake, event_id: Snowflake, prev: bool },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake, index: usize, ban: wcord_core::discord::model::GuildBan },
+    BansFetch { append: bool },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -2922,7 +2924,15 @@ impl WcordApp {
             }
             RestOutcome::GuildBans(bans) => {
                 if let Some(settings) = &mut self.server_settings {
-                    settings.bans = bans;
+                    if matches!(pending, Pending::BansFetch { append: true }) {
+                        for ban in bans {
+                            if !settings.bans.iter().any(|b| b.user.id == ban.user.id) {
+                                settings.bans.push(ban);
+                            }
+                        }
+                    } else {
+                        settings.bans = bans;
+                    }
                     settings.bans_loading = false;
                 }
             }
@@ -3188,6 +3198,7 @@ impl WcordApp {
                 let silent = matches!(pending, Pending::Autocomplete)
                     || matches!(pending, Pending::StageInstanceFetch { .. })
                     || matches!(pending, Pending::AuditFetch { append: true })
+                    || matches!(pending, Pending::BansFetch { append: true })
                     || (matches!(pending, Pending::Threads { .. })
                         && !self.active_threads.is_empty());
                 if !silent {
@@ -6883,7 +6894,25 @@ impl WcordApp {
         let Some(settings) = &mut self.server_settings else { return };
         settings.bans_loading = true;
         let guild_id = settings.guild_id;
-        self.request(Pending::Server, RestRequest::FetchGuildBans { guild_id });
+        self.request(
+            Pending::BansFetch { append: false },
+            RestRequest::FetchGuildBans { guild_id, after: None },
+        );
+    }
+
+    /// Fetch the next page of bans (appended on arrival).
+    pub fn load_more_bans(&mut self) {
+        let Some(settings) = &mut self.server_settings else { return };
+        if settings.bans_loading {
+            return;
+        }
+        let Some(last) = settings.bans.last().map(|b| b.user.id) else { return };
+        settings.bans_loading = true;
+        let guild_id = settings.guild_id;
+        self.request(
+            Pending::BansFetch { append: true },
+            RestRequest::FetchGuildBans { guild_id, after: Some(last) },
+        );
     }
 
     /// Unban a member (optimistic removal; rolled back on failure).
