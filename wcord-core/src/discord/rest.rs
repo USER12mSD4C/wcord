@@ -52,6 +52,8 @@ pub enum RestRequest {
     EditMessage { channel_id: Snowflake, message_id: Snowflake, content: String },
     DeleteMessage { channel_id: Snowflake, message_id: Snowflake },
     MoveVoiceMember { guild_id: Snowflake, user_id: Snowflake, channel_id: Option<Snowflake> },
+    /// Server-mute/deafen a guild member in voice (guild member edit).
+    SetGuildMemberVoice { guild_id: Snowflake, user_id: Snowflake, mute: Option<bool>, deaf: Option<bool> },
     /// Moderator stage/voice control: server-mute a voice member.
     SetVoiceMemberMute { channel_id: Snowflake, user_id: Snowflake, mute: bool },
     /// The active stage instance for a stage channel (if any).
@@ -280,7 +282,7 @@ impl RestRequest {
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::AddGroupRecipient { .. } | RestRequest::InviteSpeaker { .. } => "PUT",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
-            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } => "PATCH",
+            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } | RestRequest::SetGuildMemberVoice { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
             RestRequest::JoinThread { .. } | RestRequest::AddMemberRole { .. } => "PUT",
             RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } => "DELETE",
@@ -399,7 +401,7 @@ impl RestRequest {
             RestRequest::AddMemberRole { guild_id, user_id, role_id } | RestRequest::RemoveMemberRole { guild_id, user_id, role_id } => {
                 format!("{api_base}/guilds/{guild_id}/members/{user_id}/roles/{role_id}")
             }
-            RestRequest::KickMember { guild_id, user_id } | RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } | RestRequest::MoveVoiceMember { guild_id, user_id, .. } => {
+            RestRequest::KickMember { guild_id, user_id } | RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } | RestRequest::MoveVoiceMember { guild_id, user_id, .. } | RestRequest::SetGuildMemberVoice { guild_id, user_id, .. } => {
                 format!("{api_base}/guilds/{guild_id}/members/{user_id}")
             }
             RestRequest::BanMember { guild_id, user_id } => {
@@ -545,7 +547,7 @@ impl RestRequest {
                 format!("{} /guilds/{guild_id}/members/{user_id}/roles/{role_id}", self.method())
             }
             RestRequest::KickMember { guild_id, user_id } => format!("DELETE /guilds/{guild_id}/members/{user_id}"),
-            RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } | RestRequest::MoveVoiceMember { guild_id, user_id, .. } => {
+            RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } | RestRequest::MoveVoiceMember { guild_id, user_id, .. } | RestRequest::SetGuildMemberVoice { guild_id, user_id, .. } => {
                 format!("PATCH /guilds/{guild_id}/members/{user_id}")
             }
             RestRequest::BanMember { guild_id, user_id } => format!("PUT /guilds/{guild_id}/bans/{user_id}"),
@@ -668,6 +670,16 @@ impl RestRequest {
             }
             RestRequest::EditMemberNick { nick, .. } => {
                 RequestBody::Json(json!({ "nick": nick }))
+            }
+            RestRequest::SetGuildMemberVoice { mute, deaf, .. } => {
+                let mut body = serde_json::Map::new();
+                if let Some(mute) = mute {
+                    body.insert("mute".into(), json!(mute));
+                }
+                if let Some(deaf) = deaf {
+                    body.insert("deaf".into(), json!(deaf));
+                }
+                RequestBody::Json(Value::Object(body))
             }
             RestRequest::SetVoiceMemberMute { mute, .. } => {
                 RequestBody::Json(json!({ "mute": mute }))
@@ -1396,7 +1408,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
         RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
         RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
-        RestRequest::MoveVoiceMember { .. } => RestOutcome::Done,
+        RestRequest::MoveVoiceMember { .. } | RestRequest::SetGuildMemberVoice { .. } => RestOutcome::Done,
         RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } => RestOutcome::Done,
         RestRequest::FetchStageInstance { .. } => serde_json::from_value::<StageInstance>(value)
             .map(|instance| RestOutcome::StageInstance(Some(Box::new(instance))))
@@ -2349,6 +2361,17 @@ mod tests {
         let invite_speaker = RestRequest::InviteSpeaker { channel_id: 25, instance_id: 900, user_id: 42 };
         assert_eq!(invite_speaker.method(), "PUT");
         assert_eq!(invite_speaker.path("https://x/api"), "https://x/api/channels/25/stage-instances/900/speakers/42");
+
+        let server_mute = RestRequest::SetGuildMemberVoice { guild_id: 10, user_id: 42, mute: Some(true), deaf: None };
+        assert_eq!(server_mute.method(), "PATCH");
+        assert_eq!(server_mute.path("https://x/api"), "https://x/api/guilds/10/members/42");
+        match server_mute.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["mute"], true);
+                assert!(body.get("deaf").is_none(), "unset fields are omitted");
+            }
+            _ => panic!("expected a JSON body"),
+        }
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

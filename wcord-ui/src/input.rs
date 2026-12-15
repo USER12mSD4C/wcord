@@ -2917,6 +2917,20 @@ impl WcordApp {
                         }
                     }
                 }
+                if in_voice {
+                    if let Some(guild_id) = self.active_guild {
+                        let vstate = self.voice_state_of(guild_id, user).cloned();
+                        // MUTE_MEMBERS = 1<<22, DEAFEN_MEMBERS = 1<<23.
+                        if self.guild_perm_check(guild_id, (1 << 3) | (1 << 22)) {
+                            let label = if vstate.as_ref().map(|v| v.mute).unwrap_or(false) { "Server unmute" } else { "Server mute" };
+                            entries.push(ContextEntry::new(label, ContextIcon::Volume, ContextAction::ServerMute(user)));
+                        }
+                        if self.guild_perm_check(guild_id, (1 << 3) | (1 << 23)) {
+                            let label = if vstate.as_ref().map(|v| v.deaf).unwrap_or(false) { "Server undeafen" } else { "Server deafen" };
+                            entries.push(ContextEntry::new(label, ContextIcon::Volume, ContextAction::ServerDeafen(user)));
+                        }
+                    }
+                }
             }
             if let Some(guild_id) = self.active_guild {
                 let (can_kick, can_ban, can_timeout) = self.moderation_power(guild_id, user);
@@ -3180,6 +3194,16 @@ impl WcordApp {
             ContextAction::MoveMemberTo(user) => self.open_move_picker(user),
             ContextAction::InviteSpeaker(user) => self.invite_speaker(user),
             ContextAction::MuteSpeaker(user) => self.mute_speaker(user),
+            ContextAction::ServerMute(user) => {
+                let guild_id = self.active_guild.unwrap_or(0);
+                let muted = self.voice_state_of(guild_id, user).map(|v| v.mute).unwrap_or(false);
+                self.set_server_voice(user, Some(!muted), None);
+            }
+            ContextAction::ServerDeafen(user) => {
+                let guild_id = self.active_guild.unwrap_or(0);
+                let deaf = self.voice_state_of(guild_id, user).map(|v| v.deaf).unwrap_or(false);
+                self.set_server_voice(user, None, Some(!deaf));
+            }
             ContextAction::ForwardMessage { channel, message } => self.begin_forward(channel, message),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
             ContextAction::ViewPins { channel } => {
@@ -6849,6 +6873,72 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::InviteSpeaker { channel_id: 25, user_id: 42 })),
             "invite PUT queued after instance resolves"
         );
+    }
+
+    #[test]
+    fn server_mute_and_deafen_toggle_with_rollback() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, VoiceState};
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "77", "name": "Voice Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "77", "position": 0},
+                {"id": "20", "type": 2, "name": "Lounge", "guild_id": "77", "position": 1}
+            ],
+            "members": [
+                {"user": {"id": "1", "username": "me"}, "roles": ["11"]},
+                {"user": {"id": "42", "username": "kai"}, "roles": []}
+            ],
+            "roles": [
+                {"id": "77", "name": "@everyone", "position": 0, "permissions": "0"},
+                {"id": "11", "name": "mod", "position": 1, "permissions": "12582912"}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "1", "username": "me"}),
+        ).unwrap());
+        app.active_guild = Some(77);
+        app.select_channel(11);
+        let voice: VoiceState = serde_json::from_value(serde_json::json!({
+            "guild_id": "77", "channel_id": "20", "user_id": "42"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::VoiceState(Box::new(voice)));
+
+        // The member menu offers server mute/deafen to moderators.
+        app.draw(&mut canvas);
+        let kai_row = app.hit.member_rows.iter().find(|(id, _)| *id == 42).expect("kai member row").1;
+        app.on_right_click(glam::Vec2::new(kai_row.x + 10.0, kai_row.y + 10.0));
+        let labels: Vec<String> = app.context_menu.as_ref().unwrap().entries.iter().map(|e| e.label.clone()).collect();
+        assert!(labels.iter().any(|l| l == "Server mute"), "menu: {labels:?}");
+        assert!(labels.iter().any(|l| l == "Server deafen"), "menu: {labels:?}");
+        app.context_menu = None;
+
+        // Mute flips optimistically; failure rolls both flags back.
+        app.set_server_voice(42, Some(true), None);
+        assert!(app.voice_state_of(77, 42).unwrap().mute);
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::ServerVoiceMod { .. }).then_some(*id))
+            .expect("server voice mod pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
+        );
+        assert!(!app.voice_state_of(77, 42).unwrap().mute, "failed server mute rolls back");
+
+        // Deafening implies muting locally too.
+        app.set_server_voice(42, None, Some(true));
+        let state = app.voice_state_of(77, 42).unwrap();
+        assert!(state.deaf && state.mute, "deafen implies mute: deaf={} mute={}", state.deaf, state.mute);
     }
 
     #[test]

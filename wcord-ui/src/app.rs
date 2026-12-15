@@ -182,6 +182,8 @@ pub enum ContextAction {
     MoveMemberTo(Snowflake),
     InviteSpeaker(Snowflake),
     MuteSpeaker(Snowflake),
+    ServerMute(Snowflake),
+    ServerDeafen(Snowflake),
     ForwardMessage { channel: Snowflake, message: Snowflake },
     /// Per-user volume slider row (dragged, not clicked).
     UserVolume(Snowflake),
@@ -551,6 +553,7 @@ pub enum Pending {
     MoveMember { guild_id: Snowflake, user_id: Snowflake, prev_state: Option<wcord_core::discord::model::VoiceState> },
     InviteSpeaker { channel_id: Snowflake, user_id: Snowflake },
     StageMute { guild_id: Snowflake, channel_id: Snowflake, user_id: Snowflake, prev_mute: bool },
+    ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
@@ -2889,6 +2892,14 @@ impl WcordApp {
                         guild.voice_states.retain(|s| s.user_id != *user_id);
                         if let Some(prev) = prev_state {
                             guild.voice_states.push(prev.clone());
+                        }
+                    }
+                }
+                if let Pending::ServerVoiceMod { guild_id, user_id, prev_mute, prev_deaf } = &pending {
+                    if let Some(guild) = self.state.guilds.get_mut(guild_id) {
+                        for state in guild.voice_states.iter_mut().filter(|s| s.user_id == *user_id) {
+                            state.mute = *prev_mute;
+                            state.deaf = *prev_deaf;
                         }
                     }
                 }
@@ -7596,6 +7607,58 @@ impl WcordApp {
         self.request(
             Pending::StageMute { guild_id, channel_id, user_id, prev_mute },
             RestRequest::SetVoiceMemberMute { channel_id, user_id, mute: !prev_mute },
+        );
+    }
+
+    /// Whether our member's guild roles grant any of `mask`
+    /// (owner and ADMINISTRATOR always pass; @everyone implicit).
+    pub fn guild_perm_check(&self, guild_id: Snowflake, mask: u64) -> bool {
+        let Some(me) = self.state.me.as_ref().map(|me| me.id) else { return false };
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return false };
+        if guild.owner_id == Some(me) {
+            return true;
+        }
+        let Some(member) = guild
+            .members
+            .iter()
+            .find(|member| member.user.as_ref().map(|u| u.id) == Some(me))
+        else {
+            return false;
+        };
+        guild.roles.iter().any(|role| {
+            (role.id == guild_id || member.roles.contains(&role.id))
+                && role.permissions & mask != 0
+        })
+    }
+
+    /// Server-mute a voice member (optimistic, rolled back on
+    /// failure). Deafening also mutes, like the official client.
+    pub fn set_server_voice(&mut self, user_id: Snowflake, mute: Option<bool>, deaf: Option<bool>) {
+        let Some(guild_id) = self.active_guild else { return };
+        let Some((prev_mute, prev_deaf)) = self
+            .voice_state_of(guild_id, user_id)
+            .map(|v| (v.mute, v.deaf))
+        else {
+            return;
+        };
+        let new_mute = match (mute, deaf) {
+            (_, Some(true)) => Some(true),
+            (m, _) => m.or(Some(prev_mute)),
+        };
+        if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+            for state in guild.voice_states.iter_mut().filter(|s| s.user_id == user_id) {
+                if let Some(m) = new_mute {
+                    state.mute = m;
+                }
+                if let Some(d) = deaf {
+                    state.deaf = d;
+                }
+            }
+        }
+        self.dirty = true;
+        self.request(
+            Pending::ServerVoiceMod { guild_id, user_id, prev_mute, prev_deaf },
+            RestRequest::SetGuildMemberVoice { guild_id, user_id, mute: new_mute, deaf },
         );
     }
 
