@@ -1931,7 +1931,12 @@ impl WcordApp {
         }
         let create = Rect::new(panel.right() - 140.0, panel.bottom() - 44.0, 124.0, 32.0);
         paint.rounded(create, 6.0, self.theme.accent);
-        paint.centered_text(create.x + create.w / 2.0, create.y + 21.0, "Create event", 12.0, [1.0; 4], true);
+        let create_label = if self.event_create.as_ref().map(|f| f.editing.is_some()).unwrap_or(false) {
+            "Save changes"
+        } else {
+            "Create event"
+        };
+        paint.centered_text(create.x + create.w / 2.0, create.y + 21.0, create_label, 12.0, [1.0; 4], true);
         self.hit.event_form_create = create;
     }
 
@@ -1978,7 +1983,13 @@ impl WcordApp {
         paint.text_top(
             panel.x + 16.0,
             panel.y + 14.0,
-            if form_open { "Create event" } else { "Scheduled events" },
+            if self.event_create.as_ref().map(|f| f.editing.is_some()).unwrap_or(false) {
+                "Edit event"
+            } else if form_open {
+                "Create event"
+            } else {
+                "Scheduled events"
+            },
             16.0,
             self.theme.text_bright,
             true,
@@ -2007,10 +2018,23 @@ impl WcordApp {
             if hovered(self.mouse, row) {
                 paint.rounded(row, 8.0, self.theme.background_hover);
             }
-            paint.text_clipped(row.x + 12.0, row.y + 10.0, name, 14.0, self.theme.text_bright, true, row.w - 124.0);
-            paint.text_clipped(row.x + 12.0, row.y + 32.0, sub, 12.0, self.theme.text_muted, false, row.w - 124.0);
+            let moderator = self.can_create_events(guild_id);
+            let text_w = if moderator { row.w - 260.0 } else { row.w - 124.0 };
+            paint.text_clipped(row.x + 12.0, row.y + 10.0, name, 14.0, self.theme.text_bright, true, text_w);
+            paint.text_clipped(row.x + 12.0, row.y + 32.0, sub, 12.0, self.theme.text_muted, false, text_w);
             if *status == 2 {
-                paint.text_top(row.right() - 160.0, row.y + 10.0, "LIVE", 11.0, self.theme.danger, true);
+                let live_x = if moderator { row.right() - 244.0 } else { row.right() - 160.0 };
+                paint.text_top(live_x, row.y + 10.0, "LIVE", 11.0, self.theme.danger, true);
+            }
+            if moderator {
+                let edit_btn = Rect::new(row.right() - 164.0, row.y + 16.0, 56.0, 30.0);
+                paint.rounded(edit_btn, 6.0, self.theme.background_tertiary);
+                paint.centered_text(edit_btn.x + edit_btn.w / 2.0, edit_btn.y + 20.0, "Edit", 11.0, [1.0; 4], true);
+                self.hit.event_edit.push((*event_id, edit_btn));
+                let del_btn = Rect::new(row.right() - 228.0, row.y + 16.0, 56.0, 30.0);
+                paint.rounded(del_btn, 6.0, self.theme.background_tertiary);
+                paint.centered_text(del_btn.x + del_btn.w / 2.0, del_btn.y + 20.0, "Delete", 11.0, self.theme.danger, true);
+                self.hit.event_delete.push((*event_id, del_btn));
             }
             let subscribed = self.state.subscribed_events.contains(event_id);
             let btn = Rect::new(row.right() - 100.0, row.y + 16.0, 88.0, 30.0);

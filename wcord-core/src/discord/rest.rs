@@ -154,6 +154,18 @@ pub enum RestRequest {
         entity_type: u8,
         location: Option<String>,
     },
+    EditScheduledEvent {
+        guild_id: Snowflake,
+        event_id: Snowflake,
+        channel_id: Option<Snowflake>,
+        name: String,
+        description: Option<String>,
+        scheduled_start_time: String,
+        scheduled_end_time: Option<String>,
+        entity_type: u8,
+        location: Option<String>,
+    },
+    DeleteScheduledEvent { guild_id: Snowflake, event_id: Snowflake },
     FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
     FetchScheduledEvents { guild_id: Snowflake },
@@ -209,6 +221,7 @@ pub enum RestOutcome {
     AuditLog { entries: Vec<AuditLogEntry>, users: Vec<User> },
     ScheduledEvents { guild_id: Snowflake, events: Vec<GuildScheduledEvent> },
     ScheduledEventCreated(Box<GuildScheduledEvent>),
+    ScheduledEventEdited(Box<GuildScheduledEvent>),
     StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
         scope: AppCommandScope,
@@ -303,6 +316,8 @@ impl RestRequest {
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::AddGroupRecipient { .. } | RestRequest::InviteSpeaker { .. } => "PUT",
             RestRequest::CreateStageInstance { .. } | RestRequest::CreateScheduledEvent { .. } => "POST",
+            RestRequest::EditScheduledEvent { .. } => "PATCH",
+            RestRequest::DeleteScheduledEvent { .. } => "DELETE",
             RestRequest::EndStageInstance { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
             RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } | RestRequest::SetGuildMemberVoice { .. } | RestRequest::EditStageInstance { .. } => "PATCH",
@@ -472,6 +487,12 @@ impl RestRequest {
             RestRequest::CreateScheduledEvent { guild_id, .. } => {
                 format!("{api_base}/guilds/{guild_id}/scheduled-events")
             }
+            RestRequest::EditScheduledEvent { guild_id, event_id, .. } => {
+                format!("{api_base}/guilds/{guild_id}/scheduled-events/{event_id}")
+            }
+            RestRequest::DeleteScheduledEvent { guild_id, event_id } => {
+                format!("{api_base}/guilds/{guild_id}/scheduled-events/{event_id}")
+            }
             RestRequest::FetchGuildBans { guild_id, after } => {
                 let mut url = format!("{api_base}/guilds/{guild_id}/bans?limit=100");
                 if let Some(after) = after {
@@ -563,6 +584,8 @@ impl RestRequest {
             RestRequest::SetScheduledEventInterest { guild_id, event_id, .. } => format!("PUT /guilds/{guild_id}/scheduled-events/{event_id}/users/@me"),
             RestRequest::CreateStageInstance { channel_id, .. } => format!("POST /channels/{channel_id}/stage-instances"),
             RestRequest::CreateScheduledEvent { guild_id, .. } => format!("POST /guilds/{guild_id}/scheduled-events"),
+            RestRequest::EditScheduledEvent { guild_id, event_id, .. } => format!("PATCH /guilds/{guild_id}/scheduled-events/{event_id}"),
+            RestRequest::DeleteScheduledEvent { guild_id, event_id } => format!("DELETE /guilds/{guild_id}/scheduled-events/{event_id}"),
             RestRequest::EditStageInstance { channel_id, .. } => format!("PATCH /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
             RestRequest::InviteSpeaker { channel_id, .. } => format!("PUT /channels/{channel_id}/stage-instances/speakers"),
@@ -751,6 +774,34 @@ impl RestRequest {
             }
             RestRequest::EditStageInstance { topic, .. } => {
                 RequestBody::Json(json!({ "topic": topic }))
+            }
+            RestRequest::EditScheduledEvent {
+                channel_id,
+                name,
+                description,
+                scheduled_start_time,
+                scheduled_end_time,
+                entity_type,
+                location,
+                ..
+            } => {
+                let mut body = json!({
+                    "channel_id": channel_id.map(|id| id.to_string()),
+                    "name": name,
+                    "privacy_level": 2,
+                    "scheduled_start_time": scheduled_start_time,
+                    "entity_type": entity_type,
+                });
+                if let Some(description) = description {
+                    body["description"] = json!(description);
+                }
+                if let Some(end) = scheduled_end_time {
+                    body["scheduled_end_time"] = json!(end);
+                }
+                if let Some(location) = location {
+                    body["entity_metadata"] = json!({ "location": location });
+                }
+                RequestBody::Json(body)
             }
             RestRequest::CreateScheduledEvent {
                 channel_id,
@@ -1665,6 +1716,10 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::FetchGuildBans { .. } => serde_json::from_value::<Vec<GuildBan>>(value)
             .map(RestOutcome::GuildBans)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad bans payload: {e}"), retry_after: None }),
+        RestRequest::EditScheduledEvent { .. } => serde_json::from_value::<GuildScheduledEvent>(value)
+            .map(|event| RestOutcome::ScheduledEventEdited(Box::new(event)))
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled event payload: {e}"), retry_after: None }),
+        RestRequest::DeleteScheduledEvent { .. } => RestOutcome::Done,
         RestRequest::CreateScheduledEvent { .. } => serde_json::from_value::<GuildScheduledEvent>(value)
             .map(|event| RestOutcome::ScheduledEventCreated(Box::new(event)))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled event payload: {e}"), retry_after: None }),
@@ -2635,6 +2690,38 @@ mod tests {
             }
             other => panic!("expected created event, got {other:?}"),
         }
+
+        let edit_event = RestRequest::EditScheduledEvent {
+            guild_id: 10,
+            event_id: 500,
+            channel_id: Some(11),
+            name: "Renamed".into(),
+            description: None,
+            scheduled_start_time: "2026-12-21T18:00:00Z".into(),
+            scheduled_end_time: None,
+            entity_type: 2,
+            location: None,
+        };
+        assert_eq!(edit_event.method(), "PATCH");
+        assert_eq!(edit_event.path("https://x/api"), "https://x/api/guilds/10/scheduled-events/500");
+        match edit_event.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "Renamed");
+                assert_eq!(body["channel_id"], "11");
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        match outcome_from_json(
+            &edit_event,
+            json!({"id": "500", "guild_id": "10", "channel_id": "11", "name": "Renamed", "status": 1, "entity_type": 2, "scheduled_start_time": "2026-12-21T18:00:00Z"}),
+        ) {
+            RestOutcome::ScheduledEventEdited(event) => assert_eq!(event.name, "Renamed"),
+            other => panic!("expected edited event, got {other:?}"),
+        }
+        let delete_event = RestRequest::DeleteScheduledEvent { guild_id: 10, event_id: 500 };
+        assert_eq!(delete_event.method(), "DELETE");
+        assert_eq!(delete_event.path("https://x/api"), "https://x/api/guilds/10/scheduled-events/500");
+        assert!(matches!(outcome_from_json(&delete_event, json!({})), RestOutcome::Done));
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

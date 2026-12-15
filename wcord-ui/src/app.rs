@@ -343,6 +343,8 @@ pub struct EventCreateForm {
     pub external: bool,
     /// Focused text field: 0 name, 1 start, 2 end, 3 location, 4 description.
     pub focus: u8,
+    /// Event being edited (save sends PATCH instead of POST).
+    pub editing: Option<Snowflake>,
 }
 
 /// Normalize a user-entered event time to ISO-8601 UTC:
@@ -623,6 +625,8 @@ pub enum Pending {
     UnbanMember { guild_id: Snowflake, user_id: Snowflake, index: usize, ban: wcord_core::discord::model::GuildBan },
     BansFetch { append: bool },
     CreateEvent,
+    EditEvent,
+    DeleteEvent { guild_id: Snowflake, index: usize, event: wcord_core::discord::model::GuildScheduledEvent },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -899,6 +903,8 @@ pub struct Hitboxes {
     pub event_form_external: Rect,
     pub event_form_create: Rect,
     pub event_subscribe: Vec<(Snowflake, Rect)>,
+    pub event_edit: Vec<(Snowflake, Rect)>,
+    pub event_delete: Vec<(Snowflake, Rect)>,
     pub threads_panel: Rect,
     pub threads_close: Rect,
     /// Archived/active toggle and load-more button in the threads panel.
@@ -2907,6 +2913,18 @@ impl WcordApp {
                 self.toast_text("event created");
                 self.dirty = true;
             }
+            RestOutcome::ScheduledEventEdited(event) => {
+                if let Some(guild_id) = event.guild_id {
+                    let list = self.state.scheduled_events.entry(guild_id).or_default();
+                    match list.iter().position(|e| e.id == event.id) {
+                        Some(index) => list[index] = (*event).clone(),
+                        None => list.push((*event).clone()),
+                    }
+                }
+                self.event_create = None;
+                self.toast_text("event updated");
+                self.dirty = true;
+            }
             RestOutcome::StageInstance(instance) => {
                 match &pending {
                     Pending::InviteSpeaker { channel_id, user_id } => {
@@ -3083,6 +3101,9 @@ impl WcordApp {
                         self.toast_text(format!("unbanned {}", user.display_name()));
                     }
                 }
+                Pending::DeleteEvent { .. } => {
+                    self.toast_text("event deleted");
+                }
                 _ => {}
             },
             RestOutcome::Invite(invite) => {
@@ -3187,6 +3208,11 @@ impl WcordApp {
                             guild.voice_states.push(prev.clone());
                         }
                     }
+                }
+                if let Pending::DeleteEvent { guild_id, index, event } = &pending {
+                    let list = self.state.scheduled_events.entry(*guild_id).or_default();
+                    let at = (*index).min(list.len());
+                    list.insert(at, event.clone());
                 }
                 if let Pending::UnbanMember { user_id, index, ban, .. } = &pending {
                     if let Some(settings) = &mut self.server_settings {
@@ -5094,6 +5120,71 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Open the form prefilled to edit an existing event (moderators
+    /// only; unknown events are ignored).
+    pub fn open_event_edit(&mut self, event_id: Snowflake) {
+        let Some(guild_id) = self.events_guild else { return };
+        if !self.can_create_events(guild_id) {
+            return;
+        }
+        let Some(event) = self
+            .state
+            .scheduled_events_for(guild_id)
+            .into_iter()
+            .find(|e| e.id == event_id)
+        else {
+            return;
+        };
+        let mut form = EventCreateForm::default();
+        form.editing = Some(event_id);
+        form.name.set(&event.name);
+        if let Some(description) = &event.description {
+            form.description.set(description);
+        }
+        // Prefill with the bare "YYYY-MM-DDTHH:MM" prefix when the
+        // stored value has that shape; otherwise keep it verbatim.
+        let start = if event.scheduled_start_time.len() >= 16 {
+            &event.scheduled_start_time[..16]
+        } else {
+            &event.scheduled_start_time
+        };
+        form.start.set(start);
+        if event.entity_type == 3 {
+            form.external = true;
+            if let Some(end) = &event.scheduled_end_time {
+                let end = if end.len() >= 16 { &end[..16] } else { end };
+                form.end.set(end);
+            }
+            if let Some(location) = event.entity_metadata.as_ref().and_then(|m| m.location.clone()) {
+                form.location.set(location);
+            }
+        } else {
+            form.channel_id = event.channel_id;
+        }
+        form.focus = 0;
+        self.event_create = Some(form);
+        self.dirty = true;
+    }
+
+    /// Delete an event (optimistic removal; rolled back on failure).
+    pub fn delete_event(&mut self, event_id: Snowflake) {
+        let Some(guild_id) = self.events_guild else { return };
+        if !self.can_create_events(guild_id) {
+            return;
+        }
+        let removed = self.state.scheduled_events.get_mut(&guild_id).and_then(|list| {
+            list.iter()
+                .position(|e| e.id == event_id)
+                .map(|index| (index, list.remove(index)))
+        });
+        let Some((index, event)) = removed else { return };
+        self.dirty = true;
+        self.request(
+            Pending::DeleteEvent { guild_id, index, event },
+            RestRequest::DeleteScheduledEvent { guild_id, event_id },
+        );
+    }
+
     /// Validate and submit the create-event form.
     pub fn save_event_create(&mut self) {
         let Some(form) = self.event_create.clone() else { return };
@@ -5127,19 +5218,37 @@ impl WcordApp {
         };
         let description = form.description.text.trim().to_string();
         self.event_create = None;
-        self.request(
-            Pending::CreateEvent,
-            RestRequest::CreateScheduledEvent {
-                guild_id,
-                channel_id,
-                name,
-                description: (!description.is_empty()).then_some(description),
-                scheduled_start_time: start,
-                scheduled_end_time: end,
-                entity_type,
-                location,
-            },
-        );
+        let description = (!description.is_empty()).then_some(description);
+        if let Some(event_id) = form.editing {
+            self.request(
+                Pending::EditEvent,
+                RestRequest::EditScheduledEvent {
+                    guild_id,
+                    event_id,
+                    channel_id,
+                    name,
+                    description,
+                    scheduled_start_time: start,
+                    scheduled_end_time: end,
+                    entity_type,
+                    location,
+                },
+            );
+        } else {
+            self.request(
+                Pending::CreateEvent,
+                RestRequest::CreateScheduledEvent {
+                    guild_id,
+                    channel_id,
+                    name,
+                    description,
+                    scheduled_start_time: start,
+                    scheduled_end_time: end,
+                    entity_type,
+                    location,
+                },
+            );
+        }
     }
 
     /// The create-event form's focused text field, if the form is open.

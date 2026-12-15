@@ -2050,6 +2050,50 @@ fn event_create_form_draws_fields_and_channels() {
 }
 
 #[test]
+fn events_panel_shows_moderator_edit_delete_and_edit_form() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    // Make alice (id 1) the guild owner so event moderation is allowed.
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild", "owner_id": "1",
+        "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+    app.state.me = Some(me);
+    let event: wcord_core::discord::model::GuildScheduledEvent = serde_json::from_value(serde_json::json!({
+        "id": "500", "guild_id": "10", "channel_id": "11", "name": "Launch party",
+        "status": 1, "entity_type": 2, "scheduled_start_time": "2026-12-20T18:00:00Z"
+    }))
+    .unwrap();
+    app.state.set_scheduled_events(10, vec![event]);
+    app.events_open = true;
+    app.events_guild = Some(10);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Launch party"), "{text}");
+    assert!(text.contains("Edit"), "moderator edit button:\n{text}");
+    assert!(text.contains("Delete"), "moderator delete button:\n{text}");
+    assert_eq!(app.hit.event_edit.len(), 1);
+    assert_eq!(app.hit.event_delete.len(), 1);
+
+    // The edit form switches the panel title and submit label.
+    app.open_event_edit(500);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Edit event"), "edit form title:\n{text}");
+    assert!(text.contains("Save changes"), "edit submit label:\n{text}");
+    assert!(text.contains("Launch party"), "prefilled name:\n{text}");
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::ServerSettingsTab;
 

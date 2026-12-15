@@ -2083,6 +2083,14 @@ impl WcordApp {
                 self.open_event_create();
                 return;
             }
+            if let Some((event_id, _)) = self.hit.event_edit.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                self.open_event_edit(event_id);
+                return;
+            }
+            if let Some((event_id, _)) = self.hit.event_delete.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                self.delete_event(event_id);
+                return;
+            }
             if let Some((event_id, _)) = self.hit.event_subscribe.iter().find(|(_, rect)| rect.contains(position)).cloned() {
                 self.toggle_event_interest(event_id);
                 return;
@@ -7563,6 +7571,93 @@ mod tests {
         assert!(app.event_create.is_some(), "external without location/end stays open");
         assert!(!app.pending.values().any(|p| matches!(p, Pending::CreateEvent)));
         let _ = EventCreateForm::default();
+    }
+
+    #[test]
+    fn event_edit_and_delete_flow() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, GuildScheduledEvent, User};
+        use wcord_core::discord::RestOutcome;
+
+        fn moderator_app() -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "78", "name": "Events",
+                "channels": [{"id": "60", "type": 2, "name": "stage", "guild_id": "78", "position": 0}],
+                "members": [{"user": {"id": "1", "username": "alice"}, "roles": ["20"]}],
+                "roles": [{"id": "20", "name": "mod", "permissions": "8589934592"}]
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+            app.state.me = Some(me);
+            app.active_guild = Some(78);
+            app.events_guild = Some(78);
+            app.events_open = true;
+            let event: GuildScheduledEvent = serde_json::from_value(serde_json::json!({
+                "id": "500", "guild_id": "78", "channel_id": "60", "name": "Launch party",
+                "description": "fun", "status": 1, "entity_type": 2,
+                "scheduled_start_time": "2026-12-20T18:00:00.000000+00:00"
+            }))
+            .unwrap();
+            app.state.set_scheduled_events(78, vec![event]);
+            app
+        }
+
+        // Edit opens prefilled (start trimmed to YYYY-MM-DDTHH:MM),
+        // saving queues an EditEvent PATCH, and the edited outcome
+        // replaces the stored event.
+        let mut app = moderator_app();
+        app.open_event_edit(500);
+        {
+            let form = app.event_create.as_ref().expect("edit form open");
+            assert_eq!(form.editing, Some(500));
+            assert_eq!(form.name.text, "Launch party");
+            assert_eq!(form.description.text, "fun");
+            assert_eq!(form.start.text, "2026-12-20T18:00");
+            assert_eq!(form.channel_id, Some(60));
+            assert!(!form.external);
+        }
+        app.event_create.as_mut().unwrap().name.set("Afterparty");
+        app.save_event_create();
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::EditEvent).then_some(*id))
+            .expect("edit request pending");
+        let edited: GuildScheduledEvent = serde_json::from_value(serde_json::json!({
+            "id": "500", "guild_id": "78", "channel_id": "60", "name": "Afterparty",
+            "status": 1, "entity_type": 2, "scheduled_start_time": "2026-12-20T18:00:00Z"
+        }))
+        .unwrap();
+        app.handle_rest(pending_id, RestOutcome::ScheduledEventEdited(Box::new(edited)));
+        assert_eq!(app.state.scheduled_events_for(78)[0].name, "Afterparty", "edit replaces stored event");
+
+        // Delete removes optimistically; a failure rolls it back.
+        app.delete_event(500);
+        assert!(app.state.scheduled_events_for(78).is_empty(), "delete removes optimistically");
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::DeleteEvent { .. }).then_some(*id))
+            .expect("delete request pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
+        );
+        assert_eq!(app.state.scheduled_events_for(78).len(), 1, "failed delete rolls back");
+        assert_eq!(app.state.scheduled_events_for(78)[0].name, "Afterparty");
+
+        // Successful delete keeps it gone.
+        app.delete_event(500);
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::DeleteEvent { .. }).then_some(*id))
+            .expect("delete request pending");
+        app.handle_rest(pending_id, RestOutcome::Done);
+        assert!(app.state.scheduled_events_for(78).is_empty());
     }
 
     #[test]
