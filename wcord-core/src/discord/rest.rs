@@ -144,6 +144,16 @@ pub enum RestRequest {
     CreateInvite { channel_id: Snowflake },
     FetchGuildInvites { guild_id: Snowflake },
     FetchGuildBans { guild_id: Snowflake, after: Option<Snowflake> },
+    CreateScheduledEvent {
+        guild_id: Snowflake,
+        channel_id: Option<Snowflake>,
+        name: String,
+        description: Option<String>,
+        scheduled_start_time: String,
+        scheduled_end_time: Option<String>,
+        entity_type: u8,
+        location: Option<String>,
+    },
     FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
     FetchScheduledEvents { guild_id: Snowflake },
@@ -198,6 +208,7 @@ pub enum RestOutcome {
     GuildBans(Vec<GuildBan>),
     AuditLog { entries: Vec<AuditLogEntry>, users: Vec<User> },
     ScheduledEvents { guild_id: Snowflake, events: Vec<GuildScheduledEvent> },
+    ScheduledEventCreated(Box<GuildScheduledEvent>),
     StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
         scope: AppCommandScope,
@@ -291,7 +302,7 @@ impl RestRequest {
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::AddGroupRecipient { .. } | RestRequest::InviteSpeaker { .. } => "PUT",
-            RestRequest::CreateStageInstance { .. } => "POST",
+            RestRequest::CreateStageInstance { .. } | RestRequest::CreateScheduledEvent { .. } => "POST",
             RestRequest::EndStageInstance { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
             RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } | RestRequest::SetGuildMemberVoice { .. } | RestRequest::EditStageInstance { .. } => "PATCH",
@@ -458,6 +469,9 @@ impl RestRequest {
             }
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
+            RestRequest::CreateScheduledEvent { guild_id, .. } => {
+                format!("{api_base}/guilds/{guild_id}/scheduled-events")
+            }
             RestRequest::FetchGuildBans { guild_id, after } => {
                 let mut url = format!("{api_base}/guilds/{guild_id}/bans?limit=100");
                 if let Some(after) = after {
@@ -548,6 +562,7 @@ impl RestRequest {
             RestRequest::FetchStageInstance { channel_id } => format!("GET /channels/{channel_id}/stage-instances/active"),
             RestRequest::SetScheduledEventInterest { guild_id, event_id, .. } => format!("PUT /guilds/{guild_id}/scheduled-events/{event_id}/users/@me"),
             RestRequest::CreateStageInstance { channel_id, .. } => format!("POST /channels/{channel_id}/stage-instances"),
+            RestRequest::CreateScheduledEvent { guild_id, .. } => format!("POST /guilds/{guild_id}/scheduled-events"),
             RestRequest::EditStageInstance { channel_id, .. } => format!("PATCH /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
             RestRequest::InviteSpeaker { channel_id, .. } => format!("PUT /channels/{channel_id}/stage-instances/speakers"),
@@ -736,6 +751,34 @@ impl RestRequest {
             }
             RestRequest::EditStageInstance { topic, .. } => {
                 RequestBody::Json(json!({ "topic": topic }))
+            }
+            RestRequest::CreateScheduledEvent {
+                channel_id,
+                name,
+                description,
+                scheduled_start_time,
+                scheduled_end_time,
+                entity_type,
+                location,
+                ..
+            } => {
+                let mut body = json!({
+                    "channel_id": channel_id.map(|id| id.to_string()),
+                    "name": name,
+                    "privacy_level": 2,
+                    "scheduled_start_time": scheduled_start_time,
+                    "entity_type": entity_type,
+                });
+                if let Some(description) = description {
+                    body["description"] = json!(description);
+                }
+                if let Some(end) = scheduled_end_time {
+                    body["scheduled_end_time"] = json!(end);
+                }
+                if let Some(location) = location {
+                    body["entity_metadata"] = json!({ "location": location });
+                }
+                RequestBody::Json(body)
             }
             RestRequest::CreateStageInstance { topic, .. } => {
                 RequestBody::Json(json!({
@@ -1622,7 +1665,9 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::FetchGuildBans { .. } => serde_json::from_value::<Vec<GuildBan>>(value)
             .map(RestOutcome::GuildBans)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad bans payload: {e}"), retry_after: None }),
-        RestRequest::UnbanMember { .. } => RestOutcome::Done,
+        RestRequest::CreateScheduledEvent { .. } => serde_json::from_value::<GuildScheduledEvent>(value)
+            .map(|event| RestOutcome::ScheduledEventCreated(Box::new(event)))
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled event payload: {e}"), retry_after: None }),
         RestRequest::FetchScheduledEvents { guild_id } => serde_json::from_value::<Vec<GuildScheduledEvent>>(value)
             .map(|events| RestOutcome::ScheduledEvents { guild_id: *guild_id, events })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled events payload: {e}"), retry_after: None }),
@@ -2532,6 +2577,63 @@ mod tests {
                 assert_eq!(users[0].username, "mod");
             }
             other => panic!("expected audit log, got {other:?}"),
+        }
+
+        // Scheduled-event creation: voice variant carries channel +
+        // entity 2 and omits end/location; external carries entity 3,
+        // end time and entity_metadata.location, channel null.
+        let create_event = RestRequest::CreateScheduledEvent {
+            guild_id: 10,
+            channel_id: Some(11),
+            name: "Launch party".into(),
+            description: Some("fun".into()),
+            scheduled_start_time: "2026-12-20T18:00:00Z".into(),
+            scheduled_end_time: None,
+            entity_type: 2,
+            location: None,
+        };
+        assert_eq!(create_event.method(), "POST");
+        assert_eq!(create_event.path("https://x/api"), "https://x/api/guilds/10/scheduled-events");
+        match create_event.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["channel_id"], "11");
+                assert_eq!(body["entity_type"], 2);
+                assert_eq!(body["privacy_level"], 2);
+                assert_eq!(body["scheduled_start_time"], "2026-12-20T18:00:00Z");
+                assert!(body.get("scheduled_end_time").is_none());
+                assert!(body.get("entity_metadata").is_none());
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        let external_event = RestRequest::CreateScheduledEvent {
+            guild_id: 10,
+            channel_id: None,
+            name: "Stream".into(),
+            description: None,
+            scheduled_start_time: "2026-12-20T18:00:00Z".into(),
+            scheduled_end_time: Some("2026-12-20T19:00:00Z".into()),
+            entity_type: 3,
+            location: Some("https://example.com".into()),
+        };
+        match external_event.body() {
+            RequestBody::Json(body) => {
+                assert!(body["channel_id"].is_null());
+                assert_eq!(body["entity_type"], 3);
+                assert_eq!(body["scheduled_end_time"], "2026-12-20T19:00:00Z");
+                assert_eq!(body["entity_metadata"]["location"], "https://example.com");
+                assert!(body.get("description").is_none());
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        match outcome_from_json(
+            &create_event,
+            json!({"id": "500", "guild_id": "10", "channel_id": "11", "name": "Launch party", "status": 1, "entity_type": 2, "scheduled_start_time": "2026-12-20T18:00:00Z"}),
+        ) {
+            RestOutcome::ScheduledEventCreated(event) => {
+                assert_eq!(event.id, 500);
+                assert_eq!(event.name, "Launch party");
+            }
+            other => panic!("expected created event, got {other:?}"),
         }
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };

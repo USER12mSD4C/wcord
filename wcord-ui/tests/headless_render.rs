@@ -2019,6 +2019,37 @@ fn server_settings_overview_shows_icon_change() {
 }
 
 #[test]
+fn event_create_form_draws_fields_and_channels() {
+    use wcord_ui::app::EventCreateForm;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.events_open = true;
+    app.events_guild = Some(10);
+    app.event_create = Some(EventCreateForm::default());
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Create event"), "{text}");
+    assert!(text.contains("Voice channel"), "type toggle:\n{text}");
+    assert!(text.contains("External"), "type toggle:\n{text}");
+    assert!(text.contains("Name"), "field label:\n{text}");
+    assert!(text.contains("general"), "channel picker row:\n{text}");
+    assert!(!app.hit.event_form_fields.is_empty(), "field hitboxes recorded");
+    assert!(!app.hit.event_form_channels.is_empty(), "channel hitboxes recorded");
+    assert!(app.hit.event_form_create.w > 0.0, "create button recorded");
+
+    // External mode swaps the channel list for end/location fields.
+    app.event_create.as_mut().unwrap().external = true;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Location"), "external fields:\n{text}");
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::ServerSettingsTab;
 

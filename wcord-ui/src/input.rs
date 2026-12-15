@@ -997,6 +997,41 @@ impl WcordApp {
             return;
         }
 
+        // Create-event form fields have their own key routing while open.
+        if self.event_create.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.event_create = None,
+                Key::Named(NamedKey::Tab) => {
+                    if let Some(form) = &mut self.event_create {
+                        form.focus = (form.focus + 1) % 5;
+                    }
+                }
+                Key::Named(NamedKey::Enter) => self.save_event_create(),
+                _ => {
+                    let input = self.event_focused_input();
+                    if let Some(input) = input {
+                        match &key.logical_key {
+                            Key::Named(NamedKey::Backspace) => input.backspace(),
+                            Key::Named(NamedKey::Delete) => input.delete(),
+                            Key::Named(NamedKey::ArrowLeft) => input.left(),
+                            Key::Named(NamedKey::ArrowRight) => input.right(),
+                            Key::Named(NamedKey::Home) => input.home(),
+                            Key::Named(NamedKey::End) => input.end(),
+                            _ => {
+                                if let Some(text) = &key.text {
+                                    if !text.chars().any(|c| c.is_control()) {
+                                        input.insert(text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
         // Poll editor fields have their own key routing while focused.
         if self.screen == Screen::Main && self.poll_compose && self.poll_focus != 0 {
             match &key.logical_key {
@@ -1441,6 +1476,10 @@ impl WcordApp {
             return;
         }
         if let Some((_, _, input)) = &mut self.forward_picker {
+            input.insert(text);
+            return;
+        }
+        if let Some(input) = self.event_focused_input() {
             input.insert(text);
             return;
         }
@@ -2002,6 +2041,48 @@ impl WcordApp {
         }
         // Scheduled-events panel captures clicks while open.
         if self.events_open {
+            if self.event_create.is_some() {
+                if self.hit.event_form_create.w > 0.0 && self.hit.event_form_create.contains(position) {
+                    self.save_event_create();
+                    return;
+                }
+                if self.hit.event_form_voice.w > 0.0 && self.hit.event_form_voice.contains(position) {
+                    if let Some(form) = &mut self.event_create {
+                        form.external = false;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                if self.hit.event_form_external.w > 0.0 && self.hit.event_form_external.contains(position) {
+                    if let Some(form) = &mut self.event_create {
+                        form.external = true;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                if let Some((focus, _)) = self.hit.event_form_fields.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                    if let Some(form) = &mut self.event_create {
+                        form.focus = focus;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                if let Some((channel_id, _)) = self.hit.event_form_channels.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                    if let Some(form) = &mut self.event_create {
+                        form.channel_id = Some(channel_id);
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                if !self.hit.events_panel.contains(position) {
+                    self.close_events();
+                }
+                return;
+            }
+            if self.hit.event_create_btn.w > 0.0 && self.hit.event_create_btn.contains(position) {
+                self.open_event_create();
+                return;
+            }
             if let Some((event_id, _)) = self.hit.event_subscribe.iter().find(|(_, rect)| rect.contains(position)).cloned() {
                 self.toggle_event_interest(event_id);
                 return;
@@ -7376,6 +7457,112 @@ mod tests {
         app.handle_rest(pending_id, RestOutcome::GuildBans(vec![ban(43), ban(44)]));
         let ids: Vec<u64> = app.server_settings.as_ref().unwrap().bans.iter().map(|b| b.user.id).collect();
         assert_eq!(ids, vec![42, 43, 44]);
+    }
+
+    #[test]
+    fn event_time_normalizes_to_iso_utc() {
+        use crate::app::normalize_event_time;
+        assert_eq!(normalize_event_time("2026-12-20T18:00").as_deref(), Some("2026-12-20T18:00:00Z"));
+        assert_eq!(normalize_event_time("2026-12-20T18:00:30").as_deref(), Some("2026-12-20T18:00:30Z"));
+        assert_eq!(normalize_event_time("2026-12-20T18:00:00Z").as_deref(), Some("2026-12-20T18:00:00Z"));
+        assert_eq!(normalize_event_time(" 2026-12-20T18:00 ").as_deref(), Some("2026-12-20T18:00:00Z"));
+        assert_eq!(normalize_event_time("tomorrow"), None);
+        assert_eq!(normalize_event_time("2026-12-20 18:00"), None);
+        assert_eq!(normalize_event_time(""), None);
+    }
+
+    #[test]
+    fn event_create_requires_permission_and_validates() {
+        use crate::app::{EventCreateForm, Pending};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User};
+        use wcord_core::discord::RestOutcome;
+
+        fn events_app(with_permission: bool) -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let member_roles = if with_permission {
+                serde_json::json!(["20"])
+            } else {
+                serde_json::json!([])
+            };
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "78", "name": "Events",
+                "channels": [
+                    {"id": "60", "type": 2, "name": "stage", "guild_id": "78", "position": 0},
+                    {"id": "61", "type": 0, "name": "chat", "guild_id": "78", "position": 1}
+                ],
+                "members": [{"user": {"id": "1", "username": "alice"}, "roles": member_roles}],
+                // MANAGE_EVENTS = 1<<33.
+                "roles": [{"id": "20", "name": "mod", "permissions": "8589934592"}]
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+            app.state.me = Some(me);
+            app.active_guild = Some(78);
+            app.events_guild = Some(78);
+            app.events_open = true;
+            app
+        }
+
+        // Without MANAGE_EVENTS the form never opens.
+        let mut app = events_app(false);
+        assert!(!app.can_create_events(78));
+        app.open_event_create();
+        assert!(app.event_create.is_none(), "no permission -> no form");
+
+        // With it: the form opens, validation blocks empty submits,
+        // and a complete voice event queues a CreateEvent request.
+        let mut app = events_app(true);
+        assert!(app.can_create_events(78));
+        app.open_event_create();
+        assert!(app.event_create.is_some(), "form opens for moderators");
+
+        app.save_event_create();
+        assert!(app.event_create.is_some(), "empty form stays open");
+        assert!(!app.pending.values().any(|p| matches!(p, Pending::CreateEvent)));
+
+        {
+            let form = app.event_create.as_mut().unwrap();
+            form.name.set("Launch party");
+            form.start.set("2026-12-20T18:00");
+            form.channel_id = Some(60);
+        }
+        app.save_event_create();
+        assert!(app.event_create.is_none(), "valid form closes on submit");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::CreateEvent)),
+            "create request queued"
+        );
+
+        // The created event lands in guild state (sorted on read).
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::CreateEvent).then_some(*id))
+            .expect("create pending");
+        let event: wcord_core::discord::model::GuildScheduledEvent = serde_json::from_value(serde_json::json!({
+            "id": "500", "guild_id": "78", "channel_id": "60", "name": "Launch party",
+            "status": 1, "entity_type": 2, "scheduled_start_time": "2026-12-20T18:00:00Z"
+        }))
+        .unwrap();
+        app.handle_rest(pending_id, RestOutcome::ScheduledEventCreated(Box::new(event)));
+        assert_eq!(app.state.scheduled_events_for(78).len(), 1, "created event stored");
+        assert_eq!(app.state.scheduled_events_for(78)[0].name, "Launch party");
+
+        // External events need location + end time too.
+        let mut app = events_app(true);
+        app.open_event_create();
+        {
+            let form = app.event_create.as_mut().unwrap();
+            form.external = true;
+            form.name.set("Stream");
+            form.start.set("2026-12-20T18:00");
+        }
+        app.save_event_create();
+        assert!(app.event_create.is_some(), "external without location/end stays open");
+        assert!(!app.pending.values().any(|p| matches!(p, Pending::CreateEvent)));
+        let _ = EventCreateForm::default();
     }
 
     #[test]

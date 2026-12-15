@@ -6,7 +6,7 @@ use crate::app::{now_millis, AddServerTab, ContextIcon, FriendAction, Hitboxes, 
 use crate::theme::{Color, Theme};
 use crate::widgets::{
     display_text, display_text_keep_emoji, message_date, message_time, mix, pretty_date, qr_layout, role_color,
-    icon_baseline, text_width, truncate_width, with_alpha, wrap_text, lighten,
+    icon_baseline, text_width, truncate_width, with_alpha, wrap_text, lighten, TextInput,
 };
 use glam::{Vec2, Vec4};
 use wcord_core::discord::model::{GifResult, Message, MessageComponent, MessageComponentRow, Reaction, Snowflake, SnapshotMessage, UnfurledMedia};
@@ -1852,6 +1852,89 @@ impl WcordApp {
     /// Emoji grid for reactions or composer inserts.
     /// Soundboard picker anchored at the stage sound button.
     /// Forward-message destination picker modal.
+    /// Create-event form inside the events panel: type toggle,
+    /// text fields, channel list (voice mode), create button.
+    fn draw_event_create_form(&mut self, paint: &mut Paint, panel: Rect, guild_id: Snowflake) {
+        let Some(form) = self.event_create.clone() else { return };
+        let mouse = self.mouse;
+        let mut y = panel.y + 48.0;
+        // Type toggle: voice-channel event vs external event.
+        let voice_btn = Rect::new(panel.x + 16.0, y, 150.0, 30.0);
+        paint.rounded(voice_btn, 6.0, if form.external { self.theme.background_selected } else { with_alpha(self.theme.accent, 0.85) });
+        paint.centered_text(voice_btn.x + voice_btn.w / 2.0, voice_btn.y + 20.0, "Voice channel", 12.0, [1.0; 4], false);
+        self.hit.event_form_voice = voice_btn;
+        let ext_btn = Rect::new(voice_btn.right() + 8.0, y, 150.0, 30.0);
+        paint.rounded(ext_btn, 6.0, if form.external { with_alpha(self.theme.accent, 0.85) } else { self.theme.background_selected });
+        paint.centered_text(ext_btn.x + ext_btn.w / 2.0, ext_btn.y + 20.0, "External", 12.0, [1.0; 4], false);
+        self.hit.event_form_external = ext_btn;
+        let _ = mouse;
+        y += 42.0;
+
+        let field = |paint: &mut Paint, y: &mut f32, label: &str, input: &TextInput, focus: u8, form_focus: u8, placeholder: &str, hits: &mut Vec<(u8, Rect)>| {
+            paint.text_top(panel.x + 16.0, *y, label, 11.0, self.theme.text_muted, false);
+            *y += 16.0;
+            let rect = Rect::new(panel.x + 16.0, *y, panel.w - 32.0, 32.0);
+            let focused = focus == form_focus;
+            paint.rounded(rect, 6.0, self.theme.background_input);
+            paint.bordered(rect, 6.0, [0.0; 4], 1.0, if focused { self.theme.accent } else { with_alpha(self.theme.border, 0.8) });
+            let shown = display_text(&input.text);
+            if shown.is_empty() {
+                paint.text_top(rect.x + 10.0, rect.y + 9.0, placeholder, 12.0, self.theme.text_muted, false);
+            } else {
+                paint.text_clipped(rect.x + 10.0, rect.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, rect.w - 20.0);
+                if focused {
+                    let before: String = shown.chars().take(input.cursor).collect();
+                    let cx = rect.x + 10.0 + text_width(&before, 12.0, false);
+                    paint.rounded(Rect::new(cx, rect.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+                }
+            }
+            hits.push((focus, rect));
+            *y += 44.0;
+        };
+        field(paint, &mut y, "Name", &form.name, 0, form.focus, "Launch party", &mut self.hit.event_form_fields);
+        field(paint, &mut y, "Start (2026-12-20T18:00)", &form.start, 1, form.focus, "2026-12-20T18:00", &mut self.hit.event_form_fields);
+        if form.external {
+            field(paint, &mut y, "End (2026-12-20T19:00)", &form.end, 2, form.focus, "2026-12-20T19:00", &mut self.hit.event_form_fields);
+            field(paint, &mut y, "Location", &form.location, 3, form.focus, "https://example.com/stream", &mut self.hit.event_form_fields);
+        }
+        field(paint, &mut y, "Description (optional)", &form.description, 4, form.focus, "What is this event about?", &mut self.hit.event_form_fields);
+
+        if !form.external {
+            paint.text_top(panel.x + 16.0, y, "Channel", 11.0, self.theme.text_muted, false);
+            y += 18.0;
+            let channels: Vec<(Snowflake, String)> = self
+                .state
+                .guild_channels(guild_id)
+                .into_iter()
+                .filter_map(|cid| {
+                    self.state
+                        .channel(cid)
+                        .filter(|c| !c.is_thread() && c.kind != 4)
+                        .map(|c| (cid, c.display_name(self.state.me.as_ref())))
+                })
+                .collect();
+            for (channel_id, label) in &channels {
+                if y + 28.0 > panel.bottom() - 56.0 {
+                    break;
+                }
+                let row = Rect::new(panel.x + 16.0, y, panel.w - 32.0, 26.0);
+                if hovered(self.mouse, row) {
+                    paint.rounded(row, 5.0, self.theme.background_hover);
+                }
+                if form.channel_id == Some(*channel_id) {
+                    paint.bordered(row, 5.0, [0.0; 4], 1.5, self.theme.accent);
+                }
+                paint.text_clipped(row.x + 10.0, row.y + 6.0, label, 12.0, self.theme.text_normal, false, row.w - 20.0);
+                self.hit.event_form_channels.push((*channel_id, row));
+                y += 30.0;
+            }
+        }
+        let create = Rect::new(panel.right() - 140.0, panel.bottom() - 44.0, 124.0, 32.0);
+        paint.rounded(create, 6.0, self.theme.accent);
+        paint.centered_text(create.x + create.w / 2.0, create.y + 21.0, "Create event", 12.0, [1.0; 4], true);
+        self.hit.event_form_create = create;
+    }
+
     /// Scheduled-events panel for the active guild: upcoming events
     /// sorted by start time; clicking a row jumps to its channel.
     fn draw_events_panel(&mut self, paint: &mut Paint, screen: Rect) {
@@ -1886,12 +1969,30 @@ impl WcordApp {
 
         paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
         let w = 540.0f32.min(screen.w - 32.0);
-        let h = 440.0f32.min(screen.h - 32.0);
+        let form_open = self.event_create.is_some();
+        let h = (if form_open { 560.0f32 } else { 440.0f32 }).min(screen.h - 32.0);
         let panel = Rect::new((screen.w - w) / 2.0, ((screen.h - h) / 2.0).max(16.0), w, h);
         paint.rounded(panel, 10.0, self.theme.background_secondary);
         paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
         self.hit.events_panel = panel;
-        paint.text_top(panel.x + 16.0, panel.y + 14.0, "Scheduled events", 16.0, self.theme.text_bright, true);
+        paint.text_top(
+            panel.x + 16.0,
+            panel.y + 14.0,
+            if form_open { "Create event" } else { "Scheduled events" },
+            16.0,
+            self.theme.text_bright,
+            true,
+        );
+        if form_open {
+            self.draw_event_create_form(paint, panel, guild_id);
+            return;
+        }
+        if self.can_create_events(guild_id) {
+            let create = Rect::new(panel.right() - 140.0, panel.y + 10.0, 124.0, 28.0);
+            paint.rounded(create, 6.0, self.theme.accent);
+            paint.centered_text(create.x + create.w / 2.0, create.y + 19.0, "Create event", 11.0, [1.0; 4], true);
+            self.hit.event_create_btn = create;
+        }
         let mut y = panel.y + 48.0;
         if rows.is_empty() {
             let note = if self.events_loading { "Loading events..." } else { "No upcoming events." };

@@ -329,6 +329,50 @@ pub struct ViewerImage {
     pub view_h: f32,
 }
 
+/// Scheduled-event creation form state.
+#[derive(Debug, Clone, Default)]
+pub struct EventCreateForm {
+    pub name: TextInput,
+    pub description: TextInput,
+    pub start: TextInput,
+    pub end: TextInput,
+    pub location: TextInput,
+    /// Voice/stage/text channel the event is attached to (voice mode).
+    pub channel_id: Option<Snowflake>,
+    /// False = voice-channel event (entity 2), true = external (entity 3).
+    pub external: bool,
+    /// Focused text field: 0 name, 1 start, 2 end, 3 location, 4 description.
+    pub focus: u8,
+}
+
+/// Normalize a user-entered event time to ISO-8601 UTC:
+/// `YYYY-MM-DDTHH:MM` gains `:00Z`, `...THH:MM:SS` gains `Z`;
+/// already-suffixed values pass through. None when malformed.
+pub fn normalize_event_time(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let digit = |i: usize| bytes.get(i).map(|b| b.is_ascii_digit()).unwrap_or(false);
+    let shape_ok = s.len() >= 16
+        && digit(0) && digit(1) && digit(2) && digit(3)
+        && bytes.get(4) == Some(&b'-')
+        && digit(5) && digit(6)
+        && bytes.get(7) == Some(&b'-')
+        && digit(8) && digit(9)
+        && bytes.get(10) == Some(&b'T')
+        && digit(11) && digit(12)
+        && bytes.get(13) == Some(&b':')
+        && digit(14) && digit(15);
+    if !shape_ok {
+        return None;
+    }
+    match s.len() {
+        16 => Some(format!("{s}:00Z")),
+        19 if s.as_bytes()[16] == b':' && digit(17) && digit(18) => Some(format!("{s}Z")),
+        _ if s.ends_with('Z') || s.contains('+') => Some(s.to_string()),
+        _ => None,
+    }
+}
+
 /// One bot modal dialog awaiting input.
 #[derive(Debug, Clone)]
 pub struct ModalForm {
@@ -578,6 +622,7 @@ pub enum Pending {
     EventInterest { guild_id: Snowflake, event_id: Snowflake, prev: bool },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake, index: usize, ban: wcord_core::discord::model::GuildBan },
     BansFetch { append: bool },
+    CreateEvent,
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -847,6 +892,12 @@ pub struct Hitboxes {
     pub events_button: Rect,
     pub events_panel: Rect,
     pub event_rows: Vec<(Snowflake, Option<Snowflake>, Rect)>,
+    pub event_create_btn: Rect,
+    pub event_form_fields: Vec<(u8, Rect)>,
+    pub event_form_channels: Vec<(Snowflake, Rect)>,
+    pub event_form_voice: Rect,
+    pub event_form_external: Rect,
+    pub event_form_create: Rect,
     pub event_subscribe: Vec<(Snowflake, Rect)>,
     pub threads_panel: Rect,
     pub threads_close: Rect,
@@ -1265,6 +1316,8 @@ pub struct WcordApp {
     pub pinned_channel: Option<Snowflake>,
     pub pinned: Vec<Message>,
     pub pins_loading: bool,
+    /// Scheduled-event creation form, if open.
+    pub event_create: Option<EventCreateForm>,
     /// Scheduled-events panel for `events_guild`.
     pub events_open: bool,
     pub events_guild: Option<Snowflake>,
@@ -1542,6 +1595,7 @@ impl WcordApp {
             pinned: Vec::new(),
             pins_loading: false,
             events_open: false,
+            event_create: None,
             events_guild: None,
             events_loading: false,
             pins_scroll: 0.0,
@@ -2840,6 +2894,17 @@ impl WcordApp {
                 if self.events_guild == Some(guild_id) {
                     self.events_loading = false;
                 }
+                self.dirty = true;
+            }
+            RestOutcome::ScheduledEventCreated(event) => {
+                if let Some(guild_id) = event.guild_id {
+                    let list = self.state.scheduled_events.entry(guild_id).or_default();
+                    if !list.iter().any(|e| e.id == event.id) {
+                        list.push((*event).clone());
+                    }
+                }
+                self.event_create = None;
+                self.toast_text("event created");
                 self.dirty = true;
             }
             RestOutcome::StageInstance(instance) => {
@@ -5009,6 +5074,84 @@ impl WcordApp {
         self.events_open = false;
         self.events_guild = None;
         self.events_loading = false;
+        self.event_create = None;
+    }
+
+    /// Whether our member can create scheduled events (MANAGE_EVENTS
+    /// or ADMINISTRATOR, or the guild owner).
+    pub fn can_create_events(&self, guild_id: Snowflake) -> bool {
+        self.guild_perm_check(guild_id, (1u64 << 33) | (1 << 3))
+    }
+
+    /// Open the create-event form (moderators only; the button is
+    /// hidden otherwise, this is a second guard).
+    pub fn open_event_create(&mut self) {
+        let Some(guild_id) = self.events_guild else { return };
+        if !self.can_create_events(guild_id) {
+            return;
+        }
+        self.event_create = Some(EventCreateForm::default());
+        self.dirty = true;
+    }
+
+    /// Validate and submit the create-event form.
+    pub fn save_event_create(&mut self) {
+        let Some(form) = self.event_create.clone() else { return };
+        let Some(guild_id) = self.events_guild else { return };
+        let name = form.name.text.trim().to_string();
+        if name.is_empty() {
+            self.toast_text("add a name for the event");
+            return;
+        }
+        let Some(start) = normalize_event_time(&form.start.text) else {
+            self.toast_text("start time looks like 2026-12-20T18:00");
+            return;
+        };
+        let (channel_id, entity_type, location, end) = if form.external {
+            let location = form.location.text.trim().to_string();
+            if location.is_empty() {
+                self.toast_text("add a location for the external event");
+                return;
+            }
+            let Some(end) = normalize_event_time(&form.end.text) else {
+                self.toast_text("end time looks like 2026-12-20T19:00");
+                return;
+            };
+            (None, 3u8, Some(location), Some(end))
+        } else {
+            let Some(channel_id) = form.channel_id else {
+                self.toast_text("pick a channel for the event");
+                return;
+            };
+            (Some(channel_id), 2u8, None, None)
+        };
+        let description = form.description.text.trim().to_string();
+        self.event_create = None;
+        self.request(
+            Pending::CreateEvent,
+            RestRequest::CreateScheduledEvent {
+                guild_id,
+                channel_id,
+                name,
+                description: (!description.is_empty()).then_some(description),
+                scheduled_start_time: start,
+                scheduled_end_time: end,
+                entity_type,
+                location,
+            },
+        );
+    }
+
+    /// The create-event form's focused text field, if the form is open.
+    pub fn event_focused_input(&mut self) -> Option<&mut TextInput> {
+        let form = self.event_create.as_mut()?;
+        Some(match form.focus {
+            0 => &mut form.name,
+            1 => &mut form.start,
+            2 => &mut form.end,
+            3 => &mut form.location,
+            _ => &mut form.description,
+        })
     }
 
     /// Toggle our RSVP for an event (optimistic; rolled back on failure).
