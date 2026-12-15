@@ -713,6 +713,12 @@ pub struct VoiceState {
     pub mute: bool,
     #[serde(default)]
     pub deaf: bool,
+    /// Stage channels: true while the user is in the audience (not a speaker).
+    #[serde(default)]
+    pub suppress: bool,
+    /// Stage channels: when the user requested to speak (ISO8601), if requested.
+    #[serde(default)]
+    pub request_to_speak_timestamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

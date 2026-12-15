@@ -854,6 +854,7 @@ pub struct Hitboxes {
     /// Mic / screen-share buttons on the in-call stage (the sidebar
     /// voice panel has its own rects for the same actions).
     pub stage_mute: Rect,
+    pub stage_request_speak: Rect,
     pub stage_screen: Rect,
     pub stage_camera: Rect,
     pub stage_sound: Rect,
@@ -1253,6 +1254,8 @@ pub struct WcordApp {
     pub reply_to: Option<ReplyTarget>,
     /// Whether a reply pings the replied-to author (banner toggle).
     pub reply_mention: bool,
+    /// Stage: our outstanding request-to-speak in the joined channel.
+    pub requesting_speak: bool,
     pub editing: Option<EditTarget>,
 
     pub status_line: String,
@@ -1518,6 +1521,7 @@ impl WcordApp {
             active_token: None,
             reply_to: None,
             reply_mention: true,
+            requesting_speak: false,
             editing: None,
             status_line: String::new(),
             toast: None,
@@ -2202,6 +2206,7 @@ impl WcordApp {
         self.voice_channel = None;
         self.voice_guild = None;
         self.voice_session_id = None;
+        self.requesting_speak = false;
         self.voice_server = None;
         self.voice_started = false;
         self.voice_connected = false;
@@ -8056,7 +8061,7 @@ impl WcordApp {
                 self.voice_session_id = None;
                 self.voice_server = None;
                 self.voice_started = false;
-                self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf);
+                self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf, None);
                 self.status_line = "joining voice...".into();
                 self.dirty = true;
             }
@@ -8073,9 +8078,30 @@ impl WcordApp {
         self.voice_session_id = None;
         self.voice_server = None;
         self.voice_started = false;
-        self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf);
+        self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf, None);
         log::debug!("join_voice: requested channel {channel_id} (guild {guild_id:?})");
         self.status_line = "joining voice...".into();
+        self.dirty = true;
+    }
+
+    /// Toggle our stage request-to-speak in the joined channel.
+    pub fn toggle_request_speak(&mut self) {
+        if !self.voice_connected {
+            return;
+        }
+        self.requesting_speak = !self.requesting_speak;
+        let request = if self.requesting_speak {
+            Some(Some(wcord_core::discord::gateway::iso8601_now()))
+        } else {
+            Some(None)
+        };
+        self.network.voice_state(
+            self.voice_guild,
+            self.voice_channel,
+            self.self_mute,
+            self.self_deaf,
+            request,
+        );
         self.dirty = true;
     }
 
@@ -8085,7 +8111,7 @@ impl WcordApp {
             .map(|id| self.state.channel(id).map(|channel| channel.is_dm()).unwrap_or(false))
             .unwrap_or(false);
         if self.voice_channel.is_some() {
-            self.network.voice_state(self.voice_guild, None, self.self_mute, self.self_deaf);
+            self.network.voice_state(self.voice_guild, None, self.self_mute, self.self_deaf, None);
         }
         if was_call {
             self.call = None;
@@ -8094,6 +8120,7 @@ impl WcordApp {
         self.voice_channel = None;
         self.voice_guild = None;
         self.voice_session_id = None;
+        self.requesting_speak = false;
         self.voice_server = None;
         self.voice_started = false;
         self.voice_connected = false;
@@ -8265,7 +8292,7 @@ impl WcordApp {
 
     fn sync_voice_flags(&mut self) {
         if let Some(channel) = self.voice_channel {
-            self.network.voice_state(self.voice_guild, Some(channel), self.self_mute, self.self_deaf);
+            self.network.voice_state(self.voice_guild, Some(channel), self.self_mute, self.self_deaf, None);
         }
         // Deafened means we send nothing either.
         self.network.voice_set_mute(self.self_mute || self.self_deaf);

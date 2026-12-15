@@ -1773,7 +1773,7 @@ mod tests {
         let (user_id, _session_id) = (user_id.expect("READY"), session_id.expect("READY session"));
         eprintln!("ready: user {user_id}");
 
-        network.voice_state(Some(guild), Some(channel), true, true);
+        network.voice_state(Some(guild), Some(channel), true, true, None);
         let mut voice_session_id = None;
         let mut server = None;
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1817,7 +1817,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         network.voice_disconnect();
-        network.voice_state(Some(guild), None, true, true);
+        network.voice_state(Some(guild), None, true, true, None);
         std::thread::sleep(Duration::from_millis(300));
         assert!(connected, "voice handshake did not complete");
         // Leave the channel before shutting down.
@@ -1853,7 +1853,7 @@ mod tests {
         }
         let user_id = user_id.expect("READY");
 
-        network.voice_state(Some(guild), Some(channel), true, true);
+        network.voice_state(Some(guild), Some(channel), true, true, None);
         let (mut voice_session_id, mut server) = (None, None);
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline && (voice_session_id.is_none() || server.is_none()) {
@@ -1956,7 +1956,7 @@ mod tests {
         network.stream_delete(stream_key.clone());
         network.stream_disconnect();
         network.voice_disconnect();
-        network.voice_state(Some(guild), None, true, true);
+        network.voice_state(Some(guild), None, true, true, None);
         std::thread::sleep(Duration::from_millis(300));
         network.shutdown();
         assert!(stream_connected, "stream media handshake did not complete");
@@ -1992,7 +1992,7 @@ mod tests {
         }
         let user_id = user_id.expect("READY");
 
-        network.voice_state(Some(guild), Some(channel), true, true);
+        network.voice_state(Some(guild), Some(channel), true, true, None);
         let (mut voice_session_id, mut server) = (None, None);
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline && (voice_session_id.is_none() || server.is_none()) {
@@ -2054,7 +2054,7 @@ mod tests {
 
         network.stop_screen_share();
         network.voice_disconnect();
-        network.voice_state(Some(guild), None, true, true);
+        network.voice_state(Some(guild), None, true, true, None);
         std::thread::sleep(Duration::from_millis(300));
         network.shutdown();
         // With a second participant in the channel DAVE keys become ready and

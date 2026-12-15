@@ -5889,9 +5889,18 @@ impl WcordApp {
                         paint.bordered(rect, 8.0, [0.0, 0.0, 0.0, 0.0], 2.0, self.theme.success);
                     }
                     if !uname.is_empty() && w > 70.0 {
-                        let chip = Rect::new(rect.x + 6.0, rect.bottom() - 20.0, (uname.len() as f32 * 6.6 + 12.0).min(rect.w - 12.0), 15.0);
+                        let requested = self
+                            .state
+                            .channel(channel)
+                            .and_then(|c| c.guild_id)
+                            .and_then(|gid| self.state.guilds.get(&gid))
+                            .and_then(|g| g.voice_states.iter().find(|v| v.user_id == *user_id))
+                            .map(|v| v.request_to_speak_timestamp.is_some())
+                            .unwrap_or(false);
+                        let label = if requested { format!("{uname} - requested") } else { uname.clone() };
+                        let chip = Rect::new(rect.x + 6.0, rect.bottom() - 20.0, (label.len() as f32 * 6.6 + 12.0).min(rect.w - 12.0), 15.0);
                         paint.rounded(chip, 4.0, [0.0, 0.0, 0.0, 0.65]);
-                        paint.text_in(chip, uname, 10.0, [1.0; 4], false, chip.w);
+                        paint.text_in(chip, &label, 10.0, [1.0; 4], false, chip.w);
                     }
                 } else {
                     let center = Vec2::new(rect.x + w / 2.0, rect.y + h / 2.0);
@@ -5931,11 +5940,42 @@ impl WcordApp {
         }
 
         // Centered control bar: mic, screen share, then the wide
-        // red hangup button standing apart, like real Discord.
+        // red hangup button standing apart, like real Discord. On
+        // stage channels the audience gets a wide request-to-speak
+        // button at the front of the bar.
         let btn_h = 40.0;
-        let group_w = 48.0 + 8.0 + 48.0 + 8.0 + 48.0 + 8.0 + 48.0 + 14.0 + 68.0;
+        let is_stage = self.state.channel(channel).map(|c| c.kind == wcord_core::discord::model::CHANNEL_STAGE).unwrap_or(false);
+        let my_voice = self.state.me.as_ref().and_then(|me| {
+            let guild_id = self.state.channel(channel).and_then(|c| c.guild_id)?;
+            self.state
+                .guilds
+                .get(&guild_id)
+                .and_then(|g| g.voice_states.iter().find(|v| v.user_id == me.id && v.channel_id == Some(channel)).cloned())
+        });
+        let show_request = is_stage
+            && self.voice_channel == Some(channel)
+            && my_voice.as_ref().map(|v| v.suppress).unwrap_or(false);
+        let group_w = 48.0 + 8.0 + 48.0 + 8.0 + 48.0 + 8.0 + 48.0 + 14.0 + 68.0 + if show_request { 158.0 } else { 0.0 };
         let gx = panel.x + (panel.w - group_w) / 2.0;
-        let mic = Rect::new(gx, controls_y, 48.0, btn_h);
+        let mut cur_x = gx;
+        if show_request {
+            let req = Rect::new(cur_x, controls_y, 150.0, btn_h);
+            paint.rounded(req, 8.0, if self.requesting_speak { with_alpha(self.theme.accent, 0.85) } else { with_alpha(self.theme.background_hover, 0.55) });
+            if hovered(mouse, req) && !self.requesting_speak {
+                paint.rounded(req, 8.0, self.theme.background_hover);
+            }
+            paint.centered_text(
+                req.x + req.w / 2.0,
+                req.y + 26.0,
+                if self.requesting_speak { "Cancel request" } else { "Request to speak" },
+                12.0,
+                [1.0; 4],
+                true,
+            );
+            self.hit.stage_request_speak = req;
+            cur_x += 158.0;
+        }
+        let mic = Rect::new(cur_x, controls_y, 48.0, btn_h);
         let camera = Rect::new(mic.right() + 8.0, controls_y, 48.0, btn_h);
         let share = Rect::new(camera.right() + 8.0, controls_y, 48.0, btn_h);
         let sound = Rect::new(share.right() + 8.0, controls_y, 48.0, btn_h);

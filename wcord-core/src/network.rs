@@ -258,13 +258,16 @@ impl Network {
         });
     }
 
-    /// Join/leave a voice channel (gateway op 4).
-    pub fn voice_state(&self, guild_id: Option<u64>, channel_id: Option<u64>, self_mute: bool, self_deaf: bool) {
+    /// Join/leave a voice channel (gateway op 4). `request_to_speak`:
+    /// None leaves the stage request untouched, Some(None) cancels it,
+    /// Some(Some(iso)) requests to speak (stage channels).
+    pub fn voice_state(&self, guild_id: Option<u64>, channel_id: Option<u64>, self_mute: bool, self_deaf: bool, request_to_speak: Option<Option<String>>) {
         let _ = self.gateway_tx.send(crate::discord::gateway::GatewayCommand::VoiceState {
             guild_id,
             channel_id,
             self_mute,
             self_deaf,
+            request_to_speak,
         });
     }
 

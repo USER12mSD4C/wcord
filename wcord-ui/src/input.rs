@@ -2392,6 +2392,10 @@ impl WcordApp {
             self.toggle_mute();
             return;
         }
+        if self.hit.stage_request_speak.w > 0.0 && self.hit.stage_request_speak.contains(position) {
+            self.toggle_request_speak();
+            return;
+        }
         if self.hit.stage_camera.w > 0.0 && self.hit.stage_camera.contains(position) {
             self.toggle_camera();
             return;
@@ -6672,6 +6676,66 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::ResolveInvite)),
             "invite resolve request queued instead of launching a browser"
         );
+    }
+
+    #[test]
+    fn stage_audience_can_request_to_speak() {
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, VoiceState};
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "77", "name": "Stage Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "77", "position": 0},
+                {"id": "25", "type": 13, "name": "Town Hall", "guild_id": "77", "position": 1}
+            ],
+            "members": [{"user": {"id": "1", "username": "me"}, "roles": []}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "1", "username": "me"}),
+        ).unwrap());
+        app.active_guild = Some(77);
+        app.select_channel(25);
+        app.voice_channel = Some(25);
+        app.voice_guild = Some(77);
+        app.voice_connected = true;
+
+        // As a speaker (not suppressed) there is no request button.
+        let speaker: VoiceState = serde_json::from_value(serde_json::json!({
+            "guild_id": "77", "channel_id": "25", "user_id": "1", "suppress": false
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::VoiceState(Box::new(speaker)));
+        app.draw(&mut canvas);
+        assert_eq!(app.hit.stage_request_speak.w, 0.0, "speakers get no request button");
+
+        // As audience (suppressed), the button appears and toggles.
+        let audience: VoiceState = serde_json::from_value(serde_json::json!({
+            "guild_id": "77", "channel_id": "25", "user_id": "1", "suppress": true
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::VoiceState(Box::new(audience)));
+        canvas.texts.clear();
+        app.draw(&mut canvas);
+        let text: String = canvas
+            .texts
+            .iter()
+            .flat_map(|c| c.spans.iter().map(|s| s.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Request to speak"), "{text}");
+        let btn = app.hit.stage_request_speak;
+        assert!(btn.w > 0.0, "request button drawn for audience");
+        assert!(!app.requesting_speak);
+        app.on_click(glam::Vec2::new(btn.x + btn.w / 2.0, btn.y + btn.h / 2.0));
+        assert!(app.requesting_speak, "click requests to speak");
+        app.on_click(glam::Vec2::new(btn.x + btn.w / 2.0, btn.y + btn.h / 2.0));
+        assert!(!app.requesting_speak, "second click cancels the request");
     }
 
     #[test]

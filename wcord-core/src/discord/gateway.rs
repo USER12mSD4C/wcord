@@ -70,7 +70,7 @@ pub enum GatewayCommand {
     /// Change presence including a custom status text (activity type 4).
     PresenceCustom { status: String, custom_status: String },
     /// Join (or leave, with channel_id None) a voice channel.
-    VoiceState { guild_id: Option<Snowflake>, channel_id: Option<Snowflake>, self_mute: bool, self_deaf: bool },
+    VoiceState { guild_id: Option<Snowflake>, channel_id: Option<Snowflake>, self_mute: bool, self_deaf: bool, request_to_speak: Option<Option<String>> },
     /// Start a Go Live stream in a voice channel (op 18).
     StreamCreate { guild_id: Option<Snowflake>, channel_id: Snowflake },
     /// Stop a Go Live stream (op 19).
@@ -195,6 +195,38 @@ enum RunOutcome {
 }
 
 type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
+
+/// Current UTC time as an ISO-8601 string (stage speak requests).
+pub fn iso8601_now() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    iso8601_from_ms(ms)
+}
+
+fn iso8601_from_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let rem = ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (y, mo, d) = civil_from_days(days);
+    format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}.{rem:03}Z", tod / 3600, (tod % 3600) / 60, tod % 60)
+}
+
+/// Days since 1970-01-01 → (year, month, day), proleptic Gregorian.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
 
 /// Runs the gateway thread until the command channel is closed.
 pub fn run_gateway(
@@ -484,13 +516,16 @@ fn send_command_payload(socket: &mut Socket, cmd: &GatewayCommand) {
         GatewayCommand::StreamWatch { stream_key } => {
             let _ = send_json(socket, &json!({ "op": 20, "d": { "stream_key": stream_key } }));
         }
-        GatewayCommand::VoiceState { guild_id, channel_id, self_mute, self_deaf } => {
-            let d = json!({
+        GatewayCommand::VoiceState { guild_id, channel_id, self_mute, self_deaf, request_to_speak } => {
+            let mut d = json!({
                 "guild_id": guild_id.map(|id| id.to_string()),
                 "channel_id": channel_id.map(|id| id.to_string()),
                 "self_mute": self_mute,
                 "self_deaf": self_deaf,
             });
+            if let Some(timestamp) = request_to_speak {
+                d["request_to_speak_timestamp"] = json!(timestamp);
+            }
             let _ = send_json(socket, &json!({ "op": 4, "d": d }));
         }
         _ => {}
@@ -1095,6 +1130,14 @@ mod tests {
 
         let payload = identify_payload(&session, Some(1 | 512));
         assert_eq!(payload["d"]["intents"], 513);
+    }
+
+    #[test]
+    fn iso8601_formats_epoch_and_leap_day() {
+        assert_eq!(iso8601_from_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso8601_from_ms(1_700_000_000_000), "2023-11-14T22:13:20.000Z");
+        assert_eq!(iso8601_from_ms(1_709_208_000_000), "2024-02-29T12:00:00.000Z");
+        assert_eq!(iso8601_from_ms(1_709_208_000_123), "2024-02-29T12:00:00.123Z");
     }
 
     #[test]
