@@ -78,6 +78,7 @@ pub enum SettingsEntry {
     RefreshDevices,
     Logout,
     ToggleEmailReveal,
+    ToggleStreamerMode,
     EditUsername,
     EditEmail,
     EditPhone,
@@ -2168,7 +2169,7 @@ impl WcordApp {
     /// Play a one-shot UI sound (queued behind any voice-message
     /// playback already running; never interrupts it).
     pub fn play_sound(&self, event: &str) {
-        if self.sounds_gated() {
+        if self.config.streamer_mode || self.sounds_gated() {
             return;
         }
         if let Some(path) = self.sound_path_for(event) {
@@ -3937,7 +3938,7 @@ impl WcordApp {
     /// currently open. Throttled so a burst of messages does not spawn a
     /// process per message.
     fn maybe_notify(&mut self, message: &Message) {
-        if !self.config.notifications {
+        if self.config.streamer_mode || !self.config.notifications {
             return;
         }
         if self.state.me.as_ref().map(|me| me.id == message.author.id).unwrap_or(false) {

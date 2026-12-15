@@ -95,6 +95,10 @@ pub struct Config {
     /// Voice input mode: "open", "ptt", or "activity".
     #[serde(default = "default_voice_mode")]
     pub voice_mode: String,
+    /// Streamer mode: no desktop notifications or UI sounds, and the
+    /// account email stays hidden.
+    #[serde(default)]
+    pub streamer_mode: bool,
     /// Remembered per-user voice playback volumes (user id, 0..=2).
     #[serde(default)]
     pub user_volumes: Vec<(u64, f32)>,
@@ -213,6 +217,7 @@ impl Default for Config {
             muted_channels: Vec::new(),
             muted_guilds: Vec::new(),
             user_volumes: Vec::new(),
+            streamer_mode: false,
             media_volume: 1.0,
             sounds_enabled: true,
             sound_overrides: std::collections::HashMap::new(),

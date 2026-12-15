@@ -9534,7 +9534,7 @@ impl WcordApp {
                     self.settings_kv_row(paint, content, &mut y, &mut max_y, &mut row_index,
                         "Username", &me.username, Some(("Edit", SettingsEntry::EditUsername)));
                     let (email_shown, has_email) = match &me.email {
-                        Some(email) if self.email_revealed => (email.clone(), true),
+                        Some(email) if self.email_revealed && !self.config.streamer_mode => (email.clone(), true),
                         Some(email) => {
                             let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
                             (if domain.is_empty() { "********".into() } else { format!("********@{domain}") }, true)
@@ -9559,6 +9559,9 @@ impl WcordApp {
                         .unwrap_or_else(|| "You haven't added a phone number yet.".into());
                     self.settings_kv_row(paint, content, &mut y, &mut max_y, &mut row_index,
                         "Phone Number", &phone_shown, Some(("Add", SettingsEntry::EditPhone)));
+                    self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::ToggleStreamerMode, "Streamer Mode", if self.config.streamer_mode { "On" } else { "Off" }, false);
+                    paint.text_top(content.x + 4.0, y, "Hides your email and silences notifications and UI sounds.", 11.0, self.theme.text_muted, false);
+                    y += 20.0;
 
                     y += 6.0;
                     paint.rect(Rect::new(content.x, y, content.w, 1.0), with_alpha(self.theme.border, 0.8));

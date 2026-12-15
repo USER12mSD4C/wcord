@@ -3062,7 +3062,17 @@ impl WcordApp {
                 self.logout();
             }
             SettingsEntry::ToggleEmailReveal => {
-                self.email_revealed = !self.email_revealed;
+                if !self.config.streamer_mode {
+                    self.email_revealed = !self.email_revealed;
+                }
+            }
+            SettingsEntry::ToggleStreamerMode => {
+                self.config.streamer_mode = !self.config.streamer_mode;
+                if self.config.streamer_mode {
+                    self.email_revealed = false;
+                }
+                self.save_config();
+                self.dirty = true;
             }
             // Discord requires the current password for these changes, and a
             // QR/password login does not retain it — say so instead of faking it.
@@ -8721,6 +8731,28 @@ mod tests {
         app.handle_voice(VoiceEvent::Connected { ssrc: 1 });
         assert!(app.voice_connected);
         let _ = Config::default();
+    }
+
+    #[test]
+    fn streamer_mode_gates_email_and_sounds() {
+        use crate::app::SettingsEntry;
+
+        let mut app = chat_app();
+        assert!(!app.config.streamer_mode);
+
+        app.email_revealed = true;
+        app.activate_settings(SettingsEntry::ToggleStreamerMode);
+        assert!(app.config.streamer_mode);
+        assert!(!app.email_revealed, "enabling streamer mode hides the email");
+
+        // Reveal is refused while streamer mode is on.
+        app.activate_settings(SettingsEntry::ToggleEmailReveal);
+        assert!(!app.email_revealed);
+
+        app.activate_settings(SettingsEntry::ToggleStreamerMode);
+        assert!(!app.config.streamer_mode);
+        app.activate_settings(SettingsEntry::ToggleEmailReveal);
+        assert!(app.email_revealed, "reveal works again with streamer mode off");
     }
 
     #[test]
