@@ -71,6 +71,7 @@ pub enum SettingsEntry {
     CycleOutput,
     CycleInput,
     CycleCamera,
+    CycleCameraResolution,
     RefreshDevices,
     Logout,
     ToggleEmailReveal,
@@ -8666,7 +8667,7 @@ impl WcordApp {
                 Some(device) => {
                     self.camera_on = true;
                     self.screen_sharing = false;
-                    self.network.start_camera(device, 30);
+                    self.network.start_camera(device, 30, self.config.camera_height);
                     self.status_line = "camera starting...".into();
                 }
                 None => {

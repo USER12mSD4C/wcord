@@ -73,7 +73,7 @@ pub enum VoiceCommand {
     /// Start sharing through the desktop portal's screen picker (PipeWire).
     StartScreenSharePortal { fps: u32 },
     /// Publish a V4L2 camera as the video track (replaces any share).
-    StartCamera { device: String, fps: u32 },
+    StartCamera { device: String, fps: u32, height: u32 },
     /// Stop sharing the screen (or the camera: one publish slot).
     StopScreenShare,
     /// Mute or unmute the microphone.
@@ -354,12 +354,14 @@ fn voice_session(
                         portal_fps = fps;
                     }
                 }
-                Ok(VoiceCommand::StartCamera { device, fps }) => {
+                Ok(VoiceCommand::StartCamera { device, fps, height }) => {
+                    let height = height.clamp(144, 2160);
+                    let width = ((height * 16 / 9) & !1).max(160);
                     // One publish slot: a camera replaces a screen share.
                     screen_share = None;
                     if udp.is_some() && server_addr.is_some() && secret_key.is_some() {
-                        match H264Encoder::spawn(&v4l2_input(&device, (1280, 720), fps), fps) {
-                            Ok(encoder) => pending_encoder = Some((encoder, 1280, 720, fps, "video")),
+                        match H264Encoder::spawn(&v4l2_input(&device, (width, height), fps), fps) {
+                            Ok(encoder) => pending_encoder = Some((encoder, width, height, fps, "video")),
                             Err(error) => {
                                 debug!("voice: camera: {error}");
                                 emit(VoiceEvent::ShareError(format!("camera: {error}")));

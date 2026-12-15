@@ -333,8 +333,8 @@ impl Network {
     }
 
     /// Publish a V4L2 camera as the video track (replaces any share).
-    pub fn start_camera(&self, device: String, fps: u32) {
-        let _ = self.voice_tx.send(VoiceCommand::StartCamera { device, fps });
+    pub fn start_camera(&self, device: String, fps: u32, height: u32) {
+        let _ = self.voice_tx.send(VoiceCommand::StartCamera { device, fps, height });
     }
 
     /// Watch a Go Live stream (gateway op 20).

@@ -2840,6 +2840,15 @@ impl WcordApp {
                     wcord_core::devices::next_device(&self.cameras, self.config.camera.as_deref());
                 self.save_config();
             }
+            SettingsEntry::CycleCameraResolution => {
+                self.config.camera_height = match self.config.camera_height {
+                    480 => 720,
+                    720 => 1080,
+                    _ => 480,
+                };
+                self.save_config();
+                self.dirty = true;
+            }
             SettingsEntry::RefreshDevices => self.refresh_devices(),
             SettingsEntry::Logout => {
                 self.logout();
@@ -7189,6 +7198,20 @@ mod tests {
         assert!(app.ringtone_active, "ringing starts ringtone state");
         app.decline_call();
         assert!(!app.ringtone_active, "declining stops the ringtone");
+    }
+
+    #[test]
+    fn camera_resolution_cycles_and_persists() {
+        use crate::app::SettingsEntry;
+
+        let mut app = chat_app();
+        assert_eq!(app.config.camera_height, 720);
+        app.activate_settings(SettingsEntry::CycleCameraResolution);
+        assert_eq!(app.config.camera_height, 1080);
+        app.activate_settings(SettingsEntry::CycleCameraResolution);
+        assert_eq!(app.config.camera_height, 480);
+        app.activate_settings(SettingsEntry::CycleCameraResolution);
+        assert_eq!(app.config.camera_height, 720);
     }
 
     #[test]

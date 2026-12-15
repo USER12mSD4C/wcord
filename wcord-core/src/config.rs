@@ -89,6 +89,9 @@ pub struct Config {
     /// Screen-share frame rate (30 or 60).
     #[serde(default = "default_share_fps")]
     pub share_fps: u32,
+    /// Camera capture height in pixels (480, 720, or 1080).
+    #[serde(default = "default_camera_height")]
+    pub camera_height: u32,
     /// Locally muted channels (no notifications or mention badges).
     pub muted_channels: Vec<u64>,
     /// Locally muted guilds (every channel inside them).
@@ -187,6 +190,7 @@ impl Default for Config {
             notifications: true,
             ui_scale: 1.15,
             share_fps: 30,
+            camera_height: 720,
             muted_channels: Vec::new(),
             muted_guilds: Vec::new(),
             media_volume: 1.0,
@@ -218,6 +222,10 @@ impl Default for Config {
 
 fn default_share_fps() -> u32 {
     30
+}
+
+fn default_camera_height() -> u32 {
+    720
 }
 
 fn default_media_volume() -> f32 {
@@ -379,6 +387,9 @@ mod tests {
     fn share_fps_defaults_to_30_for_old_configs() {
         let parsed: Config = serde_json::from_str(r#"{"theme":"x"}"#).unwrap();
         assert_eq!(parsed.share_fps, 30);
+        assert_eq!(parsed.camera_height, 720, "camera height defaults for old configs");
+        assert![parsed.sounds_enabled];
+        assert!(parsed.sound_overrides.is_empty());
         assert_eq!(Config::default().share_fps, 30);
         let custom: Config = serde_json::from_str(r#"{"share_fps":60}"#).unwrap();
         assert_eq!(custom.share_fps, 60);
