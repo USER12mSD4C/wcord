@@ -51,6 +51,7 @@ pub enum RestRequest {
     SendMessageWithFiles { channel_id: Snowflake, content: String, nonce: String, reply_to: Option<Snowflake>, reply_mention: bool, files: Vec<std::path::PathBuf> },
     EditMessage { channel_id: Snowflake, message_id: Snowflake, content: String },
     DeleteMessage { channel_id: Snowflake, message_id: Snowflake },
+    MoveVoiceMember { guild_id: Snowflake, user_id: Snowflake, channel_id: Option<Snowflake> },
     AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
     SendTyping { channel_id: Snowflake },
     CreateDm { recipient_id: Snowflake },
@@ -272,7 +273,7 @@ impl RestRequest {
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::AddGroupRecipient { .. } => "PUT",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
-            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } => "PATCH",
+            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
             RestRequest::JoinThread { .. } | RestRequest::AddMemberRole { .. } => "PUT",
             RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } => "DELETE",
@@ -391,7 +392,7 @@ impl RestRequest {
             RestRequest::AddMemberRole { guild_id, user_id, role_id } | RestRequest::RemoveMemberRole { guild_id, user_id, role_id } => {
                 format!("{api_base}/guilds/{guild_id}/members/{user_id}/roles/{role_id}")
             }
-            RestRequest::KickMember { guild_id, user_id } | RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } => {
+            RestRequest::KickMember { guild_id, user_id } | RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } | RestRequest::MoveVoiceMember { guild_id, user_id, .. } => {
                 format!("{api_base}/guilds/{guild_id}/members/{user_id}")
             }
             RestRequest::BanMember { guild_id, user_id } => {
@@ -525,7 +526,7 @@ impl RestRequest {
                 format!("{} /guilds/{guild_id}/members/{user_id}/roles/{role_id}", self.method())
             }
             RestRequest::KickMember { guild_id, user_id } => format!("DELETE /guilds/{guild_id}/members/{user_id}"),
-            RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } => {
+            RestRequest::TimeoutMember { guild_id, user_id, .. } | RestRequest::EditMemberNick { guild_id, user_id, .. } | RestRequest::MoveVoiceMember { guild_id, user_id, .. } => {
                 format!("PATCH /guilds/{guild_id}/members/{user_id}")
             }
             RestRequest::BanMember { guild_id, user_id } => format!("PUT /guilds/{guild_id}/bans/{user_id}"),
@@ -648,6 +649,11 @@ impl RestRequest {
             }
             RestRequest::EditMemberNick { nick, .. } => {
                 RequestBody::Json(json!({ "nick": nick }))
+            }
+            RestRequest::MoveVoiceMember { channel_id, .. } => {
+                RequestBody::Json(json!({
+                    "channel_id": channel_id.map(|id| id.to_string()),
+                }))
             }
             RestRequest::CreateRole { name, color, permissions, hoist, mentionable, .. } => {
                 RequestBody::Json(json!({
@@ -1368,6 +1374,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
         RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
         RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
+        RestRequest::MoveVoiceMember { .. } => RestOutcome::Done,
         RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
             .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
@@ -2289,6 +2296,19 @@ mod tests {
         }
         let around = RestRequest::FetchMessagesAround { channel_id: 11, around: 99 };
         assert_eq!(around.path("https://x/api"), "https://x/api/channels/11/messages?around=99&limit=50");
+
+        let move_member = RestRequest::MoveVoiceMember { guild_id: 10, user_id: 42, channel_id: Some(21) };
+        assert_eq!(move_member.method(), "PATCH");
+        assert_eq!(move_member.path("https://x/api"), "https://x/api/guilds/10/members/42");
+        match move_member.body() {
+            RequestBody::Json(body) => assert_eq!(body["channel_id"], "21"),
+            _ => panic!("expected a JSON body"),
+        }
+        let disconnect = RestRequest::MoveVoiceMember { guild_id: 10, user_id: 42, channel_id: None };
+        match disconnect.body() {
+            RequestBody::Json(body) => assert_eq!(body["channel_id"], serde_json::Value::Null),
+            _ => panic!("expected a JSON body"),
+        }
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

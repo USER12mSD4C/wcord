@@ -308,6 +308,51 @@ impl WcordApp {
             }
             return;
         }
+        if self.move_picker.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.move_picker = None,
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(dest) = self.move_chosen_id() {
+                        self.move_member_to(dest);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => self.move_move_selection(1),
+                Key::Named(NamedKey::ArrowUp) => self.move_move_selection(-1),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some((_, _, input)) = &mut self.move_picker { input.backspace(); }
+                    self.move_nav = false;
+                    self.move_selected = 0;
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some((_, _, input)) = &mut self.move_picker { input.delete(); }
+                    self.move_nav = false;
+                    self.move_selected = 0;
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some((_, _, input)) = &mut self.move_picker { input.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some((_, _, input)) = &mut self.move_picker { input.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some((_, _, input)) = &mut self.move_picker { input.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some((_, _, input)) = &mut self.move_picker { input.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some((_, _, input)) = &mut self.move_picker { input.insert(text); }
+                            self.move_nav = false;
+                            self.move_selected = 0;
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if self.group_add.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.group_add = None,
@@ -1354,6 +1399,10 @@ impl WcordApp {
             self.status_custom_input.insert(text);
             return;
         }
+        if let Some((_, _, input)) = &mut self.move_picker {
+            input.insert(text);
+            return;
+        }
         if let Some((_, input)) = &mut self.group_add {
             input.insert(text);
             return;
@@ -1660,6 +1709,16 @@ impl WcordApp {
             }
             self.plan_cache.borrow_mut().retain(|(channel, message, _, _), _| *channel != key.0 || *message != key.1);
             self.dirty = true;
+            return;
+        }
+        // Move-to-channel picker captures clicks while open.
+        if self.move_picker.is_some() {
+            if let Some((dest, _)) = self.hit.move_rows.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                self.move_member_to(dest);
+            } else if !self.hit.move_panel.contains(position) {
+                self.move_picker = None;
+                self.dirty = true;
+            }
             return;
         }
         // Add-people picker captures clicks while open.
@@ -2826,6 +2885,14 @@ impl WcordApp {
             entries.push(ContextEntry::new("Mention", ContextIcon::Mention, ContextAction::Mention(user)));
             if Some(user) != self.state.me.as_ref().map(|me| me.id) {
                 entries.push(ContextEntry::new("User volume", ContextIcon::Volume, ContextAction::UserVolume(user)));
+                let in_voice = self
+                    .active_guild
+                    .and_then(|guild_id| self.state.guilds.get(&guild_id))
+                    .map(|guild| guild.voice_states.iter().any(|v| v.user_id == user))
+                    .unwrap_or(false);
+                if in_voice && self.active_guild.map(|g| self.can_move_members(g)).unwrap_or(false) {
+                    entries.push(ContextEntry::new("Move to channel", ContextIcon::Join, ContextAction::MoveMemberTo(user)));
+                }
             }
             if let Some(guild_id) = self.active_guild {
                 let (can_kick, can_ban, can_timeout) = self.moderation_power(guild_id, user);
@@ -3086,6 +3153,7 @@ impl WcordApp {
             ContextAction::CloseDm(channel) => self.close_dm(channel),
             ContextAction::RenameGroupDm(channel) => self.begin_rename_dm(channel),
             ContextAction::OpenGroupAdd(channel) => self.open_group_add(channel),
+            ContextAction::MoveMemberTo(user) => self.open_move_picker(user),
             ContextAction::ForwardMessage { channel, message } => self.begin_forward(channel, message),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
             ContextAction::ViewPins { channel } => {
@@ -6455,6 +6523,74 @@ mod tests {
             !app.state.channel(30).unwrap().recipients.iter().any(|u| u.id == 42),
             "failed add is rolled back"
         );
+    }
+
+    #[test]
+    fn move_picker_moves_voice_member_and_rolls_back_on_error() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, VoiceState};
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "77", "name": "Voice Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "77", "position": 0},
+                {"id": "20", "type": 2, "name": "Lounge", "guild_id": "77", "position": 1},
+                {"id": "21", "type": 2, "name": "Stage Room", "guild_id": "77", "position": 2}
+            ],
+            "members": [
+                {"user": {"id": "1", "username": "me"}, "roles": ["11"]},
+                {"user": {"id": "42", "username": "kai"}, "roles": []}
+            ],
+            "roles": [
+                {"id": "77", "name": "@everyone", "position": 0, "permissions": "0"},
+                {"id": "11", "name": "mod", "position": 1, "permissions": "16777216"}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "1", "username": "me"}),
+        ).unwrap());
+        app.active_guild = Some(77);
+        assert!(app.can_move_members(77), "MOVE_MEMBERS role grants moving");
+
+        let voice: VoiceState = serde_json::from_value(serde_json::json!({
+            "guild_id": "77", "channel_id": "20", "user_id": "42"
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::VoiceState(Box::new(voice)));
+
+        app.open_move_picker(42);
+        app.draw(&mut canvas);
+        let text: String = canvas
+            .texts
+            .iter()
+            .flat_map(|c| c.spans.iter().map(|s| s.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Move kai to"), "{text}");
+        assert!(text.contains("Stage Room"), "{text}");
+        let dest = app.hit.move_rows.iter().find(|(id, _)| *id == 21).expect("stage room row").1;
+        app.on_click(glam::Vec2::new(dest.x + 8.0, dest.y + 8.0));
+        assert!(app.move_picker.is_none(), "picker closes after choosing");
+        let kai_state = app.state.guilds.get(&77).unwrap().voice_states.iter().find(|v| v.user_id == 42).unwrap();
+        assert_eq!(kai_state.channel_id, Some(21), "moved optimistically");
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::MoveMember { .. }).then_some(*id))
+            .expect("move request pending");
+
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(400), message: "missing access".into(), retry_after: None },
+        );
+        let kai_state = app.state.guilds.get(&77).unwrap().voice_states.iter().find(|v| v.user_id == 42).unwrap();
+        assert_eq!(kai_state.channel_id, Some(20), "failed move rolls back to the previous channel");
     }
 
     #[test]

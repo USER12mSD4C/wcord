@@ -1667,6 +1667,7 @@ impl WcordApp {
         self.draw_folder_rename(&mut paint, screen);
         self.draw_forward_picker(&mut paint, screen);
         self.draw_group_add_picker(&mut paint, screen);
+        self.draw_move_picker(&mut paint, screen);
         self.draw_sticker_picker(&mut paint, screen);
         self.draw_gif_picker(&mut paint, screen);
         self.draw_add_server(&mut paint, screen);
@@ -2209,6 +2210,59 @@ impl WcordApp {
             paint.text_top(row.right() - 110.0, row.y + 10.0, sublabel, 10.0, self.theme.text_muted, false);
             self.hit.group_add_rows.push((*user_id, row));
             ry += 42.0;
+        }
+        paint.clip = old_clip;
+    }
+
+    /// Move-to-channel picker for a voice member.
+    fn draw_move_picker(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some((guild_id, user_id, input)) = self.move_picker.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
+        let w = 420.0f32.min(screen.w - 32.0);
+        let h = 380.0f32.min(screen.h - 120.0).max(220.0);
+        let panel = Rect::new((screen.w - w) / 2.0, ((screen.h - h) / 2.0).max(8.0), w, h);
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.move_panel = panel;
+        let name = self.state.user_name(user_id);
+        paint.text_top(panel.x + 16.0, panel.y + 14.0, &format!("Move {name} to"), 16.0, self.theme.text_bright, true);
+        let field = Rect::new(panel.x + 16.0, panel.y + 48.0, panel.w - 32.0, 32.0);
+        paint.rounded(field, 6.0, self.theme.background_input);
+        paint.bordered(field, 6.0, [0.0; 4], 1.0, self.theme.accent);
+        let shown = display_text(&input.text);
+        if shown.is_empty() {
+            paint.text_top(field.x + 10.0, field.y + 9.0, "Search voice channels", 12.0, self.theme.text_muted, false);
+        } else {
+            paint.text_clipped(field.x + 10.0, field.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+            let before: String = shown.chars().take(input.cursor).collect();
+            let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+            paint.rounded(Rect::new(cx, field.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+        }
+        self.hit.move_input = field;
+        let list = Rect::new(panel.x + 8.0, field.bottom() + 8.0, panel.w - 16.0, panel.bottom() - field.bottom() - 16.0);
+        let old_clip = paint.clip;
+        paint.clip = Some(list);
+        self.hit.move_rows.clear();
+        let candidates = self.move_candidates(guild_id, &input.text);
+        if candidates.is_empty() {
+            paint.text_top(list.x + 8.0, list.y + 10.0, "No voice channels.", 12.0, self.theme.text_muted, false);
+        }
+        let mut ry = list.y;
+        for (index, (channel_id, label, sublabel)) in candidates.iter().enumerate() {
+            if ry + 38.0 > list.bottom() {
+                break;
+            }
+            let row = Rect::new(list.x, ry, list.w, 34.0);
+            if hovered(self.mouse, row) {
+                paint.rounded(row, 6.0, self.theme.background_hover);
+            }
+            if self.move_nav && self.move_selected == index {
+                paint.bordered(row, 6.0, [0.0; 4], 2.0, self.theme.accent);
+            }
+            paint.text_clipped(row.x + 10.0, row.y + 9.0 + 13.0 * ASCENT, label, 13.0, self.theme.text_normal, false, row.w - 130.0);
+            paint.text_top(row.right() - 110.0, row.y + 10.0, sublabel, 10.0, self.theme.text_muted, false);
+            self.hit.move_rows.push((*channel_id, row));
+            ry += 38.0;
         }
         paint.clip = old_clip;
     }
