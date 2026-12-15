@@ -303,6 +303,31 @@ fn friends_view_and_profile_panel_draw() {
         "friend rows offer Remove"
     );
 
+    // A friend's custom status becomes the row subtitle.
+    let presence: wcord_core::discord::model::Presence = serde_json::from_value(serde_json::json!({
+        "user": {"id": "1", "username": "alice"}, "status": "online",
+        "activities": [{"name": "Custom Status", "type": 4, "state": "shipping wcord"}]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::PresenceUpdate { guild_id: None, presence });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("shipping wcord"), "custom status subtitle:\n{text}");
+
+    // Without a custom status, the rich activity shows instead.
+    let presence: wcord_core::discord::model::Presence = serde_json::from_value(serde_json::json!({
+        "user": {"id": "1", "username": "alice"}, "status": "online",
+        "activities": [{"name": "Rocket League", "type": 0, "details": "Ranked Doubles"}]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::PresenceUpdate { guild_id: None, presence });
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Playing Rocket League"), "activity subtitle:\n{text}");
+    assert!(text.contains("Ranked Doubles"), "activity details:\n{text}");
+
     // An incoming request offers Accept and Ignore, and acting on it queues a
     // relationship request.
     app.relationships = vec![serde_json::from_value(serde_json::json!({

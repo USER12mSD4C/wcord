@@ -8567,12 +8567,31 @@ impl WcordApp {
                     paint.circle(Vec2::new(rect.x + 24.0, rect.y + 22.0), 16.0, avatar_color(user.id));
                     paint.centered_text(rect.x + 24.0, rect.y + 16.0, &user.initials(), 12.0, [1.0; 4], false);
                 }
+                paint.circle(Vec2::new(avatar_rect.right() - 1.0, avatar_rect.bottom() - 1.0), 5.0, dot_color(&self.theme, &self.state.status_of(user.id)));
                 paint.text_in(Rect::new(rect.x + 52.0, rect.y + 4.0, rect.w - 70.0, 20.0), user.display_name(), 14.0, self.theme.text_bright, false, rect.w - 70.0);
                 let subtitle = match kind {
                     RELATIONSHIP_INCOMING => "incoming friend request".to_string(),
                     RELATIONSHIP_OUTGOING => "request sent".to_string(),
                     RELATIONSHIP_BLOCKED => "blocked".to_string(),
-                    _ => self.state.status_of(user.id),
+                    _ => {
+                        if let Some(custom) = self.state.custom_status_of(user.id) {
+                            custom
+                        } else if let Some(activity) = self.state.rich_activity_of(user.id) {
+                            let verb = match activity.kind {
+                                1 => "Streaming",
+                                2 => "Listening to",
+                                3 => "Watching",
+                                5 => "Competing in",
+                                _ => "Playing",
+                            };
+                            match activity.details.as_deref() {
+                                Some(details) if !details.is_empty() => format!("{verb} {} — {details}", activity.name),
+                                _ => format!("{verb} {}", activity.name),
+                            }
+                        } else {
+                            self.state.status_of(user.id)
+                        }
+                    }
                 };
                 paint.text_in(Rect::new(rect.x + 52.0, rect.y + 22.0, rect.w - 70.0, 18.0), &subtitle, 11.0, self.theme.text_muted, false, rect.w - 70.0);
                 let actions: &[(&str, FriendAction)] = match kind {
