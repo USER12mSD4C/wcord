@@ -1664,6 +1664,7 @@ impl WcordApp {
         self.draw_modal(&mut paint, screen);
         self.draw_events_panel(&mut paint, screen);
         self.draw_rename_dm(&mut paint, screen);
+        self.draw_stage_topic_prompt(&mut paint, screen);
         self.draw_folder_rename(&mut paint, screen);
         self.draw_forward_picker(&mut paint, screen);
         self.draw_group_add_picker(&mut paint, screen);
@@ -2265,6 +2266,40 @@ impl WcordApp {
             ry += 38.0;
         }
         paint.clip = old_clip;
+    }
+
+    /// Start-stage topic prompt modal.
+    fn draw_stage_topic_prompt(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some((_, input)) = self.stage_topic_prompt.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
+        let w = 380.0f32.min(screen.w - 32.0);
+        let h = 172.0f32;
+        let panel = Rect::new((screen.w - w) / 2.0, ((screen.h - h) / 2.0).max(8.0), w, h);
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.stage_topic_panel = panel;
+        paint.text_top(panel.x + 16.0, panel.y + 14.0, "Start stage", 16.0, self.theme.text_bright, true);
+        let field = Rect::new(panel.x + 16.0, panel.y + 48.0, panel.w - 32.0, 36.0);
+        paint.rounded(field, 6.0, self.theme.background_input);
+        paint.bordered(field, 6.0, [0.0; 4], 1.0, self.theme.accent);
+        let shown = display_text(&input.text);
+        if shown.is_empty() {
+            paint.text_top(field.x + 10.0, field.y + 10.0, "Stage topic", 12.0, self.theme.text_muted, false);
+        } else {
+            paint.text_clipped(field.x + 10.0, field.y + 10.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+            let before: String = shown.chars().take(input.cursor).collect();
+            let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+            paint.rounded(Rect::new(cx, field.y + 9.0, 2.0, 18.0), 1.0, self.theme.accent);
+        }
+        self.hit.stage_topic_input = field;
+        let save = Rect::new(panel.right() - 204.0, panel.bottom() - 48.0, 90.0, 32.0);
+        paint.rounded(save, 6.0, if hovered(self.mouse, save) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+        paint.centered_text(save.x + save.w / 2.0, save.y + 9.0, "Start", 12.0, [1.0; 4], true);
+        self.hit.stage_topic_save = save;
+        let cancel = Rect::new(save.right() + 8.0, save.y, 90.0, 32.0);
+        paint.rounded(cancel, 6.0, if hovered(self.mouse, cancel) { self.theme.background_hover } else { self.theme.background_selected });
+        paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 9.0, "Cancel", 12.0, self.theme.text_normal, false);
+        self.hit.stage_topic_cancel = cancel;
     }
 
     /// Group DM rename modal.
@@ -5785,6 +5820,43 @@ impl WcordApp {
         icon(paint, Rect::new(state_x, panel.y + 11.0, 16.0, 16.0), ICON_CALL, 13.0, self.theme.success);
         let state = if self.voice_connected { "In a call" } else { "Connecting..." };
         paint.text_top(state_x + 20.0, panel.y + 11.0, state, 12.0, self.theme.success, false);
+
+        // Stage channels: topic text by the header state, and for
+        // moderators a Start/End stage button at the top right.
+        let is_stage = self.state.channel(channel).map(|c| c.kind == wcord_core::discord::model::CHANNEL_STAGE).unwrap_or(false);
+        if is_stage {
+            let moderator = self
+                .state
+                .channel(channel)
+                .and_then(|c| c.guild_id)
+                .map(|g| self.can_moderate_stage(g))
+                .unwrap_or(false);
+            let instance = self
+                .stage_instance
+                .as_ref()
+                .filter(|(ch, _, _)| *ch == channel)
+                .cloned();
+            if let Some((_, _, topic)) = &instance {
+                if !topic.is_empty() {
+                    let topic_x = state_x + 20.0 + text_width(state, 12.0, false) + 10.0;
+                    let reserve = if moderator { 110.0 } else { 16.0 };
+                    paint.text_clipped(topic_x, panel.y + 11.0, topic, 12.0, self.theme.text_muted, false, (panel.right() - topic_x - reserve).max(40.0));
+                }
+            }
+            if moderator {
+                if instance.is_some() {
+                    let end = Rect::new(panel.right() - 104.0, panel.y + 8.0, 92.0, 28.0);
+                    paint.rounded(end, 6.0, with_alpha(self.theme.danger, 0.85));
+                    paint.centered_text(end.x + end.w / 2.0, end.y + 19.0, "End stage", 11.0, [1.0; 4], true);
+                    self.hit.stage_end = end;
+                } else {
+                    let start = Rect::new(panel.right() - 104.0, panel.y + 8.0, 92.0, 28.0);
+                    paint.rounded(start, 6.0, self.theme.accent);
+                    paint.centered_text(start.x + start.w / 2.0, start.y + 19.0, "Start stage", 11.0, [1.0; 4], true);
+                    self.hit.stage_start = start;
+                }
+            }
+        }
 
         // Participants: video tiles for people on camera/sharing, big
         // avatar circles for everyone else, centered as a row.

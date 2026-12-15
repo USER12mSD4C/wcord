@@ -60,6 +60,8 @@ pub enum RestRequest {
     FetchStageInstance { channel_id: Snowflake },
     /// Invite an audience member to speak on a stage.
     InviteSpeaker { channel_id: Snowflake, instance_id: Snowflake, user_id: Snowflake },
+    CreateStageInstance { channel_id: Snowflake, topic: String },
+    EndStageInstance { channel_id: Snowflake, instance_id: Snowflake },
     AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
     SendTyping { channel_id: Snowflake },
     CreateDm { recipient_id: Snowflake },
@@ -281,6 +283,8 @@ impl RestRequest {
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
             RestRequest::AddGroupRecipient { .. } | RestRequest::InviteSpeaker { .. } => "PUT",
+            RestRequest::CreateStageInstance { .. } => "POST",
+            RestRequest::EndStageInstance { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
             RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } | RestRequest::SetGuildMemberVoice { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
@@ -452,6 +456,12 @@ impl RestRequest {
             RestRequest::FetchStageInstance { channel_id } => {
                 format!("{api_base}/channels/{channel_id}/stage-instances/active")
             }
+            RestRequest::CreateStageInstance { channel_id, .. } => {
+                format!("{api_base}/channels/{channel_id}/stage-instances")
+            }
+            RestRequest::EndStageInstance { channel_id, instance_id } => {
+                format!("{api_base}/channels/{channel_id}/stage-instances/{instance_id}")
+            }
             RestRequest::InviteSpeaker { channel_id, instance_id, user_id } => {
                 format!("{api_base}/channels/{channel_id}/stage-instances/{instance_id}/speakers/{user_id}")
             }
@@ -506,6 +516,8 @@ impl RestRequest {
             RestRequest::FetchMessagesAround { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
             RestRequest::SetVoiceMemberMute { channel_id, .. } => format!("PATCH /channels/{channel_id}/voice-members"),
             RestRequest::FetchStageInstance { channel_id } => format!("GET /channels/{channel_id}/stage-instances/active"),
+            RestRequest::CreateStageInstance { channel_id, .. } => format!("POST /channels/{channel_id}/stage-instances"),
+            RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
             RestRequest::InviteSpeaker { channel_id, .. } => format!("PUT /channels/{channel_id}/stage-instances/speakers"),
             RestRequest::SearchMessages { guild_id: Some(guild_id), .. } => format!("GET /guilds/{guild_id}/messages/search"),
             RestRequest::SearchMessages { channel_id: Some(channel_id), .. } => format!("GET /channels/{channel_id}/messages/search"),
@@ -680,6 +692,12 @@ impl RestRequest {
                     body.insert("deaf".into(), json!(deaf));
                 }
                 RequestBody::Json(Value::Object(body))
+            }
+            RestRequest::CreateStageInstance { topic, .. } => {
+                RequestBody::Json(json!({
+                    "topic": topic,
+                    "send_notification_to_all": false,
+                }))
             }
             RestRequest::SetVoiceMemberMute { mute, .. } => {
                 RequestBody::Json(json!({ "mute": mute }))
@@ -1409,8 +1427,8 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
         RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
         RestRequest::MoveVoiceMember { .. } | RestRequest::SetGuildMemberVoice { .. } => RestOutcome::Done,
-        RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } => RestOutcome::Done,
-        RestRequest::FetchStageInstance { .. } => serde_json::from_value::<StageInstance>(value)
+        RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } | RestRequest::EndStageInstance { .. } => RestOutcome::Done,
+        RestRequest::FetchStageInstance { .. } | RestRequest::CreateStageInstance { .. } => serde_json::from_value::<StageInstance>(value)
             .map(|instance| RestOutcome::StageInstance(Some(Box::new(instance))))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad stage instance payload: {e}"), retry_after: None }),
         RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
@@ -1609,7 +1627,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -2346,6 +2364,30 @@ mod tests {
         match disconnect.body() {
             RequestBody::Json(body) => assert_eq!(body["channel_id"], serde_json::Value::Null),
             _ => panic!("expected a JSON body"),
+        }
+
+        let create_stage = RestRequest::CreateStageInstance { channel_id: 25, topic: "Launch Q&A".into() };
+        assert_eq!(create_stage.method(), "POST");
+        assert_eq!(create_stage.path("https://x/api"), "https://x/api/channels/25/stage-instances");
+        match create_stage.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["topic"], "Launch Q&A");
+                assert_eq!(body["send_notification_to_all"], false);
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        let end_stage = RestRequest::EndStageInstance { channel_id: 25, instance_id: 900 };
+        assert_eq!(end_stage.method(), "DELETE");
+        assert_eq!(end_stage.path("https://x/api"), "https://x/api/channels/25/stage-instances/900");
+        match outcome_from_json(
+            &create_stage,
+            json!({"id": "900", "channel_id": "25", "topic": "Launch Q&A", "send_notification_to_all": false}),
+        ) {
+            RestOutcome::StageInstance(Some(instance)) => {
+                assert_eq!(instance.id, 900);
+                assert_eq!(instance.topic.as_deref(), Some("Launch Q&A"));
+            }
+            other => panic!("expected stage instance, got {other:?}"),
         }
 
         let stage_mute = RestRequest::SetVoiceMemberMute { channel_id: 25, user_id: 42, mute: true };

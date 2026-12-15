@@ -500,6 +500,39 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
+        if self.stage_topic_prompt.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.stage_topic_prompt = None,
+                Key::Named(NamedKey::Enter) => self.save_stage_topic(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some((_, input)) = &mut self.stage_topic_prompt { input.backspace(); }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some((_, input)) = &mut self.stage_topic_prompt { input.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some((_, input)) = &mut self.stage_topic_prompt { input.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some((_, input)) = &mut self.stage_topic_prompt { input.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some((_, input)) = &mut self.stage_topic_prompt { input.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some((_, input)) = &mut self.stage_topic_prompt { input.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some((_, input)) = &mut self.stage_topic_prompt { input.insert(text); }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if self.rename_dm.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.rename_dm = None,
@@ -1666,6 +1699,16 @@ impl WcordApp {
             }
             return;
         }
+        // Start-stage topic prompt captures clicks while open.
+        if self.stage_topic_prompt.is_some() {
+            if self.hit.stage_topic_save.contains(position) {
+                self.save_stage_topic();
+            } else if self.hit.stage_topic_cancel.contains(position) || !self.hit.stage_topic_panel.contains(position) {
+                self.stage_topic_prompt = None;
+                self.dirty = true;
+            }
+            return;
+        }
         // Group DM rename modal captures clicks while open.
         if self.rename_dm.is_some() {
             if self.hit.rename_save.contains(position) {
@@ -2390,6 +2433,16 @@ impl WcordApp {
             || (self.hit.stage_mute.w > 0.0 && self.hit.stage_mute.contains(position))
         {
             self.toggle_mute();
+            return;
+        }
+        if self.hit.stage_start.w > 0.0 && self.hit.stage_start.contains(position) {
+            if let Some(channel) = self.active_channel {
+                self.begin_stage(channel);
+            }
+            return;
+        }
+        if self.hit.stage_end.w > 0.0 && self.hit.stage_end.contains(position) {
+            self.end_stage();
             return;
         }
         if self.hit.stage_request_speak.w > 0.0 && self.hit.stage_request_speak.contains(position) {
@@ -6939,6 +6992,90 @@ mod tests {
         app.set_server_voice(42, None, Some(true));
         let state = app.voice_state_of(77, 42).unwrap();
         assert!(state.deaf && state.mute, "deafen implies mute: deaf={} mute={}", state.deaf, state.mute);
+    }
+
+    #[test]
+    fn stage_lifecycle_fetch_topic_start_and_end() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, StageInstance};
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "77", "name": "Stage Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "77", "position": 0},
+                {"id": "25", "type": 13, "name": "Town Hall", "guild_id": "77", "position": 1}
+            ],
+            "members": [{"user": {"id": "1", "username": "me"}, "roles": ["11"]}],
+            "roles": [
+                {"id": "77", "name": "@everyone", "position": 0, "permissions": "0"},
+                {"id": "11", "name": "mod", "position": 1, "permissions": "4194304"}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "1", "username": "me"}),
+        ).unwrap());
+        app.active_guild = Some(77);
+
+        // Entering the stage channel fetches its active instance.
+        app.select_channel(25);
+        let fetch_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::StageInstanceFetch { channel_id: 25 }).then_some(*id))
+            .expect("stage instance fetch queued on entering the stage");
+        app.handle_rest(
+            fetch_id,
+            RestOutcome::StageInstance(Some(Box::new(StageInstance {
+                id: 900,
+                channel_id: Some(25),
+                topic: Some("Launch Q&A".into()),
+                ..Default::default()
+            }))),
+        );
+        assert_eq!(app.stage_instance, Some((25, 900, "Launch Q&A".to_string())));
+        app.voice_channel = Some(25);
+        app.voice_guild = Some(77);
+        app.voice_connected = true;
+
+        app.draw(&mut canvas);
+        let text: String = canvas
+            .texts
+            .iter()
+            .flat_map(|c| c.spans.iter().map(|s| s.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Launch Q&A"), "topic shown:\n{text}");
+        assert!(text.contains("End stage"), "{text}");
+        assert!(app.hit.stage_end.w > 0.0);
+
+        // Ending clears locally and queues the DELETE.
+        let end_btn = app.hit.stage_end;
+        app.on_click(glam::Vec2::new(end_btn.x + 5.0, end_btn.y + 5.0));
+        assert!(app.stage_instance.is_none(), "instance cleared optimistically");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::EndStage { channel_id: 25 })),
+            "end-stage request pending"
+        );
+
+        // With no instance, moderators get Start stage -> topic prompt -> create.
+        app.draw(&mut canvas);
+        let start_btn = app.hit.stage_start;
+        assert!(start_btn.w > 0.0, "start button drawn when no instance");
+        app.on_click(glam::Vec2::new(start_btn.x + 5.0, start_btn.y + 5.0));
+        assert!(app.stage_topic_prompt.is_some());
+        app.stage_topic_prompt.as_mut().unwrap().1.set("Community AMA");
+        app.save_stage_topic();
+        assert!(app.stage_topic_prompt.is_none(), "prompt closes on save");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::CreateStage { channel_id: 25 })),
+            "create-stage request pending"
+        );
     }
 
     #[test]

@@ -553,6 +553,9 @@ pub enum Pending {
     MoveMember { guild_id: Snowflake, user_id: Snowflake, prev_state: Option<wcord_core::discord::model::VoiceState> },
     InviteSpeaker { channel_id: Snowflake, user_id: Snowflake },
     StageMute { guild_id: Snowflake, channel_id: Snowflake, user_id: Snowflake, prev_mute: bool },
+    StageInstanceFetch { channel_id: Snowflake },
+    CreateStage { channel_id: Snowflake },
+    EndStage { channel_id: Snowflake },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -862,6 +865,12 @@ pub struct Hitboxes {
     /// voice panel has its own rects for the same actions).
     pub stage_mute: Rect,
     pub stage_request_speak: Rect,
+    pub stage_start: Rect,
+    pub stage_end: Rect,
+    pub stage_topic_panel: Rect,
+    pub stage_topic_input: Rect,
+    pub stage_topic_save: Rect,
+    pub stage_topic_cancel: Rect,
     pub stage_screen: Rect,
     pub stage_camera: Rect,
     pub stage_sound: Rect,
@@ -1067,6 +1076,10 @@ pub struct WcordApp {
     pub soundboard_picker: Option<SoundboardPicker>,
     /// Group DM rename modal: (channel_id, name input).
     pub rename_dm: Option<(Snowflake, TextInput)>,
+    /// Active stage instance in the viewed stage channel: (channel, instance id, topic).
+    pub stage_instance: Option<(Snowflake, Snowflake, String)>,
+    /// Start-stage topic prompt: (channel, topic input).
+    pub stage_topic_prompt: Option<(Snowflake, TextInput)>,
     /// Server-folder rename modal: (index into config.server_folders, name input).
     pub folder_rename: Option<(usize, TextInput)>,
     /// Forward-message picker: (source channel, message, search input).
@@ -1395,6 +1408,8 @@ impl WcordApp {
             sticker_picker: None,
             soundboard_picker: None,
             rename_dm: None,
+            stage_instance: None,
+            stage_topic_prompt: None,
             folder_rename: None,
             forward_picker: None,
             group_add: None,
@@ -2674,20 +2689,34 @@ impl WcordApp {
                 self.dirty = true;
             }
             RestOutcome::StageInstance(instance) => {
-                if let Pending::InviteSpeaker { channel_id, user_id } = pending {
-                    match instance {
-                        Some(instance) => {
-                            self.request(
-                                Pending::InviteSpeaker { channel_id, user_id },
-                                RestRequest::InviteSpeaker {
-                                    channel_id,
-                                    instance_id: instance.id,
-                                    user_id,
-                                },
-                            );
+                match &pending {
+                    Pending::InviteSpeaker { channel_id, user_id } => {
+                        match instance {
+                            Some(instance) => {
+                                self.request(
+                                    Pending::InviteSpeaker { channel_id: *channel_id, user_id: *user_id },
+                                    RestRequest::InviteSpeaker {
+                                        channel_id: *channel_id,
+                                        instance_id: instance.id,
+                                        user_id: *user_id,
+                                    },
+                                );
+                            }
+                            None => self.toast_text("no active stage to invite to"),
                         }
-                        None => self.toast_text("no active stage to invite to"),
                     }
+                    Pending::StageInstanceFetch { channel_id } => {
+                        self.stage_instance = instance
+                            .as_ref()
+                            .map(|i| (*channel_id, i.id, i.topic.clone().unwrap_or_default()));
+                    }
+                    Pending::CreateStage { channel_id } => {
+                        if let Some(i) = &instance {
+                            self.stage_instance = Some((*channel_id, i.id, i.topic.clone().unwrap_or_default()));
+                        }
+                        self.toast_text("stage started");
+                    }
+                    _ => {}
                 }
             }
             RestOutcome::SearchMessages(messages) => {
@@ -2789,6 +2818,9 @@ impl WcordApp {
                     if let Some(user) = self.state.users.get(&user_id) {
                         self.toast_text(format!("invited {} to speak", user.display_name()));
                     }
+                }
+                Pending::EndStage { .. } => {
+                    self.toast_text("stage ended");
                 }
                 _ => {}
             },
@@ -2945,6 +2977,7 @@ impl WcordApp {
                 // active-threads refresh is also silent when the browser
                 // already shows the gateway-state list.
                 let silent = matches!(pending, Pending::Autocomplete)
+                    || matches!(pending, Pending::StageInstanceFetch { .. })
                     || (matches!(pending, Pending::Threads { .. })
                         && !self.active_threads.is_empty());
                 if !silent {
@@ -3066,6 +3099,23 @@ impl WcordApp {
             self.forum_create = false;
             self.forum_title_focus = false;
             self.forum_tags.clear();
+        }
+        // Entering a stage channel learns its active instance (topic
+        // display, moderator controls); leaving drops the cached one.
+        if self.state.channel(channel_id).map(|c| c.kind) == Some(wcord_core::discord::model::CHANNEL_STAGE) {
+            let already = self.stage_instance.as_ref().map(|(ch, _, _)| *ch == channel_id).unwrap_or(false);
+            let in_flight = self
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::StageInstanceFetch { channel_id: c } if *c == channel_id));
+            if !already && !in_flight {
+                self.request(
+                    Pending::StageInstanceFetch { channel_id },
+                    RestRequest::FetchStageInstance { channel_id },
+                );
+            }
+        } else if self.stage_instance.as_ref().map(|(ch, _, _)| *ch == channel_id).unwrap_or(false) {
+            self.stage_instance = None;
         }
         self.reply_to = None;
         self.editing = None;
@@ -7027,6 +7077,37 @@ impl WcordApp {
             out.retain(|(_, label, sub)| label.to_lowercase().contains(&q) || sub.to_lowercase().contains(&q));
         }
         out
+    }
+
+    /// Open the start-stage topic prompt for a stage channel.
+    pub fn begin_stage(&mut self, channel_id: Snowflake) {
+        self.stage_topic_prompt = Some((channel_id, TextInput::default()));
+        self.dirty = true;
+    }
+
+    /// Create the stage instance with the prompted topic.
+    pub fn save_stage_topic(&mut self) {
+        let Some((channel_id, input)) = self.stage_topic_prompt.take() else { return };
+        let topic = input.text.trim().to_string();
+        if topic.is_empty() {
+            self.toast_text("add a topic for the stage");
+            return;
+        }
+        self.request(
+            Pending::CreateStage { channel_id },
+            RestRequest::CreateStageInstance { channel_id, topic },
+        );
+    }
+
+    /// End the active stage in the viewed stage channel.
+    pub fn end_stage(&mut self) {
+        let Some((channel_id, instance_id)) = self.stage_instance.as_ref().map(|(c, i, _)| (*c, *i)) else { return };
+        self.stage_instance = None;
+        self.dirty = true;
+        self.request(
+            Pending::EndStage { channel_id },
+            RestRequest::EndStageInstance { channel_id, instance_id },
+        );
     }
 
     /// Open the add-people picker for a group DM.
