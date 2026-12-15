@@ -546,7 +546,7 @@ pub enum Pending {
     Pins { channel_id: Snowflake },
     ScheduledEvents { guild_id: Snowflake },
     AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
-    MoveMember { guild_id: Snowflake, user_id: Snowflake, prev_channel: Option<Snowflake> },
+    MoveMember { guild_id: Snowflake, user_id: Snowflake, prev_state: Option<wcord_core::discord::model::VoiceState> },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
@@ -888,7 +888,7 @@ pub struct Hitboxes {
     pub group_add_rows: Vec<(Snowflake, Rect)>,
     pub move_panel: Rect,
     pub move_input: Rect,
-    pub move_rows: Vec<(Snowflake, Rect)>,
+    pub move_rows: Vec<(Option<Snowflake>, Rect)>,
     pub rename_input: Rect,
     pub rename_save: Rect,
     pub rename_cancel: Rect,
@@ -2853,10 +2853,11 @@ impl WcordApp {
                 self.toast_text("thread created");
             }
             RestOutcome::Error { status, message, retry_after } => {
-                if let Pending::MoveMember { guild_id, user_id, prev_channel } = pending {
-                    if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
-                        for state in guild.voice_states.iter_mut().filter(|s| s.user_id == user_id) {
-                            state.channel_id = prev_channel;
+                if let Pending::MoveMember { guild_id, user_id, prev_state } = &pending {
+                    if let Some(guild) = self.state.guilds.get_mut(guild_id) {
+                        guild.voice_states.retain(|s| s.user_id != *user_id);
+                        if let Some(prev) = prev_state {
+                            guild.voice_states.push(prev.clone());
                         }
                     }
                 }
@@ -6850,19 +6851,25 @@ impl WcordApp {
 
     /// Voice-like channels in the picker guild the member can move to,
     /// as (channel id, name, occupancy), filtered by the query.
-    pub fn move_candidates(&self, guild_id: Snowflake, query: &str) -> Vec<(Snowflake, String, String)> {
+    pub fn move_candidates(&self, guild_id: Snowflake, query: &str) -> Vec<(Option<Snowflake>, String, String)> {
         let Some(guild) = self.state.guilds.get(&guild_id) else { return Vec::new() };
         let q = query.to_lowercase();
-        guild
-            .channels
-            .iter()
-            .filter(|c| c.is_voice_like())
-            .filter(|c| q.is_empty() || c.name.as_deref().unwrap_or("").to_ascii_lowercase().contains(&q))
-            .map(|c| {
-                let n = guild.voice_states.iter().filter(|s| s.channel_id == Some(c.id)).count();
-                (c.id, c.name.clone().unwrap_or_default(), format!("{n} in voice"))
-            })
-            .collect()
+        let mut out: Vec<(Option<Snowflake>, String, String)> = Vec::new();
+        if "disconnect".contains(&q) || q.is_empty() {
+            out.push((None, "Disconnect".to_string(), "Remove from voice".to_string()));
+        }
+        out.extend(
+            guild
+                .channels
+                .iter()
+                .filter(|c| c.is_voice_like())
+                .filter(|c| q.is_empty() || c.name.as_deref().unwrap_or("").to_ascii_lowercase().contains(&q))
+                .map(|c| {
+                    let n = guild.voice_states.iter().filter(|s| s.channel_id == Some(c.id)).count();
+                    (Some(c.id), c.name.clone().unwrap_or_default(), format!("{n} in voice"))
+                }),
+        );
+        out
     }
 
     pub fn move_move_selection(&mut self, dy: isize) {
@@ -6877,7 +6884,7 @@ impl WcordApp {
         self.dirty = true;
     }
 
-    pub fn move_chosen_id(&self) -> Option<Snowflake> {
+    pub fn move_chosen_id(&self) -> Option<Option<Snowflake>> {
         if !self.move_nav {
             return None;
         }
@@ -6889,20 +6896,23 @@ impl WcordApp {
 
     /// Move a voice member to another channel (optimistic local voice
     /// state; rolled back on request failure, gateway confirms).
-    pub fn move_member_to(&mut self, dest_channel_id: Snowflake) {
+    pub fn move_member_to(&mut self, dest_channel_id: Option<Snowflake>) {
         let Some((guild_id, user_id, _)) = self.move_picker.clone() else { return };
         self.move_picker = None;
-        let mut prev_channel = None;
+        let mut prev_state = None;
         if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
-            for state in guild.voice_states.iter_mut().filter(|s| s.user_id == user_id) {
-                prev_channel = state.channel_id;
-                state.channel_id = Some(dest_channel_id);
+            if let Some(state) = guild.voice_states.iter_mut().find(|s| s.user_id == user_id) {
+                prev_state = Some(state.clone());
+                state.channel_id = dest_channel_id;
+            }
+            if dest_channel_id.is_none() {
+                guild.voice_states.retain(|s| s.user_id != user_id);
             }
         }
         self.dirty = true;
         self.request(
-            Pending::MoveMember { guild_id, user_id, prev_channel },
-            RestRequest::MoveVoiceMember { guild_id, user_id, channel_id: Some(dest_channel_id) },
+            Pending::MoveMember { guild_id, user_id, prev_state },
+            RestRequest::MoveVoiceMember { guild_id, user_id, channel_id: dest_channel_id },
         );
     }
 

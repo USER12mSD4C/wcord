@@ -6574,7 +6574,7 @@ mod tests {
             .join("\n");
         assert!(text.contains("Move kai to"), "{text}");
         assert!(text.contains("Stage Room"), "{text}");
-        let dest = app.hit.move_rows.iter().find(|(id, _)| *id == 21).expect("stage room row").1;
+        let dest = app.hit.move_rows.iter().find(|(id, _)| *id == Some(21)).expect("stage room row").1;
         app.on_click(glam::Vec2::new(dest.x + 8.0, dest.y + 8.0));
         assert!(app.move_picker.is_none(), "picker closes after choosing");
         let kai_state = app.state.guilds.get(&77).unwrap().voice_states.iter().find(|v| v.user_id == 42).unwrap();
@@ -6591,6 +6591,28 @@ mod tests {
         );
         let kai_state = app.state.guilds.get(&77).unwrap().voice_states.iter().find(|v| v.user_id == 42).unwrap();
         assert_eq!(kai_state.channel_id, Some(20), "failed move rolls back to the previous channel");
+
+        // Disconnect is the picker's first row and sends a null channel.
+        app.open_move_picker(42);
+        app.draw(&mut canvas);
+        let (first_dest, first_row) = app.hit.move_rows[0];
+        assert_eq!(first_dest, None, "disconnect row comes first");
+        app.on_click(glam::Vec2::new(first_row.x + 8.0, first_row.y + 8.0));
+        assert!(
+            !app.state.guilds.get(&77).unwrap().voice_states.iter().any(|v| v.user_id == 42),
+            "disconnect removes the voice state optimistically"
+        );
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::MoveMember { .. }).then_some(*id))
+            .expect("disconnect request pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(400), message: "missing access".into(), retry_after: None },
+        );
+        let kai_state = app.state.guilds.get(&77).unwrap().voice_states.iter().find(|v| v.user_id == 42).unwrap();
+        assert_eq!(kai_state.channel_id, Some(20), "failed disconnect restores the voice state");
     }
 
     #[test]
