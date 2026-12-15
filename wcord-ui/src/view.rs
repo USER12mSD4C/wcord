@@ -4774,6 +4774,7 @@ impl WcordApp {
             (ServerSettingsTab::Channels, "Channels"),
             (ServerSettingsTab::Roles, "Roles"),
             (ServerSettingsTab::Invites, "Invites"),
+            (ServerSettingsTab::Bans, "Bans"),
         ];
         let mut tab_y = nav.y + 66.0;
         for (tab, label) in tabs {
@@ -4795,6 +4796,7 @@ impl WcordApp {
             ServerSettingsTab::Channels => "Channels",
             ServerSettingsTab::Roles => "Roles",
             ServerSettingsTab::Invites => "Invites",
+            ServerSettingsTab::Bans => "Bans",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
         paint.rect(Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0), with_alpha(self.theme.border, 0.8));
@@ -5204,6 +5206,46 @@ impl WcordApp {
                     }
                     icon(paint, revoke, ICON_DELETE, 12.0, self.theme.danger);
                     self.hit.server_settings_rows.push((ServerSettingsAction::RevokeInvite(invite.code.clone()), revoke));
+                }
+            }
+            ServerSettingsTab::Bans => {
+                let refresh = Rect::new(content.x, y, 100.0, 30.0);
+                paint.rounded(refresh, 6.0, self.theme.background_hover);
+                paint.centered_text(refresh.x + refresh.w / 2.0, refresh.y + 7.0, "Refresh", 12.0, self.theme.text_normal, false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::FetchBans, refresh));
+                y += 42.0;
+                if settings.bans_loading {
+                    paint.text_top(content.x + 4.0, y, "Loading...", 12.0, self.theme.text_muted, false);
+                    y += 22.0;
+                } else if settings.bans.is_empty() {
+                    paint.text_top(content.x + 4.0, y, "No banned users.", 12.0, self.theme.text_muted, false);
+                    y += 22.0;
+                }
+                for ban in &settings.bans {
+                    let row = Rect::new(content.x, y, content.w, 44.0);
+                    y += 46.0;
+                    max_y = max_y.max(row.bottom());
+                    if row.bottom() < content.y || row.y > content.bottom() {
+                        continue;
+                    }
+                    if hovered(self.mouse, row) {
+                        paint.rounded(row, 5.0, self.theme.background_hover);
+                    }
+                    let avatar_rect = Rect::new(row.x + 8.0, row.y + 6.0, 32.0, 32.0);
+                    let avatar = crate::media::avatar_url(&ban.user, 64);
+                    if !self.try_draw_avatar_image(paint, avatar_rect, avatar, 16.0) {
+                        paint.circle(Vec2::new(avatar_rect.x + 16.0, avatar_rect.y + 16.0), 16.0, avatar_color(ban.user.id));
+                    }
+                    paint.text_top(row.x + 50.0, row.y + 5.0, ban.user.display_name(), 13.0, self.theme.text_bright, false);
+                    if let Some(reason) = &ban.reason {
+                        if !reason.is_empty() {
+                            paint.text_clipped(row.x + 50.0, row.y + 24.0, reason, 11.0, self.theme.text_muted, false, row.w - 160.0);
+                        }
+                    }
+                    let unban = Rect::new(row.right() - 84.0, row.y + 8.0, 76.0, 28.0);
+                    paint.rounded(unban, 6.0, self.theme.background_selected);
+                    paint.centered_text(unban.x + unban.w / 2.0, unban.y + 19.0, "Unban", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::UnbanMember(ban.user.id), unban));
                 }
             }
         }

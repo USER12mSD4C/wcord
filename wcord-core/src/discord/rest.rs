@@ -143,6 +143,8 @@ pub enum RestRequest {
     DeleteChannel { channel_id: Snowflake },
     CreateInvite { channel_id: Snowflake },
     FetchGuildInvites { guild_id: Snowflake },
+    FetchGuildBans { guild_id: Snowflake },
+    UnbanMember { guild_id: Snowflake, user_id: Snowflake },
     FetchScheduledEvents { guild_id: Snowflake },
     DeleteInvite { code: String },
     SendSticker { channel_id: Snowflake, sticker_id: Snowflake },
@@ -192,6 +194,7 @@ pub enum RestOutcome {
     ChannelCreated(Channel),
     InviteCreated(Box<Invite>),
     GuildInvites(Vec<Invite>),
+    GuildBans(Vec<GuildBan>),
     ScheduledEvents { guild_id: Snowflake, events: Vec<GuildScheduledEvent> },
     StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
@@ -292,7 +295,7 @@ impl RestRequest {
             RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } | RestRequest::SetGuildMemberVoice { .. } | RestRequest::EditStageInstance { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
             RestRequest::JoinThread { .. } | RestRequest::AddMemberRole { .. } => "PUT",
-            RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } => "DELETE",
+            RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::UnbanMember { .. } => "DELETE",
             RestRequest::BanMember { .. } => "PUT",
             RestRequest::SearchGifs { .. }
             | RestRequest::FetchRelationships
@@ -315,7 +318,7 @@ impl RestRequest {
             RestRequest::SubmitModalWithFiles { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
-            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } => "GET",
+            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } => "GET",
             RestRequest::SetScheduledEventInterest { interested, .. } => if *interested { "PUT" } else { "DELETE" },
 }
     }
@@ -453,6 +456,8 @@ impl RestRequest {
             }
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
+            RestRequest::FetchGuildBans { guild_id } => format!("{api_base}/guilds/{guild_id}/bans?limit=100"),
+            RestRequest::UnbanMember { guild_id, user_id } => format!("{api_base}/guilds/{guild_id}/bans/{user_id}"),
             RestRequest::FetchScheduledEvents { guild_id } => format!("{api_base}/guilds/{guild_id}/scheduled-events?with_user_count=true"),
             RestRequest::SetVoiceMemberMute { channel_id, user_id, .. } => {
                 format!("{api_base}/channels/{channel_id}/voice-members/{user_id}")
@@ -599,6 +604,8 @@ impl RestRequest {
             }
             RestRequest::CreateInvite { channel_id } => format!("POST /channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("GET /guilds/{guild_id}/invites"),
+            RestRequest::FetchGuildBans { guild_id } => format!("GET /guilds/{guild_id}/bans"),
+            RestRequest::UnbanMember { guild_id, user_id } => format!("DELETE /guilds/{guild_id}/bans/{user_id}"),
             RestRequest::FetchScheduledEvents { guild_id } => format!("GET /guilds/{guild_id}/scheduled-events"),
             RestRequest::DeleteInvite { code } => format!("DELETE /invites/{code}"),
             RestRequest::SendSticker { channel_id, .. } => format!("POST /channels/{channel_id}/messages"),
@@ -1448,7 +1455,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
         RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
         RestRequest::MoveVoiceMember { .. } | RestRequest::SetGuildMemberVoice { .. } => RestOutcome::Done,
-        RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } => RestOutcome::Done,
+        RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } | RestRequest::UnbanMember { .. } => RestOutcome::Done,
         RestRequest::FetchStageInstance { .. } | RestRequest::CreateStageInstance { .. } | RestRequest::EditStageInstance { .. } => serde_json::from_value::<StageInstance>(value)
             .map(|instance| RestOutcome::StageInstance(Some(Box::new(instance))))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad stage instance payload: {e}"), retry_after: None }),
@@ -1583,6 +1590,10 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::FetchGuildInvites { .. } => serde_json::from_value::<Vec<Invite>>(value)
             .map(RestOutcome::GuildInvites)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad invites payload: {e}"), retry_after: None }),
+        RestRequest::FetchGuildBans { .. } => serde_json::from_value::<Vec<GuildBan>>(value)
+            .map(RestOutcome::GuildBans)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad bans payload: {e}"), retry_after: None }),
+        RestRequest::UnbanMember { .. } => RestOutcome::Done,
         RestRequest::FetchScheduledEvents { guild_id } => serde_json::from_value::<Vec<GuildScheduledEvent>>(value)
             .map(|events| RestOutcome::ScheduledEvents { guild_id: *guild_id, events })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled events payload: {e}"), retry_after: None }),
@@ -1648,7 +1659,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } | RestRequest::UnbanMember { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -2454,6 +2465,21 @@ mod tests {
             }
             _ => panic!("expected a JSON body"),
         }
+
+        let bans = RestRequest::FetchGuildBans { guild_id: 10 };
+        assert_eq!(bans.method(), "GET");
+        assert_eq!(bans.path("https://x/api"), "https://x/api/guilds/10/bans?limit=100");
+        match outcome_from_json(&bans, json!([{"user": {"id": "42", "username": "kai"}, "reason": "spam"}])) {
+            RestOutcome::GuildBans(list) => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].user.username, "kai");
+                assert_eq!(list[0].reason.as_deref(), Some("spam"));
+            }
+            other => panic!("expected bans, got {other:?}"),
+        }
+        let unban = RestRequest::UnbanMember { guild_id: 10, user_id: 42 };
+        assert_eq!(unban.method(), "DELETE");
+        assert_eq!(unban.path("https://x/api"), "https://x/api/guilds/10/bans/42");
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

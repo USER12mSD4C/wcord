@@ -222,6 +222,7 @@ pub enum ServerSettingsTab {
     Channels,
     Roles,
     Invites,
+    Bans,
 }
 
 /// What a server settings row does.
@@ -258,6 +259,8 @@ pub enum ServerSettingsAction {
     CreateInvite,
     FetchInvites,
     RevokeInvite(String),
+    FetchBans,
+    UnbanMember(Snowflake),
 }
 
 /// Open server settings panel.
@@ -294,6 +297,8 @@ pub struct ServerSettings {
     pub role_focus: u8,
     pub invites: Vec<Invite>,
     pub invites_loading: bool,
+    pub bans: Vec<wcord_core::discord::model::GuildBan>,
+    pub bans_loading: bool,
     pub scroll: f32,
     pub max_scroll: f32,
 }
@@ -564,6 +569,7 @@ pub enum Pending {
     EditStage { channel_id: Snowflake },
     EndStage { channel_id: Snowflake },
     EventInterest { guild_id: Snowflake, event_id: Snowflake, prev: bool },
+    UnbanMember { guild_id: Snowflake, user_id: Snowflake, index: usize, ban: wcord_core::discord::model::GuildBan },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -2908,6 +2914,12 @@ impl WcordApp {
                     settings.invites_loading = false;
                 }
             }
+            RestOutcome::GuildBans(bans) => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.bans = bans;
+                    settings.bans_loading = false;
+                }
+            }
             RestOutcome::Threads { channel_id, threads } => {
                 if self.threads_channel == Some(channel_id) {
                     for thread in &threads {
@@ -2966,6 +2978,11 @@ impl WcordApp {
                 }
                 Pending::EndStage { .. } => {
                     self.toast_text("stage ended");
+                }
+                Pending::UnbanMember { user_id, .. } => {
+                    if let Some(user) = self.state.users.get(&user_id) {
+                        self.toast_text(format!("unbanned {}", user.display_name()));
+                    }
                 }
                 _ => {}
             },
@@ -3071,6 +3088,13 @@ impl WcordApp {
                             guild.voice_states.push(prev.clone());
                         }
                     }
+                }
+                if let Pending::UnbanMember { user_id, index, ban, .. } = &pending {
+                    if let Some(settings) = &mut self.server_settings {
+                        let at = (*index).min(settings.bans.len());
+                        settings.bans.insert(at, ban.clone());
+                    }
+                    let _ = user_id;
                 }
                 if let Pending::ServerVoiceMod { guild_id, user_id, prev_mute, prev_deaf } = &pending {
                     if let Some(guild) = self.state.guilds.get_mut(guild_id) {
@@ -6828,6 +6852,33 @@ impl WcordApp {
         }
         self.toast_text("role deleted");
         self.dirty = true;
+    }
+
+    pub fn fetch_server_bans(&mut self) {
+        let Some(settings) = &mut self.server_settings else { return };
+        settings.bans_loading = true;
+        let guild_id = settings.guild_id;
+        self.request(Pending::Server, RestRequest::FetchGuildBans { guild_id });
+    }
+
+    /// Unban a member (optimistic removal; rolled back on failure).
+    pub fn unban_member(&mut self, user_id: Snowflake) {
+        let (guild_id, removed) = {
+            let Some(settings) = &mut self.server_settings else { return };
+            let guild_id = settings.guild_id;
+            let removed = settings
+                .bans
+                .iter()
+                .position(|b| b.user.id == user_id)
+                .map(|index| (index, settings.bans.remove(index)));
+            (guild_id, removed)
+        };
+        let Some((index, ban)) = removed else { return };
+        self.dirty = true;
+        self.request(
+            Pending::UnbanMember { guild_id, user_id, index, ban },
+            RestRequest::UnbanMember { guild_id, user_id },
+        );
     }
 
     pub fn fetch_server_invites(&mut self) {

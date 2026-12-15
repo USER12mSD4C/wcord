@@ -828,6 +828,15 @@ pub struct CallVoiceState {
 }
 
 /// A resolved Discord invite.
+/// One guild ban-list entry.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GuildBan {
+    #[serde(default)]
+    pub user: User,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Invite {
     #[serde(default)]

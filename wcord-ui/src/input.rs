@@ -3418,6 +3418,9 @@ impl WcordApp {
                 if tab == ServerSettingsTab::Invites {
                     self.fetch_server_invites();
                 }
+                if tab == ServerSettingsTab::Bans {
+                    self.fetch_server_bans();
+                }
             }
             Action::FocusName => {
                 if let Some(settings) = &mut self.server_settings {
@@ -3509,6 +3512,8 @@ impl WcordApp {
             Action::DeleteRole(role_id) => self.delete_role(role_id),
             Action::CreateInvite => self.create_server_invite(),
             Action::FetchInvites => self.fetch_server_invites(),
+            Action::FetchBans => self.fetch_server_bans(),
+            Action::UnbanMember(user_id) => self.unban_member(user_id),
             Action::RevokeInvite(code) => self.revoke_server_invite(code),
         }
         self.dirty = true;
@@ -7234,6 +7239,58 @@ mod tests {
     }
 
     #[test]
+    fn bans_tab_lists_and_unbans_with_rollback() {
+        use crate::app::{Pending, ServerSettingsAction, ServerSettingsTab};
+        use wcord_core::discord::model::GuildBan;
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.open_server_settings(10);
+        app.server_settings.as_mut().unwrap().bans = vec![GuildBan {
+            user: serde_json::from_value(serde_json::json!({"id": "42", "username": "kai", "global_name": "Kai"})).unwrap(),
+            reason: Some("spam links".into()),
+        }];
+
+        // Switching to the Bans tab refetches the live list.
+        app.run_server_settings_action(ServerSettingsAction::Tab(ServerSettingsTab::Bans));
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Server)),
+            "bans fetch queued on tab open"
+        );
+
+        app.draw(&mut canvas);
+        let text: String = canvas
+            .texts
+            .iter()
+            .flat_map(|c| c.spans.iter().map(|s| s.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Kai"), "{text}");
+        assert!(text.contains("spam links"), "{text}");
+        assert!(text.contains("Unban"), "{text}");
+        let unban_rect = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find_map(|(action, rect)| matches!(action, ServerSettingsAction::UnbanMember(42)).then_some(*rect))
+            .expect("unban button hitbox");
+
+        app.on_click(glam::Vec2::new(unban_rect.x + 5.0, unban_rect.y + 5.0));
+        assert!(app.server_settings.as_ref().unwrap().bans.is_empty(), "unban removes optimistically");
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::UnbanMember { .. }).then_some(*id))
+            .expect("unban request pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
+        );
+        assert_eq!(app.server_settings.as_ref().unwrap().bans.len(), 1, "failed unban rolls back");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
@@ -7650,7 +7707,7 @@ mod tests {
         assert!(app.server_settings.is_some());
         app.draw(&mut canvas);
         assert!(app.hit.server_settings_panel.w > 700.0);
-        assert_eq!(app.hit.server_settings_tabs.len(), 4);
+        assert_eq!(app.hit.server_settings_tabs.len(), 5, "overview/channels/roles/invites/bans");
 
         // Channels tab: focus the name field, type, create.
         let (_, channels_tab) = app
