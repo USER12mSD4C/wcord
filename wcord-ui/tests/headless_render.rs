@@ -1963,6 +1963,12 @@ fn member_list_marks_streaming_users_live() {
     app.draw(&mut canvas);
     let text = all_text(&canvas);
     assert!(text.contains("LIVE"), "streaming member gets a LIVE chip:\n{text}");
+
+    // The chip itself is recorded as a watch target.
+    assert!(
+        app.hit.stream_watch.iter().any(|(key, _)| key == "guild:10:11:1"),
+        "LIVE chip recorded as watch hitbox"
+    );
 }
 
 #[test]

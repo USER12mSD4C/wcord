@@ -5381,6 +5381,7 @@ impl WcordApp {
                     paint.text_top(content.x + 4.0, y, "No audit entries.", 12.0, self.theme.text_muted, false);
                     y += 22.0;
                 }
+                let entry_count = settings.audit_entries.len();
                 for entry in &settings.audit_entries {
                     let row = Rect::new(content.x, y, content.w, 52.0);
                     y += 54.0;
@@ -5413,6 +5414,14 @@ impl WcordApp {
                     let when = snowflake_time(entry.id);
                     let tw = text_width(&when, 10.0, false);
                     paint.text_top(row.right() - tw - 8.0, row.y + 6.0, &when, 10.0, self.theme.text_muted, false);
+                }
+                if entry_count >= 50 && !settings.audit_loading {
+                    let more = Rect::new(content.x, y, 130.0, 30.0);
+                    paint.rounded(more, 6.0, self.theme.background_selected);
+                    paint.centered_text(more.x + more.w / 2.0, more.y + 20.0, "Load more", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::LoadMoreAudit, more));
+                    max_y = max_y.max(more.bottom());
+                    y += 38.0;
                 }
             }
         }
@@ -7824,6 +7833,11 @@ impl WcordApp {
                 if chip.right() < rect.right() - 4.0 {
                     paint.rounded(chip, 3.0, self.theme.danger);
                     paint.centered_text(chip.x + chip.w / 2.0, chip.y + 11.0, "LIVE", 9.0, [1.0; 4], true);
+                    // Clicking the chip watches the stream (same hit
+                    // path as the voice sidebar's Watch button).
+                    if let Some(key) = self.streams.values().find(|s| s.owner_id() == Some(row.user_id)).map(|s| s.stream_key.clone()) {
+                        self.hit.stream_watch.push((key, chip));
+                    }
                 }
                 chip_x += chip_w + 4.0;
             }

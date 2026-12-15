@@ -262,6 +262,7 @@ pub enum ServerSettingsAction {
     RevokeInvite(String),
     FetchBans,
     FetchAuditLog,
+    LoadMoreAudit,
     UnbanMember(Snowflake),
 }
 
@@ -564,6 +565,7 @@ pub enum Pending {
     Reaction,
     Pins { channel_id: Snowflake },
     ScheduledEvents { guild_id: Snowflake },
+    AuditFetch { append: bool },
     AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
     MoveMember { guild_id: Snowflake, user_id: Snowflake, prev_state: Option<wcord_core::discord::model::VoiceState> },
     InviteSpeaker { channel_id: Snowflake, user_id: Snowflake },
@@ -2929,7 +2931,15 @@ impl WcordApp {
                     self.state.users.insert(user.id, user);
                 }
                 if let Some(settings) = &mut self.server_settings {
-                    settings.audit_entries = entries;
+                    if matches!(pending, Pending::AuditFetch { append: true }) {
+                        for entry in entries {
+                            if !settings.audit_entries.iter().any(|e| e.id == entry.id) {
+                                settings.audit_entries.push(entry);
+                            }
+                        }
+                    } else {
+                        settings.audit_entries = entries;
+                    }
                     settings.audit_loading = false;
                 }
                 self.dirty = true;
@@ -3177,6 +3187,7 @@ impl WcordApp {
                 // already shows the gateway-state list.
                 let silent = matches!(pending, Pending::Autocomplete)
                     || matches!(pending, Pending::StageInstanceFetch { .. })
+                    || matches!(pending, Pending::AuditFetch { append: true })
                     || (matches!(pending, Pending::Threads { .. })
                         && !self.active_threads.is_empty());
                 if !silent {
@@ -6899,7 +6910,25 @@ impl WcordApp {
         let Some(settings) = &mut self.server_settings else { return };
         settings.audit_loading = true;
         let guild_id = settings.guild_id;
-        self.request(Pending::Server, RestRequest::FetchAuditLog { guild_id });
+        self.request(
+            Pending::AuditFetch { append: false },
+            RestRequest::FetchAuditLog { guild_id, before: None },
+        );
+    }
+
+    /// Fetch the next older page of audit entries (appended on arrival).
+    pub fn load_more_audit(&mut self) {
+        let Some(settings) = &mut self.server_settings else { return };
+        let Some(last) = settings.audit_entries.last().map(|e| e.id) else { return };
+        if settings.audit_loading {
+            return;
+        }
+        settings.audit_loading = true;
+        let guild_id = settings.guild_id;
+        self.request(
+            Pending::AuditFetch { append: true },
+            RestRequest::FetchAuditLog { guild_id, before: Some(last) },
+        );
     }
 
     pub fn fetch_server_invites(&mut self) {

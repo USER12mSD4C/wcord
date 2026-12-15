@@ -3517,6 +3517,7 @@ impl WcordApp {
             Action::FetchInvites => self.fetch_server_invites(),
             Action::FetchBans => self.fetch_server_bans(),
             Action::FetchAuditLog => self.fetch_audit_log(),
+            Action::LoadMoreAudit => self.load_more_audit(),
             Action::UnbanMember(user_id) => self.unban_member(user_id),
             Action::RevokeInvite(code) => self.revoke_server_invite(code),
         }
@@ -7292,6 +7293,60 @@ mod tests {
             RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
         );
         assert_eq!(app.server_settings.as_ref().unwrap().bans.len(), 1, "failed unban rolls back");
+    }
+
+    #[test]
+    fn audit_log_load_more_appends_without_duplicates() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::AuditLogEntry;
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        app.open_server_settings(10);
+        let entry = |id: u64| -> AuditLogEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": id.to_string(), "target_id": "11", "action_type": 3, "user_id": "1", "changes": []
+            }))
+            .unwrap()
+        };
+        app.server_settings.as_mut().unwrap().audit_entries = vec![entry(100)];
+
+        app.load_more_audit();
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::AuditFetch { append: true }).then_some(*id))
+            .expect("load-more fetch pending");
+        // Second page overlaps the boundary entry (100) and adds 90.
+        app.handle_rest(
+            pending_id,
+            RestOutcome::AuditLog { entries: vec![entry(100), entry(90)], users: Vec::new() },
+        );
+        let ids: Vec<u64> = app.server_settings.as_ref().unwrap().audit_entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![100, 90], "append dedupes by id");
+        assert!(!app.server_settings.as_ref().unwrap().audit_loading);
+    }
+
+    #[test]
+    fn member_live_chip_click_watches_the_stream() {
+        use wcord_core::discord::model::Stream;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        app.streams.insert(
+            "guild:10:11:1".to_string(),
+            Stream { stream_key: "guild:10:11:1".into(), ..Default::default() },
+        );
+        app.draw(&mut canvas);
+        let chip = app
+            .hit
+            .stream_watch
+            .iter()
+            .find(|(key, _)| key == "guild:10:11:1")
+            .map(|(_, rect)| *rect)
+            .expect("LIVE chip watch hitbox");
+        app.on_click(glam::Vec2::new(chip.x + 3.0, chip.y + 3.0));
+        assert_eq!(app.watching_stream.as_deref(), Some("guild:10:11:1"), "chip click watches the stream");
     }
 
     #[test]
