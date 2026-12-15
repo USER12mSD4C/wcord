@@ -4562,11 +4562,39 @@ impl WcordApp {
         }
     }
 
+    /// Jump to a message in its channel: switch guild/channel and
+    /// scroll to it, fetching the surrounding page first when the
+    /// message is not in the local cache yet.
+    pub fn jump_to_message(&mut self, channel_id: Snowflake, message_id: Snowflake) {
+        self.select_channel(channel_id);
+        let cached = self.state.messages(channel_id).any(|m| m.id == message_id);
+        if !cached {
+            self.request(
+                Pending::Messages { channel_id },
+                RestRequest::FetchMessagesAround { channel_id, around: message_id },
+            );
+        }
+        self.pending_jump = Some((channel_id, message_id));
+        self.dirty = true;
+    }
+
     /// Open a message link in the system browser. Only http(s) URLs
     /// are ever handed out, so a crafted message cannot run programs.
+    /// Discord message links to known guilds/channels jump internally
+    /// instead of launching the browser.
     pub fn open_url(&mut self, url: &str) {
         if !is_openable_url(url) {
             return;
+        }
+        if let Some((guild_id, channel_id, message_id)) = message_link_target(url) {
+            let guild_known = guild_id.map(|g| self.state.guilds.contains_key(&g)).unwrap_or(true);
+            if guild_known && self.state.channel(channel_id).is_some() {
+                if let Some(guild_id) = guild_id {
+                    self.select_guild(Some(guild_id));
+                }
+                self.jump_to_message(channel_id, message_id);
+                return;
+            }
         }
         for program in ["xdg-open", "gio", "gnome-open", "kde-open"] {
             let mut command = std::process::Command::new(program);
@@ -8680,19 +8708,7 @@ impl WcordApp {
     pub fn activate_search_result(&mut self, index: usize) {
         let Some(hit) = self.search_results.get(index).cloned() else { return };
         self.search_open = false;
-        self.select_channel(hit.channel_id);
-        // Not in the local cache (server hit from unloaded history):
-        // fetch the surrounding page; pending_jump (kept until the
-        // message appears in plans) scrolls there once it lands.
-        let cached = self.state.messages(hit.channel_id).any(|m| m.id == hit.message_id);
-        if !cached {
-            self.request(
-                Pending::Messages { channel_id: hit.channel_id },
-                RestRequest::FetchMessagesAround { channel_id: hit.channel_id, around: hit.message_id },
-            );
-        }
-        self.pending_jump = Some((hit.channel_id, hit.message_id));
-        self.dirty = true;
+        self.jump_to_message(hit.channel_id, hit.message_id);
     }
 
     pub fn move_search_selection(&mut self, delta: i32) {
@@ -8898,6 +8914,35 @@ pub fn desktop_notify(title: &str, body: &str) {
 }
 
 /// Only plain http(s) URLs may be handed to the system browser.
+/// Parse a Discord message link
+/// (`https://discord.com/channels/{guild|@me}/{channel}/{message}`)
+/// into (guild, channel, message); guild is None for DM links.
+pub fn message_link_target(url: &str) -> Option<(Option<Snowflake>, Snowflake, Snowflake)> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let mut segments = rest.split('/');
+    let host = segments.next()?;
+    if !host.contains("discord") {
+        return None;
+    }
+    if segments.next()? != "channels" {
+        return None;
+    }
+    let guild_raw = segments.next()?;
+    let channel: Snowflake = segments.next()?.parse().ok()?;
+    let message: Snowflake = segments.next()?.parse().ok()?;
+    if channel == 0 || message == 0 {
+        return None;
+    }
+    let guild = if guild_raw == "@me" {
+        None
+    } else {
+        Some(guild_raw.parse().ok()?)
+    };
+    Some((guild, channel, message))
+}
+
 pub fn is_openable_url(url: &str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://"))
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())

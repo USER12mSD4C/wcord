@@ -6616,6 +6616,44 @@ mod tests {
     }
 
     #[test]
+    fn message_links_jump_internally() {
+        use crate::app::{Pending, message_link_target};
+
+        assert_eq!(
+            message_link_target("https://discord.com/channels/10/11/20"),
+            Some((Some(10), 11, 20))
+        );
+        assert_eq!(
+            message_link_target("https://canary.discord.com/channels/@me/30/40"),
+            Some((None, 30, 40))
+        );
+        assert_eq!(message_link_target("https://example.com/channels/10/11/20"), None);
+        assert_eq!(message_link_target("https://discord.com/channels/10/11"), None);
+        assert_eq!(message_link_target("https://discord.com/channels/10/0/20"), None);
+        assert_eq!(message_link_target("not a url"), None);
+
+        let mut app = chat_app();
+        // Cached message in the seeded channel: jump without fetching.
+        app.open_url("https://discord.com/channels/10/11/20");
+        assert_eq!(app.active_guild, Some(10));
+        assert_eq!(app.active_channel, Some(11));
+        assert_eq!(app.pending_jump, Some((11, 20)));
+        assert!(
+            !app.pending.values().any(|p| matches!(p, Pending::Messages { .. })),
+            "cached message needs no fetch"
+        );
+
+        // Uncached message: surrounding page is fetched, jump stays pending.
+        app.pending_jump = None;
+        app.open_url("https://discord.com/channels/10/11/999");
+        assert_eq!(app.pending_jump, Some((11, 999)));
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::Messages { channel_id: 11 })),
+            "uncached jump fetches the surrounding page"
+        );
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
