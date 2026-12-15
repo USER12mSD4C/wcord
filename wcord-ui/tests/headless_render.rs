@@ -2273,6 +2273,69 @@ fn channel_edit_panel_shows_nsfw_toggle_and_voice_limit() {
 }
 
 #[test]
+fn webhooks_tab_lists_webhooks_and_channel_picker() {
+    use wcord_ui::app::{ServerSettingsAction, ServerSettingsTab};
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    // Owner alice (id 1) can manage webhooks.
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild", "owner_id": "1",
+        "channels": [
+            {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+            {"id": "12", "type": 2, "name": "lounge", "guild_id": "10", "position": 1}
+        ],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+    app.state.me = Some(me);
+    app.open_server_settings(10);
+    app.server_settings.as_mut().unwrap().tab = ServerSettingsTab::Webhooks;
+    app.server_settings.as_mut().unwrap().webhooks = vec![serde_json::from_value(serde_json::json!({
+        "id": "70", "guild_id": "10", "channel_id": "11", "type": 1, "name": "Alerts", "token": "sekret"
+    }))
+    .unwrap()];
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Create webhook"), "create button:\n{text}");
+    assert!(text.contains("Alerts"), "webhook name:\n{text}");
+    assert!(text.contains("general"), "webhook channel:\n{text}");
+    assert!(text.contains("incoming"), "webhook type:\n{text}");
+    assert!(text.contains("Copy URL"), "copy button (token known):\n{text}");
+    assert!(text.contains("Delete"), "delete button:\n{text}");
+
+    // The channel picker only offers text-like channels.
+    app.start_webhook_create();
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Pick a channel"), "picker heading:\n{text}");
+    assert!(
+        app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::PickWebhookChannel(11))),
+        "text channel offered"
+    );
+    assert!(
+        !app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::PickWebhookChannel(12))),
+        "voice channel not offered"
+    );
+
+    // Picking a channel moves to the name step.
+    app.server_settings.as_mut().unwrap().webhook_channel = Some(11);
+    app.server_settings.as_mut().unwrap().webhook_name_focused = true;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Channel: general"), "picked channel shown:\n{text}");
+    assert!(text.contains("Webhook name"), "name field:\n{text}");
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::ServerSettingsTab;
 

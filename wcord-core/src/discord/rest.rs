@@ -175,6 +175,9 @@ pub enum RestRequest {
     },
     DeleteScheduledEvent { guild_id: Snowflake, event_id: Snowflake },
     CreateGuildEmoji { guild_id: Snowflake, name: String, image: String },
+    FetchGuildWebhooks { guild_id: Snowflake },
+    CreateWebhook { channel_id: Snowflake, name: String },
+    DeleteWebhook { webhook_id: Snowflake },
     DeleteGuildEmoji { guild_id: Snowflake, emoji_id: Snowflake },
     FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
@@ -233,6 +236,8 @@ pub enum RestOutcome {
     ScheduledEventCreated(Box<GuildScheduledEvent>),
     ScheduledEventEdited(Box<GuildScheduledEvent>),
     GuildEmojiCreated(GuildEmoji),
+    GuildWebhooks(Vec<Webhook>),
+    WebhookCreated(Box<Webhook>),
     StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
         scope: AppCommandScope,
@@ -358,7 +363,9 @@ impl RestRequest {
             RestRequest::SubmitModalWithFiles { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
-            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } | RestRequest::FetchAuditLog { .. } => "GET",
+            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } | RestRequest::FetchAuditLog { .. } | RestRequest::FetchGuildWebhooks { .. } => "GET",
+            RestRequest::CreateWebhook { .. } => "POST",
+            RestRequest::DeleteWebhook { .. } => "DELETE",
             RestRequest::SetScheduledEventInterest { interested, .. } => if *interested { "PUT" } else { "DELETE" },
 }
     }
@@ -508,6 +515,9 @@ impl RestRequest {
             RestRequest::CreateGuildEmoji { guild_id, .. } => {
                 format!("{api_base}/guilds/{guild_id}/emojis")
             }
+            RestRequest::FetchGuildWebhooks { guild_id } => format!("{api_base}/guilds/{guild_id}/webhooks"),
+            RestRequest::CreateWebhook { channel_id, .. } => format!("{api_base}/channels/{channel_id}/webhooks"),
+            RestRequest::DeleteWebhook { webhook_id } => format!("{api_base}/webhooks/{webhook_id}"),
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => {
                 format!("{api_base}/guilds/{guild_id}/emojis/{emoji_id}")
             }
@@ -605,6 +615,9 @@ impl RestRequest {
             RestRequest::EditScheduledEvent { guild_id, event_id, .. } => format!("PATCH /guilds/{guild_id}/scheduled-events/{event_id}"),
             RestRequest::DeleteScheduledEvent { guild_id, event_id } => format!("DELETE /guilds/{guild_id}/scheduled-events/{event_id}"),
             RestRequest::CreateGuildEmoji { guild_id, .. } => format!("POST /guilds/{guild_id}/emojis"),
+            RestRequest::FetchGuildWebhooks { guild_id } => format!("GET /guilds/{guild_id}/webhooks"),
+            RestRequest::CreateWebhook { channel_id, .. } => format!("POST /channels/{channel_id}/webhooks"),
+            RestRequest::DeleteWebhook { webhook_id } => format!("DELETE /webhooks/{webhook_id}"),
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => format!("DELETE /guilds/{guild_id}/emojis/{emoji_id}"),
             RestRequest::EditStageInstance { channel_id, .. } => format!("PATCH /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
@@ -815,6 +828,9 @@ impl RestRequest {
             }
             RestRequest::CreateGuildEmoji { name, image, .. } => {
                 RequestBody::Json(json!({ "name": name, "image": image }))
+            }
+            RestRequest::CreateWebhook { name, .. } => {
+                RequestBody::Json(json!({ "name": name }))
             }
             RestRequest::EditScheduledEvent {
                 channel_id,
@@ -1767,6 +1783,13 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
             .map(|event| RestOutcome::ScheduledEventEdited(Box::new(event)))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled event payload: {e}"), retry_after: None }),
         RestRequest::DeleteScheduledEvent { .. } | RestRequest::DeleteGuildEmoji { .. } => RestOutcome::Done,
+        RestRequest::FetchGuildWebhooks { .. } => serde_json::from_value::<Vec<Webhook>>(value)
+            .map(RestOutcome::GuildWebhooks)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad webhooks payload: {e}"), retry_after: None }),
+        RestRequest::CreateWebhook { .. } => serde_json::from_value::<Webhook>(value)
+            .map(|webhook| RestOutcome::WebhookCreated(Box::new(webhook)))
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad webhook payload: {e}"), retry_after: None }),
+        RestRequest::DeleteWebhook { .. } => RestOutcome::Done,
         RestRequest::CreateGuildEmoji { .. } => serde_json::from_value::<GuildEmoji>(value)
             .map(RestOutcome::GuildEmojiCreated)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad emoji payload: {e}"), retry_after: None }),
@@ -2819,6 +2842,32 @@ mod tests {
         assert_eq!(delete_emoji.method(), "DELETE");
         assert_eq!(delete_emoji.path("https://x/api"), "https://x/api/guilds/10/emojis/40");
         assert!(matches!(outcome_from_json(&delete_emoji, json!({})), RestOutcome::Done));
+
+        let fetch_webhooks = RestRequest::FetchGuildWebhooks { guild_id: 10 };
+        assert_eq!(fetch_webhooks.method(), "GET");
+        assert_eq!(fetch_webhooks.path("https://x/api"), "https://x/api/guilds/10/webhooks");
+        match outcome_from_json(
+            &fetch_webhooks,
+            json!([{"id": "70", "guild_id": "10", "channel_id": "11", "type": 1, "name": "Alerts", "avatar": null, "token": "sekret"}]),
+        ) {
+            RestOutcome::GuildWebhooks(list) => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].name.as_deref(), Some("Alerts"));
+                assert_eq!(list[0].token.as_deref(), Some("sekret"));
+            }
+            other => panic!("expected webhooks, got {other:?}"),
+        }
+        let create_webhook = RestRequest::CreateWebhook { channel_id: 11, name: "Alerts".into() };
+        assert_eq!(create_webhook.method(), "POST");
+        assert_eq!(create_webhook.path("https://x/api"), "https://x/api/channels/11/webhooks");
+        match create_webhook.body() {
+            RequestBody::Json(body) => assert_eq!(body["name"], "Alerts"),
+            _ => panic!("expected a JSON body"),
+        }
+        let delete_webhook = RestRequest::DeleteWebhook { webhook_id: 70 };
+        assert_eq!(delete_webhook.method(), "DELETE");
+        assert_eq!(delete_webhook.path("https://x/api"), "https://x/api/webhooks/70");
+        assert!(matches!(outcome_from_json(&delete_webhook, json!({})), RestOutcome::Done));
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

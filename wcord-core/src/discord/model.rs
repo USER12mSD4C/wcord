@@ -996,6 +996,29 @@ pub struct GuildEmoji {
     pub available: Option<bool>,
 }
 
+/// One webhook (incoming by default). `token` is only present on
+/// creation responses and for webhooks owned by our own application.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Webhook {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub channel_id: Option<Snowflake>,
+    #[serde(default)]
+    pub user: Option<Box<User>>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    /// 1 incoming, 2 channel following, 3 GitHub, 4 Bluesky.
+    #[serde(default)]
+    pub r#type: u8,
+}
+
 /// One soundboard sound of a guild.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SoundboardSound {

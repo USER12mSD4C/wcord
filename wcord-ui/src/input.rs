@@ -2030,6 +2030,7 @@ impl WcordApp {
                 settings.name_focused = false;
                 settings.channel_focused = false;
                 settings.member_query_focused = false;
+                settings.webhook_name_focused = false;
             }
             return;
         }
@@ -3454,6 +3455,7 @@ impl WcordApp {
                         settings.name_focused
                             || settings.channel_focused
                             || settings.member_query_focused
+                            || settings.webhook_name_focused
                             || settings.edit_focus != 0
                             || settings.role_focus != 0,
                         settings.editing_channel.is_some()
@@ -3475,6 +3477,7 @@ impl WcordApp {
                     settings.name_focused = false;
                     settings.channel_focused = false;
                     settings.member_query_focused = false;
+                    settings.webhook_name_focused = false;
                     settings.edit_focus = 0;
                     settings.role_focus = 0;
                 }
@@ -3498,7 +3501,9 @@ impl WcordApp {
                     )
                 })
                 .unwrap_or((false, false, 0, 0, false));
-            if member_focused {
+            if self.server_settings.as_ref().map(|s| s.webhook_name_focused).unwrap_or(false) {
+                self.submit_webhook_create();
+            } else if member_focused {
                 if let Some(settings) = &mut self.server_settings {
                     settings.member_query_focused = false;
                 }
@@ -3531,6 +3536,8 @@ impl WcordApp {
                 Some(&mut settings.name)
             } else if settings.channel_focused {
                 Some(&mut settings.channel_name)
+            } else if settings.webhook_name_focused {
+                Some(&mut settings.webhook_name)
             } else if settings.member_query_focused {
                 Some(&mut settings.member_query)
             } else {
@@ -3563,6 +3570,7 @@ impl WcordApp {
                     settings.name_focused = false;
                     settings.channel_focused = false;
                     settings.member_query_focused = false;
+                    settings.webhook_name_focused = false;
                 }
                 if tab == ServerSettingsTab::Invites {
                     self.fetch_server_invites();
@@ -3573,12 +3581,16 @@ impl WcordApp {
                 if tab == ServerSettingsTab::AuditLog {
                     self.fetch_audit_log();
                 }
+                if tab == ServerSettingsTab::Webhooks {
+                    self.fetch_server_webhooks();
+                }
             }
             Action::FocusName => {
                 if let Some(settings) = &mut self.server_settings {
                     settings.name_focused = true;
                     settings.channel_focused = false;
                     settings.member_query_focused = false;
+                    settings.webhook_name_focused = false;
                 }
             }
             Action::FocusChannel => {
@@ -3586,6 +3598,7 @@ impl WcordApp {
                     settings.channel_focused = true;
                     settings.name_focused = false;
                     settings.member_query_focused = false;
+                    settings.webhook_name_focused = false;
                 }
             }
             Action::SaveName => self.save_server_name(),
@@ -3681,6 +3694,47 @@ impl WcordApp {
             Action::CreateInvite => self.create_server_invite(),
             Action::FetchInvites => self.fetch_server_invites(),
             Action::FetchBans => self.fetch_server_bans(),
+            Action::FetchWebhooks => self.fetch_server_webhooks(),
+            Action::StartWebhookCreate => self.start_webhook_create(),
+            Action::PickWebhookChannel(channel_id) => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.webhook_channel = Some(channel_id);
+                    settings.webhook_name_focused = true;
+                    settings.name_focused = false;
+                    settings.channel_focused = false;
+                    settings.member_query_focused = false;
+                }
+                self.dirty = true;
+            }
+            Action::CancelWebhookCreate => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.webhook_picking = false;
+                    settings.webhook_channel = None;
+                    settings.webhook_name_focused = false;
+                }
+                self.dirty = true;
+            }
+            Action::FocusWebhookName => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.webhook_name_focused = true;
+                    settings.name_focused = false;
+                    settings.channel_focused = false;
+                    settings.member_query_focused = false;
+                }
+            }
+            Action::SubmitWebhookCreate => self.submit_webhook_create(),
+            Action::DeleteWebhook(webhook_id) => self.delete_webhook(webhook_id),
+            Action::CopyWebhookUrl(webhook_id) => {
+                let url = self.server_settings.as_ref().and_then(|settings| {
+                    settings.webhooks.iter().find(|w| w.id == webhook_id).and_then(|w| {
+                        w.token.as_ref().map(|token| format!("https://discord.com/api/webhooks/{}/{token}", w.id))
+                    })
+                });
+                match url {
+                    Some(url) => self.copy_text(&url),
+                    None => self.toast_text("webhook URL unavailable"),
+                }
+            }
             Action::LoadMoreBans => self.load_more_bans(),
             Action::FetchAuditLog => self.fetch_audit_log(),
             Action::LoadMoreAudit => self.load_more_audit(),
@@ -3691,6 +3745,7 @@ impl WcordApp {
                     settings.member_query_focused = true;
                     settings.name_focused = false;
                     settings.channel_focused = false;
+                    settings.webhook_name_focused = false;
                 }
             }
             Action::ViewMember(user_id) => {
@@ -8055,6 +8110,107 @@ mod tests {
     }
 
     #[test]
+    fn webhooks_tab_create_and_delete_flow() {
+        use crate::app::{Pending, ServerSettingsAction, ServerSettingsTab};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User, Webhook};
+        use wcord_core::discord::RestOutcome;
+
+        fn webhooks_app(with_power: bool) -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let my_roles = if with_power {
+                serde_json::json!(["20"])
+            } else {
+                serde_json::json!([])
+            };
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "83", "name": "Hooks",
+                "channels": [
+                    {"id": "61", "type": 0, "name": "chat", "guild_id": "83", "position": 0},
+                    {"id": "62", "type": 2, "name": "voice", "guild_id": "83", "position": 1}
+                ],
+                "members": [{"user": {"id": "1", "username": "alice"}, "roles": my_roles}],
+                // MANAGE_WEBHOOKS = 1<<29.
+                "roles": [{"id": "20", "name": "mod", "permissions": "536870912"}]
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+            app.state.me = Some(me);
+            app.open_server_settings(83);
+            app
+        }
+
+        let webhook = |id: u64, name: &str, token: Option<&str>| -> Webhook {
+            serde_json::from_value(serde_json::json!({
+                "id": id.to_string(), "guild_id": "83", "channel_id": "61", "type": 1,
+                "name": name, "token": token
+            }))
+            .unwrap()
+        };
+
+        // No MANAGE_WEBHOOKS: create/delete are no-ops.
+        let mut app = webhooks_app(false);
+        assert!(!app.can_manage_webhooks(83));
+        app.start_webhook_create();
+        assert!(!app.server_settings.as_ref().unwrap().webhook_picking);
+        app.server_settings.as_mut().unwrap().webhooks = vec![webhook(70, "Alerts", None)];
+        app.delete_webhook(70);
+        assert_eq!(app.server_settings.as_ref().unwrap().webhooks.len(), 1);
+
+        let mut app = webhooks_app(true);
+        assert!(app.can_manage_webhooks(83));
+
+        // Opening the tab fetches the guild webhooks.
+        app.run_server_settings_action(ServerSettingsAction::Tab(ServerSettingsTab::Webhooks));
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "webhooks fetch queued");
+        app.handle_rest(
+            {
+                let id = app.pending.iter().find(|(_, p)| matches!(p, Pending::Server)).map(|(id, _)| *id).unwrap();
+                id
+            },
+            RestOutcome::GuildWebhooks(vec![webhook(70, "Alerts", Some("sekret"))]),
+        );
+        assert_eq!(app.server_settings.as_ref().unwrap().webhooks.len(), 1);
+
+        // Create flow: pick channel, name it, submit, outcome appends.
+        app.start_webhook_create();
+        assert!(app.server_settings.as_ref().unwrap().webhook_picking);
+        app.run_server_settings_action(ServerSettingsAction::PickWebhookChannel(61));
+        assert_eq!(app.server_settings.as_ref().unwrap().webhook_channel, Some(61));
+        app.server_settings.as_mut().unwrap().webhook_name.set("Deploy bot");
+        app.submit_webhook_create();
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::CreateWebhook).then_some(*id))
+            .expect("create webhook pending");
+        app.handle_rest(pending_id, RestOutcome::WebhookCreated(Box::new(webhook(71, "Deploy bot", Some("tok2")))));
+        {
+            let settings = app.server_settings.as_ref().unwrap();
+            assert_eq!(settings.webhooks.len(), 2, "created webhook appended");
+            assert!(!settings.webhook_picking, "picker closes on create");
+            assert_eq!(settings.webhooks[1].token.as_deref(), Some("tok2"), "token kept for Copy URL");
+        }
+
+        // Delete is optimistic and rolls back on failure.
+        app.delete_webhook(70);
+        assert_eq!(app.server_settings.as_ref().unwrap().webhooks.len(), 1);
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::DeleteWebhook { .. }).then_some(*id))
+            .expect("delete webhook pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
+        );
+        let settings = app.server_settings.as_ref().unwrap();
+        assert_eq!(settings.webhooks.len(), 2, "failed delete rolls back");
+        assert_eq!(settings.webhooks[0].id, 70, "rollback restores original index");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
@@ -8471,7 +8627,7 @@ mod tests {
         assert!(app.server_settings.is_some());
         app.draw(&mut canvas);
         assert!(app.hit.server_settings_panel.w > 700.0);
-        assert_eq!(app.hit.server_settings_tabs.len(), 8, "overview/channels/roles/invites/bans/audit/emojis/members");
+        assert_eq!(app.hit.server_settings_tabs.len(), 9, "overview/channels/roles/invites/bans/audit/emojis/members/webhooks");
 
         // Channels tab: focus the name field, type, create.
         let (_, channels_tab) = app

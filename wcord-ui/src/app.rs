@@ -226,6 +226,7 @@ pub enum ServerSettingsTab {
     AuditLog,
     Emojis,
     Members,
+    Webhooks,
 }
 
 /// What a server settings row does.
@@ -278,6 +279,14 @@ pub enum ServerSettingsAction {
     KickMember(Snowflake),
     BanMember(Snowflake),
     UnbanMember(Snowflake),
+    FetchWebhooks,
+    StartWebhookCreate,
+    PickWebhookChannel(Snowflake),
+    CancelWebhookCreate,
+    FocusWebhookName,
+    SubmitWebhookCreate,
+    DeleteWebhook(Snowflake),
+    CopyWebhookUrl(Snowflake),
 }
 
 /// Open server settings panel.
@@ -319,6 +328,13 @@ pub struct ServerSettings {
     /// Member search text (Members tab).
     pub member_query: crate::widgets::TextInput,
     pub member_query_focused: bool,
+    /// Webhooks tab state.
+    pub webhooks: Vec<wcord_core::discord::model::Webhook>,
+    pub webhooks_loading: bool,
+    pub webhook_picking: bool,
+    pub webhook_channel: Option<Snowflake>,
+    pub webhook_name: crate::widgets::TextInput,
+    pub webhook_name_focused: bool,
     pub invites: Vec<Invite>,
     pub invites_loading: bool,
     pub bans: Vec<wcord_core::discord::model::GuildBan>,
@@ -663,7 +679,8 @@ pub enum Pending {
     EditEvent,
     DeleteEvent { guild_id: Snowflake, index: usize, event: wcord_core::discord::model::GuildScheduledEvent },
     CreateEmoji,
-    DeleteEmoji { guild_id: Snowflake, index: usize, emoji: wcord_core::discord::model::GuildEmoji },
+    CreateWebhook,
+    DeleteWebhook { index: usize, webhook: wcord_core::discord::model::Webhook },    DeleteEmoji { guild_id: Snowflake, index: usize, emoji: wcord_core::discord::model::GuildEmoji },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -2969,6 +2986,25 @@ impl WcordApp {
                 self.toast_text("event updated");
                 self.dirty = true;
             }
+            RestOutcome::GuildWebhooks(webhooks) => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.webhooks = webhooks;
+                    settings.webhooks_loading = false;
+                }
+                self.dirty = true;
+            }
+            RestOutcome::WebhookCreated(webhook) => {
+                if let Some(settings) = &mut self.server_settings {
+                    if !settings.webhooks.iter().any(|w| w.id == webhook.id) {
+                        settings.webhooks.push((*webhook).clone());
+                    }
+                    settings.webhook_picking = false;
+                    settings.webhook_channel = None;
+                    settings.webhook_name_focused = false;
+                }
+                self.toast_text("webhook created");
+                self.dirty = true;
+            }
             RestOutcome::GuildEmojiCreated(emoji) => {
                 if let Some(settings) = &self.server_settings {
                     let guild_id = settings.guild_id;
@@ -3164,6 +3200,10 @@ impl WcordApp {
                 Pending::DeleteEmoji { emoji, .. } => {
                     self.toast_text(format!("deleted :{}:", emoji.name));
                 }
+                Pending::DeleteWebhook { webhook, .. } => {
+                    let label = webhook.name.clone().unwrap_or_else(|| "webhook".to_string());
+                    self.toast_text(format!("deleted {label}"));
+                }
                 _ => {}
             },
             RestOutcome::Invite(invite) => {
@@ -3267,6 +3307,12 @@ impl WcordApp {
                         if let Some(prev) = prev_state {
                             guild.voice_states.push(prev.clone());
                         }
+                    }
+                }
+                if let Pending::DeleteWebhook { index, webhook } = &pending {
+                    if let Some(settings) = &mut self.server_settings {
+                        let at = (*index).min(settings.webhooks.len());
+                        settings.webhooks.insert(at, webhook.clone());
                     }
                 }
                 if let Pending::DeleteEmoji { guild_id, index, emoji } = &pending {
@@ -5332,6 +5378,72 @@ impl WcordApp {
         self.request(
             Pending::DeleteEmoji { guild_id, index, emoji },
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id },
+        );
+    }
+
+    /// Whether our member can manage webhooks (MANAGE_WEBHOOKS or
+    /// ADMINISTRATOR, or the guild owner).
+    pub fn can_manage_webhooks(&self, guild_id: Snowflake) -> bool {
+        self.guild_perm_check(guild_id, (1u64 << 29) | (1 << 3))
+    }
+
+    pub fn fetch_server_webhooks(&mut self) {
+        let Some(settings) = &mut self.server_settings else { return };
+        settings.webhooks_loading = true;
+        let guild_id = settings.guild_id;
+        self.request(Pending::Server, RestRequest::FetchGuildWebhooks { guild_id });
+    }
+
+    /// Begin webhook creation: channel picker first.
+    pub fn start_webhook_create(&mut self) {
+        let Some(guild_id) = self.server_settings.as_ref().map(|s| s.guild_id) else { return };
+        if !self.can_manage_webhooks(guild_id) {
+            return;
+        }
+        let Some(settings) = &mut self.server_settings else { return };
+        settings.webhook_picking = true;
+        settings.webhook_channel = None;
+        settings.webhook_name_focused = false;
+        self.dirty = true;
+    }
+
+    /// Submit webhook creation for the picked channel.
+    pub fn submit_webhook_create(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let Some(channel_id) = settings.webhook_channel else { return };
+        let name = settings.webhook_name.text.trim().to_string();
+        let name = if name.is_empty() {
+            self.state
+                .guilds
+                .get(&settings.guild_id)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| "webhook".to_string())
+        } else {
+            name
+        };
+        self.request(
+            Pending::CreateWebhook,
+            RestRequest::CreateWebhook { channel_id, name },
+        );
+    }
+
+    /// Delete a webhook (optimistic removal; rolled back on failure).
+    pub fn delete_webhook(&mut self, webhook_id: Snowflake) {
+        let Some(guild_id) = self.server_settings.as_ref().map(|s| s.guild_id) else { return };
+        if !self.can_manage_webhooks(guild_id) {
+            return;
+        }
+        let Some(settings) = &mut self.server_settings else { return };
+        let removed = settings
+            .webhooks
+            .iter()
+            .position(|w| w.id == webhook_id)
+            .map(|index| (index, settings.webhooks.remove(index)));
+        let Some((index, webhook)) = removed else { return };
+        self.dirty = true;
+        self.request(
+            Pending::DeleteWebhook { index, webhook },
+            RestRequest::DeleteWebhook { webhook_id },
         );
     }
 

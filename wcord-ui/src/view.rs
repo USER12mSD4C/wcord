@@ -5055,6 +5055,7 @@ impl WcordApp {
             (ServerSettingsTab::AuditLog, "Audit Log"),
             (ServerSettingsTab::Emojis, "Emojis"),
             (ServerSettingsTab::Members, "Members"),
+            (ServerSettingsTab::Webhooks, "Webhooks"),
         ];
         let mut tab_y = nav.y + 66.0;
         for (tab, label) in tabs {
@@ -5080,6 +5081,7 @@ impl WcordApp {
             ServerSettingsTab::AuditLog => "Audit Log",
             ServerSettingsTab::Emojis => "Emojis",
             ServerSettingsTab::Members => "Members",
+            ServerSettingsTab::Webhooks => "Webhooks",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
         paint.rect(Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0), with_alpha(self.theme.border, 0.8));
@@ -5791,6 +5793,145 @@ impl WcordApp {
                     }
                     if !sub.is_empty() {
                         paint.text_top(row.x + 50.0, row.y + 26.0, &sub, 11.0, self.theme.text_muted, false);
+                    }
+                }
+            }
+            ServerSettingsTab::Webhooks => {
+                let moderator = self.can_manage_webhooks(settings.guild_id);
+                if settings.webhook_picking {
+                    if let Some(channel_id) = settings.webhook_channel {
+                        // Name step: picked channel + name field + create.
+                        let channel_name = self.state.channel_name(channel_id);
+                        paint.text_top(content.x + 4.0, y + 2.0, &format!("Channel: {channel_name}"), 12.0, self.theme.text_normal, false);
+                        y += 30.0;
+                        let name_rect = Rect::new(content.x, y, (content.w - 160.0).max(160.0), 32.0);
+                        paint.rounded(name_rect, 6.0, self.theme.background_input);
+                        paint.bordered(
+                            name_rect,
+                            6.0,
+                            [0.0; 4],
+                            1.0,
+                            if settings.webhook_name_focused { self.theme.accent } else { with_alpha(self.theme.border, 0.8) },
+                        );
+                        let shown = display_text(&settings.webhook_name.text);
+                        if shown.is_empty() {
+                            paint.text_top(name_rect.x + 10.0, name_rect.y + 9.0, "Webhook name", 12.0, self.theme.text_muted, false);
+                        } else {
+                            paint.text_clipped(name_rect.x + 10.0, name_rect.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, name_rect.w - 20.0);
+                        }
+                        self.hit.server_settings_rows.push((ServerSettingsAction::FocusWebhookName, name_rect));
+                        let create_btn = Rect::new(name_rect.right() + 8.0, y, 120.0, 32.0);
+                        paint.rounded(create_btn, 6.0, self.theme.accent);
+                        paint.centered_text(create_btn.x + create_btn.w / 2.0, create_btn.y + 21.0, "Create", 12.0, [1.0; 4], true);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::SubmitWebhookCreate, create_btn));
+                        max_y = max_y.max(create_btn.bottom());
+                        y += 44.0;
+                        let back = Rect::new(content.x, y, 100.0, 28.0);
+                        paint.rounded(back, 6.0, self.theme.background_selected);
+                        paint.centered_text(back.x + back.w / 2.0, back.y + 18.0, "Back", 12.0, self.theme.text_normal, false);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::CancelWebhookCreate, back));
+                        max_y = max_y.max(back.bottom());
+                        y += 36.0;
+                    } else {
+                        // Channel picker step.
+                        paint.text_top(content.x + 4.0, y + 2.0, "Pick a channel for the webhook:", 12.0, self.theme.text_muted, false);
+                        y += 28.0;
+                        let channels: Vec<(Snowflake, String)> = self
+                            .state
+                            .guild_channels(settings.guild_id)
+                            .into_iter()
+                            .filter_map(|cid| {
+                                self.state
+                                    .channel(cid)
+                                    .filter(|c| matches!(c.kind, wcord_core::discord::model::CHANNEL_TEXT | wcord_core::discord::model::CHANNEL_ANNOUNCEMENT | wcord_core::discord::model::CHANNEL_FORUM))
+                                    .map(|c| (cid, c.display_name(self.state.me.as_ref())))
+                            })
+                            .collect();
+                        if channels.is_empty() {
+                            paint.text_top(content.x + 4.0, y, "No text channels available.", 12.0, self.theme.text_muted, false);
+                            y += 22.0;
+                        }
+                        for (channel_id, label) in &channels {
+                            let row = Rect::new(content.x, y, (content.w - 120.0).max(160.0), 30.0);
+                            y += 33.0;
+                            max_y = max_y.max(row.bottom());
+                            if row.bottom() < content.y || row.y > content.bottom() {
+                                continue;
+                            }
+                            if hovered(self.mouse, row) {
+                                paint.rounded(row, 5.0, self.theme.background_hover);
+                            }
+                            paint.text_clipped(row.x + 10.0, row.y + 8.0, label, 12.0, self.theme.text_normal, false, row.w - 20.0);
+                            self.hit.server_settings_rows.push((ServerSettingsAction::PickWebhookChannel(*channel_id), row));
+                        }
+                        let back = Rect::new(content.x, y, 100.0, 28.0);
+                        paint.rounded(back, 6.0, self.theme.background_selected);
+                        paint.centered_text(back.x + back.w / 2.0, back.y + 18.0, "Back", 12.0, self.theme.text_normal, false);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::CancelWebhookCreate, back));
+                        max_y = max_y.max(back.bottom());
+                        y += 36.0;
+                    }
+                } else {
+                    let refresh = Rect::new(content.x, y, 100.0, 30.0);
+                    paint.rounded(refresh, 6.0, self.theme.background_hover);
+                    paint.centered_text(refresh.x + refresh.w / 2.0, refresh.y + 7.0, "Refresh", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::FetchWebhooks, refresh));
+                    if moderator {
+                        let create = Rect::new(content.x + 108.0, y, 130.0, 30.0);
+                        paint.rounded(create, 6.0, self.theme.accent);
+                        paint.centered_text(create.x + create.w / 2.0, create.y + 19.0, "Create webhook", 12.0, [1.0; 4], true);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::StartWebhookCreate, create));
+                    }
+                    y += 42.0;
+                    if settings.webhooks_loading {
+                        paint.text_top(content.x + 4.0, y, "Loading...", 12.0, self.theme.text_muted, false);
+                        y += 22.0;
+                    } else if settings.webhooks.is_empty() {
+                        paint.text_top(content.x + 4.0, y, "No webhooks.", 12.0, self.theme.text_muted, false);
+                        y += 22.0;
+                    }
+                    for webhook in &settings.webhooks {
+                        let row = Rect::new(content.x, y, content.w, 48.0);
+                        y += 50.0;
+                        max_y = max_y.max(row.bottom());
+                        if row.bottom() < content.y || row.y > content.bottom() {
+                            continue;
+                        }
+                        if hovered(self.mouse, row) {
+                            paint.rounded(row, 5.0, self.theme.background_hover);
+                        }
+                        let avatar_rect = Rect::new(row.x + 8.0, row.y + 8.0, 32.0, 32.0);
+                        let avatar_url = webhook.avatar.as_ref().map(|a| format!("https://cdn.discordapp.com/avatars/{}/{}.png?size=64", webhook.id, a));
+                        if !self.try_draw_avatar_image(paint, avatar_rect, avatar_url, 16.0) {
+                            paint.circle(Vec2::new(avatar_rect.x + 16.0, avatar_rect.y + 16.0), 16.0, avatar_color(webhook.id));
+                        }
+                        let name = webhook.name.clone().unwrap_or_else(|| format!("Webhook {}", webhook.id));
+                        paint.text_clipped(row.x + 50.0, row.y + 7.0, &name, 13.0, self.theme.text_bright, false, row.w - 240.0);
+                        let channel_label = webhook.channel_id.map(|cid| self.state.channel_name(cid)).unwrap_or_default();
+                        let type_label = match webhook.r#type {
+                            2 => "channel following",
+                            3 => "GitHub",
+                            4 => "Bluesky",
+                            _ => "incoming",
+                        };
+                        let sub = if channel_label.is_empty() {
+                            type_label.to_string()
+                        } else {
+                            format!("{channel_label} · {type_label}")
+                        };
+                        paint.text_clipped(row.x + 50.0, row.y + 27.0, &sub, 11.0, self.theme.text_muted, false, row.w - 240.0);
+                        if webhook.token.is_some() {
+                            let copy = Rect::new(row.right() - 168.0, row.y + 10.0, 76.0, 28.0);
+                            paint.rounded(copy, 6.0, self.theme.background_selected);
+                            paint.centered_text(copy.x + copy.w / 2.0, copy.y + 19.0, "Copy URL", 12.0, self.theme.text_normal, false);
+                            self.hit.server_settings_rows.push((ServerSettingsAction::CopyWebhookUrl(webhook.id), copy));
+                        }
+                        if moderator {
+                            let delete = Rect::new(row.right() - 84.0, row.y + 10.0, 76.0, 28.0);
+                            paint.rounded(delete, 6.0, self.theme.background_selected);
+                            paint.centered_text(delete.x + delete.w / 2.0, delete.y + 19.0, "Delete", 12.0, self.theme.danger, true);
+                            self.hit.server_settings_rows.push((ServerSettingsAction::DeleteWebhook(webhook.id), delete));
+                        }
                     }
                 }
             }
