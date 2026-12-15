@@ -230,6 +230,7 @@ pub enum ServerSettingsAction {
     Tab(ServerSettingsTab),
     FocusName,
     SaveName,
+    ChangeGuildIcon,
     FocusChannel,
     CreateText,
     CreateVoice,
@@ -6542,6 +6543,37 @@ impl WcordApp {
         self.dirty = true;
     }
 
+    /// Pick a new guild icon file (data-URI PATCH, like avatars).
+    pub fn change_guild_icon(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        let current_name = self
+            .state
+            .guilds
+            .get(&guild_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| settings.name.text.trim().to_string());
+        let mut dialog = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = std::path::PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                dialog = dialog.set_directory(pictures);
+            }
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("icon.png").to_string();
+                let icon = wcord_core::discord::rest::avatar_data_uri(&bytes, &name);
+                self.request(
+                    Pending::Server,
+                    RestRequest::GuildEdit { guild_id, name: current_name, icon: Some(icon) },
+                );
+            }
+            Err(error) => self.toast_text(format!("could not read icon file: {error}")),
+        }
+    }
+
     pub fn save_server_name(&mut self) {
         let Some(settings) = &self.server_settings else { return };
         let name = settings.name.text.trim().to_string();
@@ -6549,7 +6581,7 @@ impl WcordApp {
             return;
         }
         let guild_id = settings.guild_id;
-        self.request(Pending::Server, RestRequest::GuildEdit { guild_id, name });
+        self.request(Pending::Server, RestRequest::GuildEdit { guild_id, name, icon: None });
     }
 
     pub fn create_server_channel(&mut self, kind: u8) {

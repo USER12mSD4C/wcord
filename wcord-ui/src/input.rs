@@ -3432,6 +3432,7 @@ impl WcordApp {
                 }
             }
             Action::SaveName => self.save_server_name(),
+            Action::ChangeGuildIcon => self.change_guild_icon(),
             Action::CreateText => self.create_server_channel(wcord_core::discord::model::CHANNEL_TEXT),
             Action::CreateVoice => self.create_server_channel(wcord_core::discord::model::CHANNEL_VOICE),
             Action::DeleteChannel(channel_id) => self.delete_server_channel(channel_id),

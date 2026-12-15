@@ -4821,6 +4821,26 @@ impl WcordApp {
                 paint.centered_text(save.x + save.w / 2.0, save.y + 8.0, "Save", 12.0, [1.0; 4], false);
                 self.hit.server_settings_rows.push((ServerSettingsAction::SaveName, save));
                 y += 52.0;
+                // Guild icon preview + change (data-URI PATCH).
+                let icon_rect = Rect::new(content.x + 4.0, y, 48.0, 48.0);
+                let guild_icon = self.state.guilds.get(&settings.guild_id).and_then(|g| crate::media::guild_icon_url(g, 128));
+                if !self.try_draw_avatar_image(paint, icon_rect, guild_icon, 24.0) {
+                    let center = Vec2::new(icon_rect.x + 24.0, icon_rect.y + 24.0);
+                    paint.circle(center, 24.0, self.theme.background_hover);
+                    let initials = self
+                        .state
+                        .guilds
+                        .get(&settings.guild_id)
+                        .map(|g| g.initials())
+                        .unwrap_or_else(|| "?".to_string());
+                    paint.centered_text(center.x, center.y - 6.0, &initials, 15.0, [1.0; 4], false);
+                }
+                paint.text_top(icon_rect.right() + 12.0, y + 4.0, "Server icon", 13.0, self.theme.text_bright, false);
+                let change = Rect::new(icon_rect.right() + 12.0, y + 24.0, 116.0, 30.0);
+                paint.rounded(change, 6.0, self.theme.background_selected);
+                paint.centered_text(change.x + change.w / 2.0, change.y + 19.0, "Change icon", 12.0, self.theme.text_normal, false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::ChangeGuildIcon, change));
+                y += 64.0;
                 let members = self.state.guilds.get(&settings.guild_id).map(|g| g.members.len()).unwrap_or(0);
                 let channels = self.state.guild_channels(settings.guild_id).len();
                 paint.text_top(content.x + 4.0, y, &format!("Server ID: {}", settings.guild_id), 12.0, self.theme.text_normal, false);

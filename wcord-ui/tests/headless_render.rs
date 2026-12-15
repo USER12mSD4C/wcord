@@ -1995,6 +1995,24 @@ fn forum_post_row_shows_applied_tag_names() {
 }
 
 #[test]
+fn server_settings_overview_shows_icon_change() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    app.open_server_settings(10);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Server icon"), "{text}");
+    assert!(text.contains("Change icon"), "{text}");
+    assert!(
+        app.hit.server_settings_rows.iter().any(|(action, _)| *action == wcord_ui::app::ServerSettingsAction::ChangeGuildIcon),
+        "change-icon button is clickable"
+    );
+}
+
+#[test]
 fn component_embed_draws_its_container_blocks() {
     let mut app = test_app();
     app.screen = Screen::Main;

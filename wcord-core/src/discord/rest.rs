@@ -126,7 +126,7 @@ pub enum RestRequest {
     /// A page of guild members, ordered by user id.
     FetchGuildMembers { guild_id: Snowflake, after: Option<Snowflake>, limit: u16 },
 
-    GuildEdit { guild_id: Snowflake, name: String },
+    GuildEdit { guild_id: Snowflake, name: String, icon: Option<String> },
     CreateGuildChannel { guild_id: Snowflake, name: String, kind: u8 },
     /// Edit a channel's name, topic, slowmode and permission overwrites.
     EditChannel {
@@ -680,7 +680,13 @@ impl RestRequest {
                 }
                 RequestBody::Json(body)
             }
-            RestRequest::GuildEdit { name, .. } => RequestBody::Json(json!({ "name": name })),
+            RestRequest::GuildEdit { name, icon, .. } => {
+                let mut body = json!({ "name": name });
+                if let Some(icon) = icon {
+                    body["icon"] = json!(icon);
+                }
+                RequestBody::Json(body)
+            }
             RestRequest::CreateGuildChannel { name, kind, .. } => {
                 RequestBody::Json(json!({ "name": name, "type": kind }))
             }
@@ -2169,11 +2175,23 @@ mod tests {
 
     #[test]
     fn server_management_requests_use_admin_endpoints() {
-        let edit = RestRequest::GuildEdit { guild_id: 10, name: "New".into() };
+        let edit = RestRequest::GuildEdit { guild_id: 10, name: "New".into(), icon: None };
         assert_eq!(edit.method(), "PATCH");
         assert_eq!(edit.path("https://x/api"), "https://x/api/guilds/10");
         match edit.body() {
-            RequestBody::Json(body) => assert_eq!(body["name"], "New"),
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "New");
+                assert!(body.get("icon").is_none(), "no icon field without an icon change");
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        let edit_icon = RestRequest::GuildEdit {
+            guild_id: 10,
+            name: "New".into(),
+            icon: Some(avatar_data_uri(b"hi", "icon.png")),
+        };
+        match edit_icon.body() {
+            RequestBody::Json(body) => assert_eq!(body["icon"], "data:image/png;base64,aGk="),
             _ => panic!("expected a JSON body"),
         }
         let create = RestRequest::CreateGuildChannel { guild_id: 10, name: "general".into(), kind: 0 };
