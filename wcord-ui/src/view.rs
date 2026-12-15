@@ -5606,6 +5606,16 @@ impl WcordApp {
                 paint.rounded(refresh, 6.0, self.theme.background_hover);
                 paint.centered_text(refresh.x + refresh.w / 2.0, refresh.y + 7.0, "Refresh", 12.0, self.theme.text_normal, false);
                 self.hit.server_settings_rows.push((ServerSettingsAction::FetchAuditLog, refresh));
+                let filter_label = crate::app::AUDIT_ACTION_FILTERS
+                    .get(settings.audit_filter_idx as usize)
+                    .map(|(_, label)| *label)
+                    .unwrap_or("All actions");
+                let filter_text = format!("Action: {filter_label} >");
+                let filter_w = (text_width(&filter_text, 11.0, false) + 16.0).max(120.0);
+                let filter = Rect::new(refresh.right() + 8.0, y, filter_w, 30.0);
+                paint.rounded(filter, 6.0, self.theme.background_selected);
+                paint.centered_text(filter.x + filter.w / 2.0, filter.y + 20.0, &filter_text, 11.0, self.theme.text_normal, false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::CycleAuditFilter, filter));
                 y += 42.0;
                 if settings.audit_loading {
                     paint.text_top(content.x + 4.0, y, "Loading...", 12.0, self.theme.text_muted, false);

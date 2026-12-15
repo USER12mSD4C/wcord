@@ -270,6 +270,7 @@ pub enum ServerSettingsAction {
     LoadMoreBans,
     FetchAuditLog,
     LoadMoreAudit,
+    CycleAuditFilter,
     UploadEmoji,
     DeleteEmoji(Snowflake),
     FocusMemberQuery,
@@ -349,6 +350,8 @@ pub struct ServerSettings {
     pub bans_loading: bool,
     pub audit_entries: Vec<wcord_core::discord::model::AuditLogEntry>,
     pub audit_loading: bool,
+    /// Index into AUDIT_ACTION_FILTERS (0 = all actions).
+    pub audit_filter_idx: u8,
     pub scroll: f32,
     pub max_scroll: f32,
 }
@@ -420,6 +423,24 @@ pub fn sanitize_emoji_name(raw: &str) -> String {
 /// Normalize a user-entered event time to ISO-8601 UTC:
 /// `YYYY-MM-DDTHH:MM` gains `:00Z`, `...THH:MM:SS` gains `Z`;
 /// already-suffixed values pass through. None when malformed.
+/// Audit-log action filters offered in the Audit Log tab, in cycle
+/// order: (action_type, label). None = all actions.
+pub const AUDIT_ACTION_FILTERS: [(Option<u32>, &str); 13] = [
+    (None, "All actions"),
+    (Some(3), "Channel updated"),
+    (Some(2), "Channel created"),
+    (Some(4), "Channel deleted"),
+    (Some(1), "Server updated"),
+    (Some(8), "Member kicked"),
+    (Some(10), "Member banned"),
+    (Some(11), "Member unbanned"),
+    (Some(12), "Member updated"),
+    (Some(17), "Role created"),
+    (Some(18), "Role updated"),
+    (Some(19), "Role deleted"),
+    (Some(29), "Message deleted"),
+];
+
 pub fn normalize_event_time(raw: &str) -> Option<String> {
     let s = raw.trim();
     let bytes = s.as_bytes();
@@ -7663,13 +7684,32 @@ impl WcordApp {
         );
     }
 
+    /// Current audit action filter (None = all actions).
+    pub fn audit_action_filter(&self) -> Option<u32> {
+        self.server_settings
+            .as_ref()
+            .and_then(|settings| AUDIT_ACTION_FILTERS.get(settings.audit_filter_idx as usize))
+            .and_then(|(action_type, _)| *action_type)
+    }
+
+    /// Advance the audit action filter and refetch from the top.
+    pub fn cycle_audit_filter(&mut self) {
+        if let Some(settings) = &mut self.server_settings {
+            let next = (settings.audit_filter_idx as usize + 1) % AUDIT_ACTION_FILTERS.len();
+            settings.audit_filter_idx = next as u8;
+        }
+        self.fetch_audit_log();
+    }
+
     pub fn fetch_audit_log(&mut self) {
         let Some(settings) = &mut self.server_settings else { return };
         settings.audit_loading = true;
+        settings.audit_entries.clear();
         let guild_id = settings.guild_id;
+        let action_type = self.audit_action_filter();
         self.request(
             Pending::AuditFetch { append: false },
-            RestRequest::FetchAuditLog { guild_id, before: None },
+            RestRequest::FetchAuditLog { guild_id, before: None, action_type, user_id: None },
         );
     }
 
@@ -7682,9 +7722,10 @@ impl WcordApp {
         }
         settings.audit_loading = true;
         let guild_id = settings.guild_id;
+        let action_type = self.audit_action_filter();
         self.request(
             Pending::AuditFetch { append: true },
-            RestRequest::FetchAuditLog { guild_id, before: Some(last) },
+            RestRequest::FetchAuditLog { guild_id, before: Some(last), action_type, user_id: None },
         );
     }
 

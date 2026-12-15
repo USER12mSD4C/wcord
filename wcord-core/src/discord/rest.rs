@@ -187,7 +187,7 @@ pub enum RestRequest {
     },
     DeleteGuildSticker { guild_id: Snowflake, sticker_id: Snowflake },
     DeleteGuildEmoji { guild_id: Snowflake, emoji_id: Snowflake },
-    FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake> },
+    FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake>, action_type: Option<u32>, user_id: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
     FetchScheduledEvents { guild_id: Snowflake },
     DeleteInvite { code: String },
@@ -542,10 +542,16 @@ impl RestRequest {
                 }
                 url
             }
-            RestRequest::FetchAuditLog { guild_id, before } => {
+            RestRequest::FetchAuditLog { guild_id, before, action_type, user_id } => {
                 let mut url = format!("{api_base}/guilds/{guild_id}/audit-logs?limit=50");
                 if let Some(before) = before {
                     url.push_str(&format!("&before={before}"));
+                }
+                if let Some(action_type) = action_type {
+                    url.push_str(&format!("&action_type={action_type}"));
+                }
+                if let Some(user_id) = user_id {
+                    url.push_str(&format!("&user_id={user_id}"));
                 }
                 url
             }
@@ -2786,11 +2792,11 @@ mod tests {
         assert_eq!(unban.method(), "DELETE");
         assert_eq!(unban.path("https://x/api"), "https://x/api/guilds/10/bans/42");
 
-        let audit = RestRequest::FetchAuditLog { guild_id: 10, before: None };
+        let audit = RestRequest::FetchAuditLog { guild_id: 10, before: None, action_type: None, user_id: None };
         assert_eq!(audit.method(), "GET");
         assert_eq!(audit.path("https://x/api"), "https://x/api/guilds/10/audit-logs?limit=50");
-        let audit_more = RestRequest::FetchAuditLog { guild_id: 10, before: Some(99) };
-        assert_eq!(audit_more.path("https://x/api"), "https://x/api/guilds/10/audit-logs?limit=50&before=99");
+        let audit_more = RestRequest::FetchAuditLog { guild_id: 10, before: Some(99), action_type: Some(3), user_id: Some(7) };
+        assert_eq!(audit_more.path("https://x/api"), "https://x/api/guilds/10/audit-logs?limit=50&before=99&action_type=3&user_id=7");
         match outcome_from_json(
             &audit,
             json!({

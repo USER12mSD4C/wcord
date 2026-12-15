@@ -2385,7 +2385,7 @@ fn stickers_tab_lists_stickers_and_form() {
 
 #[test]
 fn audit_log_tab_lists_entries_with_changes() {
-    use wcord_ui::app::ServerSettingsTab;
+    use wcord_ui::app::{ServerSettingsAction, ServerSettingsTab};
 
     let mut app = test_app();
     app.screen = Screen::Main;
@@ -2414,6 +2414,13 @@ fn audit_log_tab_lists_entries_with_changes() {
     assert!(text.contains("general"), "target channel name:\n{text}");
     assert!(text.contains("name: chat"), "change summary:\n{text}");
     assert!(text.contains("12-20 18:00"), "snowflake time:\n{text}");
+
+    // The action filter pill shows the current filter.
+    assert!(text.contains("Action: All actions >"), "filter pill:\n{text}");
+    assert!(
+        app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::CycleAuditFilter)),
+        "filter pill hitbox"
+    );
 }
 
 #[test]

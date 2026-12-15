@@ -3764,6 +3764,7 @@ impl WcordApp {
             Action::LoadMoreBans => self.load_more_bans(),
             Action::FetchAuditLog => self.fetch_audit_log(),
             Action::LoadMoreAudit => self.load_more_audit(),
+            Action::CycleAuditFilter => self.cycle_audit_filter(),
             Action::UploadEmoji => self.pick_emoji_file(),
             Action::DeleteEmoji(emoji_id) => self.delete_emoji(emoji_id),
             Action::FocusMemberQuery => {
@@ -8317,6 +8318,41 @@ mod tests {
         );
         assert_eq!(app.state.guilds[&84].stickers.len(), 2, "failed delete rolls back");
         assert_eq!(app.state.guilds[&84].stickers[0].id, 90, "rollback restores index");
+    }
+
+    #[test]
+    fn audit_filter_cycles_and_refetches() {
+        use crate::app::{AUDIT_ACTION_FILTERS, Pending};
+        use wcord_core::discord::model::AuditLogEntry;
+
+        let mut app = chat_app();
+        app.open_server_settings(10);
+        let entry: AuditLogEntry = serde_json::from_value(serde_json::json!({
+            "id": "100", "target_id": "11", "action_type": 3, "user_id": "1", "changes": []
+        }))
+        .unwrap();
+        app.server_settings.as_mut().unwrap().audit_entries = vec![entry];
+        assert_eq!(app.audit_action_filter(), None, "starts unfiltered");
+
+        app.cycle_audit_filter();
+        {
+            let settings = app.server_settings.as_ref().unwrap();
+            assert_eq!(settings.audit_filter_idx, 1);
+            assert!(settings.audit_entries.is_empty(), "entries cleared for refetch");
+            assert!(settings.audit_loading);
+        }
+        assert_eq!(app.audit_action_filter(), AUDIT_ACTION_FILTERS[1].0);
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::AuditFetch { append: false })),
+            "refetch queued on cycle"
+        );
+
+        // Cycling through every filter wraps back to all actions.
+        for _ in 1..AUDIT_ACTION_FILTERS.len() {
+            app.cycle_audit_filter();
+        }
+        assert_eq!(app.server_settings.as_ref().unwrap().audit_filter_idx, 0);
+        assert_eq!(app.audit_action_filter(), None);
     }
 
     #[test]
