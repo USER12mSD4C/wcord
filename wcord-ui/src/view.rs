@@ -9718,8 +9718,44 @@ impl WcordApp {
                 let camera = self.config.camera.clone().unwrap_or_else(|| "First available".into());
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleCamera, "Camera", &camera, false);
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleCameraResolution, "Camera resolution", &format!("{}p", self.config.camera_height), false);
-                self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::TogglePttMode, "Voice mode", if self.config.ptt_mode { "Push to talk" } else { "Open mic" }, false);
-                if self.config.ptt_mode {
+                let voice_mode_label = match self.config.voice_mode.as_str() {
+                    "ptt" => "Push to talk",
+                    "activity" => "Voice activity",
+                    _ => "Open mic",
+                };
+                self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleVoiceMode, "Voice mode", voice_mode_label, false);
+                if self.config.voice_mode == "activity" {
+                    let sens_row = Rect::new(content.x, y, content.w, 36.0);
+                    if sens_row.y >= content.y && sens_row.bottom() <= content.bottom() {
+                        paint.text_in(
+                            Rect::new(sens_row.x + 4.0, sens_row.y, 170.0, sens_row.h),
+                            "Sensitivity",
+                            14.0,
+                            self.theme.text_normal,
+                            false,
+                            170.0,
+                        );
+                        let track = Rect::new(sens_row.x + 180.0, sens_row.y + 15.0, 220.0, 6.0);
+                        paint.rounded(track, 3.0, self.theme.background_tertiary);
+                        let frac = self.config.voice_threshold.clamp(0.0, 1.0);
+                        if frac > 0.0 {
+                            paint.rounded(Rect::new(track.x, track.y, track.w * frac, track.h), 3.0, self.theme.accent);
+                        }
+                        paint.circle(Vec2::new(track.x + track.w * frac, track.y + 3.0), 6.0, self.theme.text_bright);
+                        paint.text_top(
+                            track.right() + 12.0,
+                            sens_row.y + 9.0,
+                            &format!("{}%", (frac * 100.0).round() as u32),
+                            12.0,
+                            self.theme.text_muted,
+                            false,
+                        );
+                        self.hit.settings_sensitivity = Rect::new(track.x, track.y - 8.0, track.w, 22.0);
+                    }
+                    max_y = max_y.max(sens_row.bottom());
+                    y = sens_row.bottom() + 4.0;
+                }
+                if self.config.voice_mode == "ptt" {
                     let ptt_label = crate::app::PTT_KEYS
                         .iter()
                         .find(|(id, _)| *id == self.config.ptt_key)

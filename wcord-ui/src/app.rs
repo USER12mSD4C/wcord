@@ -72,7 +72,7 @@ pub enum SettingsEntry {
     CycleInput,
     CycleCamera,
     CycleCameraResolution,
-    TogglePttMode,
+    CycleVoiceMode,
     CyclePttKey,
     RefreshDevices,
     Logout,
@@ -1212,6 +1212,7 @@ pub struct Hitboxes {
     pub settings_rows: Vec<(usize, Rect)>,
     /// Media-volume slider track in Settings → Voice & Video.
     pub settings_volume: Rect,
+    pub settings_sensitivity: Rect,
     pub search_panel: Rect,
     pub search_input: Rect,
     pub search_rows: Vec<(usize, Rect)>,
@@ -1395,6 +1396,7 @@ pub struct WcordApp {
     pub volume_drag_user: Option<Snowflake>,
     /// Settings media-volume slider drag state.
     pub settings_volume_drag: bool,
+    pub settings_sensitivity_drag: bool,
     /// Image-viewer pan drag state.
     pub viewer_dragging: bool,
     pub viewer_drag_last: Option<Vec2>,
@@ -1703,6 +1705,7 @@ impl WcordApp {
             user_volumes: std::collections::HashMap::new(),
             volume_drag_user: None,
             settings_volume_drag: false,
+            settings_sensitivity_drag: false,
             viewer_dragging: false,
             viewer_drag_last: None,
             viewer_drag_moved: false,
@@ -2073,6 +2076,45 @@ impl WcordApp {
     }
 
     /// Settings slider drag update: map pointer x onto the track.
+    /// Push the configured voice mode to the voice worker.
+    pub fn apply_voice_mode(&self) {
+        match self.config.voice_mode.as_str() {
+            "ptt" => {
+                self.network.voice_set_activation(None);
+                self.network.voice_set_ptt(false);
+            }
+            "activity" => {
+                self.network.voice_set_ptt(true);
+                self.network.voice_set_activation(Some(self.config.voice_threshold));
+            }
+            _ => {
+                self.network.voice_set_ptt(true);
+                self.network.voice_set_activation(None);
+            }
+        }
+    }
+
+    /// Set voice-activity sensitivity (0.0..=1.0) and push it live.
+    pub fn set_voice_threshold(&mut self, threshold: f32) {
+        self.config.voice_threshold = threshold.clamp(0.0, 1.0);
+        if self.config.voice_mode == "activity" {
+            self.network.voice_set_activation(Some(self.config.voice_threshold));
+        }
+        self.save_config();
+    }
+
+    pub fn settings_sensitivity_drag_to(&mut self, position: Vec2) {
+        if !self.settings_sensitivity_drag {
+            return;
+        }
+        let rect = self.hit.settings_sensitivity;
+        if rect.w > 0.0 {
+            let fraction = ((position.x - rect.x) / rect.w).clamp(0.0, 1.0);
+            self.set_voice_threshold(fraction);
+            self.dirty = true;
+        }
+    }
+
     pub fn settings_volume_drag_to(&mut self, position: Vec2) {
         if !self.settings_volume_drag {
             return;
@@ -9741,10 +9783,7 @@ impl WcordApp {
         self.voice_server = None;
         self.voice_started = false;
         self.network.voice_state(guild_id, Some(channel_id), self.self_mute, self.self_deaf, None);
-        if self.config.ptt_mode {
-            // Start gated shut; the key press opens the mic.
-            self.network.voice_set_ptt(false);
-        }
+        self.apply_voice_mode();
         log::debug!("join_voice: requested channel {channel_id} (guild {guild_id:?})");
         self.status_line = "joining voice...".into();
         self.dirty = true;

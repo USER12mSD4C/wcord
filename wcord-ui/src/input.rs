@@ -83,6 +83,11 @@ impl WcordApp {
                                 self.settings_volume_drag_to(now);
                             }
                         }
+                        if self.settings_sensitivity_drag {
+                            if let Some(now) = self.mouse {
+                                self.settings_sensitivity_drag_to(now);
+                            }
+                        }
                         if self.viewer_dragging {
                             if let (Some(now), Some(last)) = (self.mouse, self.viewer_drag_last) {
                                 let delta = now - last;
@@ -122,6 +127,7 @@ impl WcordApp {
                             self.volume_drag_user = None;
                             self.video_drag = None;
                             self.settings_volume_drag = false;
+                            self.settings_sensitivity_drag = false;
                             if self.viewer_dragging {
                                 self.viewer_dragging = false;
                                 self.viewer_drag_last = None;
@@ -234,7 +240,7 @@ impl WcordApp {
 
     /// Whether this keyboard event is the configured push-to-talk key.
     fn ptt_matches(&self, key: &KeyEvent) -> bool {
-        if !self.config.ptt_mode {
+        if self.config.voice_mode != "ptt" {
             return false;
         }
         use winit::keyboard::{KeyCode, PhysicalKey};
@@ -2342,6 +2348,11 @@ impl WcordApp {
                 self.settings_volume_drag_to(position);
                 return;
             }
+            if self.hit.settings_sensitivity.w > 0.0 && self.hit.settings_sensitivity.contains(position) {
+                self.settings_sensitivity_drag = true;
+                self.settings_sensitivity_drag_to(position);
+                return;
+            }
             if let Some((index, _)) = self.hit.settings_rows.iter().find(|(_, rect)| rect.contains(position)) {
                 if let Some(entry) = self.settings_entries.get(*index).cloned() {
                     self.activate_settings(entry);
@@ -3023,14 +3034,13 @@ impl WcordApp {
                 self.save_config();
                 self.dirty = true;
             }
-            SettingsEntry::TogglePttMode => {
-                self.config.ptt_mode = !self.config.ptt_mode;
-                if !self.config.ptt_mode {
-                    // Open mic again: lift the gate immediately.
-                    self.network.voice_set_ptt(true);
-                } else {
-                    self.network.voice_set_ptt(false);
-                }
+            SettingsEntry::CycleVoiceMode => {
+                self.config.voice_mode = match self.config.voice_mode.as_str() {
+                    "ptt" => "activity".to_string(),
+                    "activity" => "open".to_string(),
+                    _ => "ptt".to_string(),
+                };
+                self.apply_voice_mode();
                 self.save_config();
                 self.dirty = true;
             }
@@ -4248,7 +4258,7 @@ mod tests {
             SettingsEntry::CycleInput,
             SettingsEntry::CycleCamera,
             SettingsEntry::RefreshDevices,
-            SettingsEntry::TogglePttMode,
+            SettingsEntry::CycleVoiceMode,
         ] {
             assert!(
                 app.settings_entries.iter().any(|entry| std::mem::discriminant(entry) == std::mem::discriminant(&expected)),
@@ -8585,11 +8595,12 @@ mod tests {
         use crate::app::SettingsEntry;
 
         let mut app = chat_app();
-        assert!(!app.config.ptt_mode, "open mic by default");
+        assert_eq!(app.config.voice_mode, "open", "open mic by default");
         assert_eq!(app.config.ptt_key, "alt_right");
+        assert_eq!(app.config.voice_threshold, 0.5);
 
-        app.activate_settings(SettingsEntry::TogglePttMode);
-        assert!(app.config.ptt_mode);
+        app.activate_settings(SettingsEntry::CycleVoiceMode);
+        assert_eq!(app.config.voice_mode, "ptt");
         app.activate_settings(SettingsEntry::CyclePttKey);
         assert_eq!(app.config.ptt_key, "alt_left");
         app.activate_settings(SettingsEntry::CyclePttKey);
@@ -8599,8 +8610,19 @@ mod tests {
         app.activate_settings(SettingsEntry::CyclePttKey);
         assert_eq!(app.config.ptt_key, "alt_right", "key cycle wraps");
 
-        app.activate_settings(SettingsEntry::TogglePttMode);
-        assert!(!app.config.ptt_mode);
+        // Voice mode cycles open -> ptt -> activity -> open; the
+        // sensitivity slider sets and clamps the threshold.
+        app.activate_settings(SettingsEntry::CycleVoiceMode);
+        assert_eq!(app.config.voice_mode, "activity");
+        app.activate_settings(SettingsEntry::CycleVoiceMode);
+        assert_eq!(app.config.voice_mode, "open");
+
+        app.set_voice_threshold(1.5);
+        assert_eq!(app.config.voice_threshold, 1.0, "threshold clamps high");
+        app.set_voice_threshold(-1.0);
+        assert_eq!(app.config.voice_threshold, 0.0, "threshold clamps low");
+        app.set_voice_threshold(0.25);
+        assert_eq!(app.config.voice_threshold, 0.25);
     }
 
     #[test]

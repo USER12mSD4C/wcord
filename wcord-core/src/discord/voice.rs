@@ -83,6 +83,9 @@ pub enum VoiceCommand {
     /// Push-to-talk gate: mic audio only flows while true (and the
     /// speaking flag broadcast to the server follows it).
     SetPtt { transmitting: bool },
+    /// Voice-activity gate: Some(threshold 0..=1) only transmits
+    /// frames louder than the threshold; None disables the gate.
+    SetActivation { threshold: Option<f32> },
     /// Per-user playback volume multiplier (1.0 = unchanged, 0..=2).
     SetUserVolume { user_id: Snowflake, volume: f32 },
     /// Leave the current connection.
@@ -247,6 +250,8 @@ fn voice_session(
     let mut server_addr: Option<SocketAddr> = None;
     let muted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ptt_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let activation_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let activation_threshold = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.5f32.to_bits()));
     let mut deafened = false;
     let mut _microphone: Option<MicSender> = None;
     // DAVE (E2EE) state: the MLS session, the negotiated protocol version
@@ -330,6 +335,15 @@ fn voice_session(
                 }
                 Ok(VoiceCommand::SetDeafened { deafened: now_deafened }) => {
                     deafened = now_deafened;
+                }
+                Ok(VoiceCommand::SetActivation { threshold }) => {
+                    match threshold {
+                        Some(value) => {
+                            activation_threshold.store(value.clamp(0.0, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+                            activation_on.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        None => activation_on.store(false, std::sync::atomic::Ordering::Relaxed),
+                    }
                 }
                 Ok(VoiceCommand::SetPtt { transmitting }) => {
                     ptt_gate.store(transmitting, std::sync::atomic::Ordering::Relaxed);
@@ -594,6 +608,8 @@ fn voice_session(
                                         ssrc,
                                         muted.clone(),
                                         ptt_gate.clone(),
+                                        activation_on.clone(),
+                                        activation_threshold.clone(),
                                         dave.clone(),
                                         audio_input.map(str::to_string),
                                     );
@@ -1151,6 +1167,8 @@ impl MicSender {
         ssrc: u32,
         muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
         ptt_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        activation_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        activation_threshold: std::sync::Arc<std::sync::atomic::AtomicU32>,
         dave: SharedDave,
         device: Option<String>,
     ) -> Option<Self> {
@@ -1158,7 +1176,7 @@ impl MicSender {
         let stop_thread = stop.clone();
         let handle = std::thread::Builder::new()
             .name("wcord-mic".into())
-            .spawn(move || mic_loop(socket, server, key, ssrc, muted, ptt_gate, dave, stop_thread, device))
+            .spawn(move || mic_loop(socket, server, key, ssrc, muted, ptt_gate, activation_on, activation_threshold, dave, stop_thread, device))
             .ok()?;
         Some(Self { stop, _handle: Some(handle) })
     }
@@ -1404,6 +1422,23 @@ fn pipewire_encoder(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// RMS level of a PCM frame.
+fn frame_rms(pcm: &[i16]) -> f64 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let energy: f64 = pcm.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / pcm.len() as f64;
+    energy.sqrt()
+}
+
+/// Whether a frame at `rms` passes a voice-activity threshold
+/// (0..=1 sensitivity; 1.0 needs RMS >= 4000, silence never passes
+/// unless the threshold is 0).
+fn activation_allows(rms: f64, threshold: f32) -> bool {
+    let t = threshold.clamp(0.0, 1.0) as f64;
+    rms >= t * t * 4000.0
+}
+
 fn mic_loop(
     socket: UdpSocket,
     server: SocketAddr,
@@ -1411,6 +1446,8 @@ fn mic_loop(
     ssrc: u32,
     muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ptt_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    activation_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    activation_threshold: std::sync::Arc<std::sync::atomic::AtomicU32>,
     dave: SharedDave,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     device: Option<String>,
@@ -1465,6 +1502,12 @@ fn mic_loop(
             }
             if muted.load(Ordering::Relaxed) || !ptt_gate.load(Ordering::Relaxed) {
                 continue;
+            }
+            if activation_on.load(Ordering::Relaxed) {
+                let threshold = f32::from_bits(activation_threshold.load(Ordering::Relaxed));
+                if !activation_allows(frame_rms(&pcm), threshold) {
+                    continue;
+                }
             }
             let len = opus_encode(encoder, pcm.as_ptr(), FRAME_SAMPLES as i32, encoded.as_mut_ptr(), encoded.len() as i32);
             if len <= 0 {
@@ -1627,6 +1670,26 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn activation_gate_uses_rms_threshold() {
+        assert_eq!(frame_rms(&[0, 0, 0, 0]), 0.0);
+        assert!((frame_rms(&[100, -100, 100, -100]) - 100.0).abs() < 0.001);
+        assert_eq!(frame_rms(&[]), 0.0);
+
+        // Threshold 0 passes everything, including silence.
+        assert!(activation_allows(0.0, 0.0));
+        // Mid sensitivity needs RMS >= 1000 (0.5^2 * 4000).
+        assert!(!activation_allows(999.0, 0.5));
+        assert!(activation_allows(1000.0, 0.5));
+        assert!(activation_allows(5000.0, 0.5));
+        // Full sensitivity needs RMS >= 4000.
+        assert!(!activation_allows(3999.0, 1.0));
+        assert!(activation_allows(4000.0, 1.0));
+        // Out-of-range thresholds clamp.
+        assert!(activation_allows(5000.0, 2.0));
+        assert!(!activation_allows(3000.0, 2.0));
+    }
 
     #[test]
     fn preview_decoder_roundtrips_encoded_frames() {
