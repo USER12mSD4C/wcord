@@ -1805,11 +1805,16 @@ impl WcordApp {
             if hovered(self.mouse, row) {
                 paint.rounded(row, 8.0, self.theme.background_hover);
             }
-            paint.text_clipped(row.x + 12.0, row.y + 10.0, name, 14.0, self.theme.text_bright, true, row.w - if *status == 2 { 80.0 } else { 24.0 });
-            paint.text_clipped(row.x + 12.0, row.y + 32.0, sub, 12.0, self.theme.text_muted, false, row.w - 24.0);
+            paint.text_clipped(row.x + 12.0, row.y + 10.0, name, 14.0, self.theme.text_bright, true, row.w - 124.0);
+            paint.text_clipped(row.x + 12.0, row.y + 32.0, sub, 12.0, self.theme.text_muted, false, row.w - 124.0);
             if *status == 2 {
-                paint.text_top(row.right() - 52.0, row.y + 10.0, "LIVE", 11.0, self.theme.danger, true);
+                paint.text_top(row.right() - 160.0, row.y + 10.0, "LIVE", 11.0, self.theme.danger, true);
             }
+            let subscribed = self.state.subscribed_events.contains(event_id);
+            let btn = Rect::new(row.right() - 100.0, row.y + 16.0, 88.0, 30.0);
+            paint.rounded(btn, 6.0, if subscribed { with_alpha(self.theme.accent, 0.85) } else { self.theme.background_tertiary });
+            paint.centered_text(btn.x + btn.w / 2.0, btn.y + 20.0, "Interested", 11.0, [1.0; 4], true);
+            self.hit.event_subscribe.push((*event_id, btn));
             self.hit.event_rows.push((*event_id, *channel_id, row));
             y += 66.0;
         }

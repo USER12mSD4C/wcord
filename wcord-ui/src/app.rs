@@ -556,6 +556,7 @@ pub enum Pending {
     StageInstanceFetch { channel_id: Snowflake },
     CreateStage { channel_id: Snowflake },
     EndStage { channel_id: Snowflake },
+    EventInterest { guild_id: Snowflake, event_id: Snowflake, prev: bool },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -825,6 +826,7 @@ pub struct Hitboxes {
     pub events_button: Rect,
     pub events_panel: Rect,
     pub event_rows: Vec<(Snowflake, Option<Snowflake>, Rect)>,
+    pub event_subscribe: Vec<(Snowflake, Rect)>,
     pub threads_panel: Rect,
     pub threads_close: Rect,
     /// Archived/active toggle and load-more button in the threads panel.
@@ -2935,6 +2937,22 @@ impl WcordApp {
                         }
                     }
                 }
+                if let Pending::EventInterest { guild_id, event_id, prev } = &pending {
+                    if *prev {
+                        self.state.subscribed_events.insert(*event_id);
+                    } else {
+                        self.state.subscribed_events.remove(event_id);
+                    }
+                    if let Some(list) = self.state.scheduled_events.get_mut(guild_id) {
+                        for event in list.iter_mut().filter(|e| e.id == *event_id) {
+                            event.user_count = Some(if *prev {
+                                event.user_count.unwrap_or(0) + 1
+                            } else {
+                                event.user_count.unwrap_or(0).saturating_sub(1)
+                            });
+                        }
+                    }
+                }
                 if let Pending::StageMute { guild_id, user_id, prev_mute, .. } = &pending {
                     if let Some(guild) = self.state.guilds.get_mut(guild_id) {
                         for state in guild.voice_states.iter_mut().filter(|s| s.user_id == *user_id) {
@@ -4786,6 +4804,32 @@ impl WcordApp {
         self.events_open = false;
         self.events_guild = None;
         self.events_loading = false;
+    }
+
+    /// Toggle our RSVP for an event (optimistic; rolled back on failure).
+    pub fn toggle_event_interest(&mut self, event_id: Snowflake) {
+        let Some(guild_id) = self.events_guild else { return };
+        let prev = self.state.subscribed_events.contains(&event_id);
+        let interested = !prev;
+        if interested {
+            self.state.subscribed_events.insert(event_id);
+        } else {
+            self.state.subscribed_events.remove(&event_id);
+        }
+        if let Some(list) = self.state.scheduled_events.get_mut(&guild_id) {
+            for event in list.iter_mut().filter(|e| e.id == event_id) {
+                event.user_count = Some(if interested {
+                    event.user_count.unwrap_or(0) + 1
+                } else {
+                    event.user_count.unwrap_or(0).saturating_sub(1)
+                });
+            }
+        }
+        self.dirty = true;
+        self.request(
+            Pending::EventInterest { guild_id, event_id, prev },
+            RestRequest::SetScheduledEventInterest { guild_id, event_id, interested },
+        );
     }
 
     /// Open the active-threads browser for the active channel.

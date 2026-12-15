@@ -58,6 +58,8 @@ pub enum RestRequest {
     SetVoiceMemberMute { channel_id: Snowflake, user_id: Snowflake, mute: bool },
     /// The active stage instance for a stage channel (if any).
     FetchStageInstance { channel_id: Snowflake },
+    /// RSVP to a scheduled event (PUT) or withdraw (DELETE).
+    SetScheduledEventInterest { guild_id: Snowflake, event_id: Snowflake, interested: bool },
     /// Invite an audience member to speak on a stage.
     InviteSpeaker { channel_id: Snowflake, instance_id: Snowflake, user_id: Snowflake },
     CreateStageInstance { channel_id: Snowflake, topic: String },
@@ -313,6 +315,7 @@ impl RestRequest {
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
             RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } => "GET",
+            RestRequest::SetScheduledEventInterest { interested, .. } => if *interested { "PUT" } else { "DELETE" },
 }
     }
 
@@ -456,6 +459,9 @@ impl RestRequest {
             RestRequest::FetchStageInstance { channel_id } => {
                 format!("{api_base}/channels/{channel_id}/stage-instances/active")
             }
+            RestRequest::SetScheduledEventInterest { guild_id, event_id, .. } => {
+                format!("{api_base}/guilds/{guild_id}/scheduled-events/{event_id}/users/@me")
+            }
             RestRequest::CreateStageInstance { channel_id, .. } => {
                 format!("{api_base}/channels/{channel_id}/stage-instances")
             }
@@ -516,6 +522,7 @@ impl RestRequest {
             RestRequest::FetchMessagesAround { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
             RestRequest::SetVoiceMemberMute { channel_id, .. } => format!("PATCH /channels/{channel_id}/voice-members"),
             RestRequest::FetchStageInstance { channel_id } => format!("GET /channels/{channel_id}/stage-instances/active"),
+            RestRequest::SetScheduledEventInterest { guild_id, event_id, .. } => format!("PUT /guilds/{guild_id}/scheduled-events/{event_id}/users/@me"),
             RestRequest::CreateStageInstance { channel_id, .. } => format!("POST /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
             RestRequest::InviteSpeaker { channel_id, .. } => format!("PUT /channels/{channel_id}/stage-instances/speakers"),
@@ -1427,7 +1434,7 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
         RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
         RestRequest::MoveVoiceMember { .. } | RestRequest::SetGuildMemberVoice { .. } => RestOutcome::Done,
-        RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } | RestRequest::EndStageInstance { .. } => RestOutcome::Done,
+        RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } => RestOutcome::Done,
         RestRequest::FetchStageInstance { .. } | RestRequest::CreateStageInstance { .. } => serde_json::from_value::<StageInstance>(value)
             .map(|instance| RestOutcome::StageInstance(Some(Box::new(instance))))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad stage instance payload: {e}"), retry_after: None }),
@@ -1627,7 +1634,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,

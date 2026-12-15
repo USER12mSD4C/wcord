@@ -78,6 +78,8 @@ pub struct ClientState {
     pub gateway_session_id: String,
     /// Scheduled events per guild, kept sorted by start time on read.
     pub scheduled_events: HashMap<Snowflake, Vec<GuildScheduledEvent>>,
+    /// Events we RSVP'd to (tracked from our own user add/remove echoes).
+    pub subscribed_events: std::collections::HashSet<Snowflake>,
 }
 
 impl ClientState {
@@ -102,6 +104,7 @@ impl ClientState {
             gateway_ready: false,
             gateway_session_id: String::new(),
             scheduled_events: HashMap::new(),
+            subscribed_events: std::collections::HashSet::new(),
         }
     }
 
@@ -886,7 +889,10 @@ impl ClientState {
                     list.retain(|e| e.id != *id);
                 }
             }
-            GatewayEvent::GuildScheduledEventUserAdd { guild_id, event_id, .. } => {
+            GatewayEvent::GuildScheduledEventUserAdd { guild_id, event_id, user_id } => {
+                if self.me.as_ref().map(|me| me.id) == Some(*user_id) {
+                    self.subscribed_events.insert(*event_id);
+                }
                 if let Some(event) = self
                     .scheduled_events
                     .get_mut(guild_id)
@@ -895,7 +901,10 @@ impl ClientState {
                     event.user_count = Some(event.user_count.unwrap_or(0) + 1);
                 }
             }
-            GatewayEvent::GuildScheduledEventUserRemove { guild_id, event_id, .. } => {
+            GatewayEvent::GuildScheduledEventUserRemove { guild_id, event_id, user_id } => {
+                if self.me.as_ref().map(|me| me.id) == Some(*user_id) {
+                    self.subscribed_events.remove(event_id);
+                }
                 if let Some(event) = self
                     .scheduled_events
                     .get_mut(guild_id)
@@ -1280,6 +1289,13 @@ mod tests {
         assert_eq!(state.scheduled_events_for(10)[0].name, "Sooner (rescheduled)");
         state.apply(&GatewayEvent::GuildScheduledEventDelete { guild_id: 10, id: 50 });
         assert_eq!(state.scheduled_events_for(10).len(), 1);
+
+        // Our own RSVP echoes track subscription state.
+        state.me = Some(serde_json::from_value(json!({"id": "1", "username": "me"})).unwrap());
+        state.apply(&GatewayEvent::GuildScheduledEventUserAdd { guild_id: 10, event_id: 51, user_id: 1 });
+        assert!(state.subscribed_events.contains(&51));
+        state.apply(&GatewayEvent::GuildScheduledEventUserRemove { guild_id: 10, event_id: 51, user_id: 1 });
+        assert!(!state.subscribed_events.contains(&51));
 
         // Events arriving inside a guild payload seed the list.
         let guild2: Guild = serde_json::from_value(json!({

@@ -2002,6 +2002,10 @@ impl WcordApp {
         }
         // Scheduled-events panel captures clicks while open.
         if self.events_open {
+            if let Some((event_id, _)) = self.hit.event_subscribe.iter().find(|(_, rect)| rect.contains(position)).cloned() {
+                self.toggle_event_interest(event_id);
+                return;
+            }
             if let Some((_, channel_id, _)) = self.hit.event_rows.iter().find(|(_, _, rect)| rect.contains(position)).cloned() {
                 self.close_events();
                 if let Some(channel_id) = channel_id {
@@ -7076,6 +7080,55 @@ mod tests {
             app.pending.values().any(|p| matches!(p, Pending::CreateStage { channel_id: 25 })),
             "create-stage request pending"
         );
+    }
+
+    #[test]
+    fn event_rsvp_toggles_optimistically_and_rolls_back() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, GuildScheduledEvent};
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "10", "name": "Guild",
+            "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+            "members": [], "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "1", "username": "me"}),
+        ).unwrap());
+        app.active_guild = Some(10);
+        let event: GuildScheduledEvent = serde_json::from_value(serde_json::json!({
+            "id": "50", "guild_id": "10", "channel_id": "11", "name": "Launch party",
+            "scheduled_start_time": "2026-12-20T18:00:00+00:00", "status": 1, "entity_type": 2, "user_count": 7
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildScheduledEventCreate(Box::new(event)));
+        app.state.set_scheduled_events(10, app.state.scheduled_events_for(10).iter().map(|e| (*e).clone()).collect());
+
+        app.open_events();
+        app.draw(&mut canvas);
+        let (_, btn) = *app.hit.event_subscribe.first().expect("subscribe button drawn");
+        app.on_click(glam::Vec2::new(btn.x + 5.0, btn.y + 5.0));
+        assert!(app.state.subscribed_events.contains(&50), "RSVP optimistic");
+        assert_eq!(app.state.scheduled_events_for(10)[0].user_count, Some(8));
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::EventInterest { .. }).then_some(*id))
+            .expect("interest request pending");
+        assert!(app.events_open, "panel stays open after RSVP");
+
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(400), message: "nope".into(), retry_after: None },
+        );
+        assert!(!app.state.subscribed_events.contains(&50), "failed RSVP rolls back");
+        assert_eq!(app.state.scheduled_events_for(10)[0].user_count, Some(7));
     }
 
     #[test]
