@@ -41,6 +41,9 @@ use crate::pulse::{pa_simple_drain, pa_simple_free, pa_simple_write, PaChannelMa
 #[derive(Debug, Clone)]
 pub enum PlayerCommand {
     Play { url: String, name: String },
+    /// Play a local file after anything already queued (UI sounds);
+    /// failures are silent and no events are emitted.
+    PlayLocal { path: std::path::PathBuf },
     Stop,
     Shutdown,
 }
@@ -88,6 +91,16 @@ impl AudioPlayer {
     pub fn play(&self, url: String, name: String) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.commands.send(PlayerCommand::Play { url, name });
+    }
+
+    /// Queue a local sound file (UI ding/ringtone one-shot).
+    pub fn play_local(&self, path: std::path::PathBuf) {
+        let _ = self.commands.send(PlayerCommand::PlayLocal { path });
+    }
+
+    /// Shared volume handle for standalone playback threads.
+    pub fn volume_arc(&self) -> Arc<AtomicU32> {
+        self.volume.clone()
     }
 
     pub fn stop(&self) {
@@ -152,6 +165,20 @@ fn run_worker(
                             let _ = events.send(PlayerEvent::Error(error));
                         }
                     }
+                }
+                waker();
+            }
+            PlayerCommand::PlayLocal { path } => {
+                stop.store(false, Ordering::Relaxed);
+                let result = play_mp3(&path, &stop, &volume).or_else(|_| {
+                    if stop.load(Ordering::Relaxed) {
+                        Ok(())
+                    } else {
+                        crate::video::play_audio_file(&path, &stop, &volume)
+                    }
+                });
+                if let Err(error) = result {
+                    log::debug!("sound playback failed: {error}");
                 }
                 waker();
             }

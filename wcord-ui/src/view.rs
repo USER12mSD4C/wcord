@@ -8668,6 +8668,47 @@ impl WcordApp {
                 y = vol_row.bottom() + 8.0;
                 paint.text_top(content.x + 4.0, y, "Changes apply to the next voice connection.", 11.0, self.theme.text_muted, false);
                 y += 20.0;
+                // Sound effects: master toggle plus per-event custom
+                // replacements (built-in synthesized defaults otherwise).
+                y += 8.0;
+                paint.text_top(content.x + 4.0, y + 2.0, "Sounds", 13.0, self.theme.text_muted, false);
+                y += 22.0;
+                self.settings_row(
+                    paint, content, &mut y, &mut max_y, &mut row_index,
+                    SettingsEntry::ToggleSounds, "Sound effects",
+                    if self.config.sounds_enabled { "On" } else { "Off" },
+                    self.config.sounds_enabled,
+                );
+                for (event, label) in wcord_core::sounds::SOUND_EVENTS {
+                    let row = Rect::new(content.x, y, content.w, 36.0);
+                    if row.y < content.y || row.bottom() > content.bottom() {
+                        break;
+                    }
+                    paint.text_in(Rect::new(row.x + 4.0, row.y, 190.0, row.h), label, 14.0, self.theme.text_normal, false, 190.0);
+                    let override_path = self.config.sound_overrides.get(*event);
+                    let value = override_path
+                        .and_then(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| "Default".to_string());
+                    let buttons_x = row.right() - 204.0;
+                    paint.text_clipped(row.x + 200.0, row.y + 9.0, &value, 12.0, self.theme.text_muted, false, (buttons_x - row.x - 210.0).max(40.0));
+                    let mut bx = buttons_x;
+                    let mut push_button = |paint: &mut Paint, text: &str, w: f32, entry: SettingsEntry, row_index: &mut usize, settings_entries: &mut Vec<SettingsEntry>, hits: &mut Vec<(usize, Rect)>| {
+                        let btn = Rect::new(bx, row.y + 2.0, w, 32.0);
+                        paint.rounded(btn, 6.0, self.theme.background_selected);
+                        paint.centered_text(btn.x + btn.w / 2.0, btn.y + 20.0, text, 12.0, self.theme.text_normal, false);
+                        hits.push((*row_index, btn));
+                        settings_entries.push(entry);
+                        *row_index += 1;
+                        bx += w + 8.0;
+                    };
+                    push_button(paint, "Play", 48.0, SettingsEntry::SoundTest { event: event.to_string() }, &mut row_index, &mut self.settings_entries, &mut self.hit.settings_rows);
+                    push_button(paint, "Choose", 72.0, SettingsEntry::SoundChoose { event: event.to_string() }, &mut row_index, &mut self.settings_entries, &mut self.hit.settings_rows);
+                    if override_path.is_some() {
+                        push_button(paint, "Reset", 60.0, SettingsEntry::SoundReset { event: event.to_string() }, &mut row_index, &mut self.settings_entries, &mut self.hit.settings_rows);
+                    }
+                    max_y = max_y.max(row.bottom());
+                    y += 40.0;
+                }
             }
         }
         let _ = row_index;

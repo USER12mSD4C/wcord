@@ -10,6 +10,7 @@ mod pulse;
 pub mod pipewire;
 pub mod player;
 pub mod portal;
+pub mod sounds;
 pub mod rtp_video;
 pub mod video_rx;
 pub mod video_tx;

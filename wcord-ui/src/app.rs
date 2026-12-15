@@ -82,6 +82,10 @@ pub enum SettingsEntry {
     CheckForUpdates,
     InstallUpdate,
     ToggleUpdateChecks,
+    ToggleSounds,
+    SoundChoose { event: String },
+    SoundReset { event: String },
+    SoundTest { event: String },
 }
 
 #[derive(Debug, Clone)]
@@ -1110,6 +1114,9 @@ pub struct WcordApp {
     voice_server: Option<(String, String)>,
     voice_started: bool,
     pub voice_connected: bool,
+    /// Looping ringtone stop flag while an incoming call rings.
+    pub ringtone_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub ringtone_active: bool,
     /// Private call from CALL_CREATE/UPDATE, ringing or active.
     pub call: Option<Call>,
     /// A ringing call the user dismissed.
@@ -1433,6 +1440,8 @@ impl WcordApp {
             voice_server: None,
             voice_started: false,
             voice_connected: false,
+            ringtone_stop: None,
+            ringtone_active: false,
             call: None,
             call_dismissed: false,
             drag_guild: None,
@@ -1843,6 +1852,103 @@ impl WcordApp {
     }
 
     /// Set media playback volume (0.0..=1.0) for both players + persist.
+    /// Resolve the sound file for an event: the user's override when
+    /// it exists on disk, else the generated built-in default.
+    pub fn sound_path_for(&self, event: &str) -> Option<std::path::PathBuf> {
+        if let Some(path) = self.config.sound_overrides.get(event) {
+            let path = std::path::PathBuf::from(path);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        let dir = match &self.config.path_override {
+            Some(path) => path
+                .parent()
+                .map(|parent| parent.join("sounds"))
+                .unwrap_or_else(|| wcord_core::config::config_dir().join("sounds")),
+            None => wcord_core::config::config_dir().join("sounds"),
+        };
+        let file = dir.join(format!("{event}.wav"));
+        if !file.exists() {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let _ = std::fs::write(&file, wcord_core::sounds::synth_wav(event));
+            }
+        }
+        file.is_file().then_some(file)
+    }
+
+    fn sounds_gated(&self) -> bool {
+        !self.config.sounds_enabled || std::env::var_os("WCORD_NO_SOUNDS").is_some()
+    }
+
+    /// Play a one-shot UI sound (queued behind any voice-message
+    /// playback already running; never interrupts it).
+    pub fn play_sound(&self, event: &str) {
+        if self.sounds_gated() {
+            return;
+        }
+        if let Some(path) = self.sound_path_for(event) {
+            self.player.play_local(path);
+        }
+    }
+
+    /// Start/stop the looping ringtone to match incoming-call state.
+    pub fn sync_ringtone(&mut self) {
+        let ringing = self.incoming_caller().is_some() && !self.call_dismissed;
+        if ringing && !self.ringtone_active {
+            self.ringtone_active = true;
+            if !self.sounds_gated() {
+                if let Some(path) = self.sound_path_for("ringtone") {
+                    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let thread_stop = stop.clone();
+                    let volume = self.player.volume_arc();
+                    std::thread::Builder::new()
+                        .name("wcord-ringtone".into())
+                        .spawn(move || {
+                            while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                if wcord_core::video::play_audio_file(&path, &thread_stop, &volume).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .ok();
+                    self.ringtone_stop = Some(stop);
+                }
+            }
+        } else if !ringing && self.ringtone_active {
+            self.ringtone_active = false;
+            if let Some(stop) = self.ringtone_stop.take() {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Pick a replacement sound file for one event (config override).
+    pub fn pick_sound_file(&mut self, event: &str) {
+        let mut dialog = rfd::FileDialog::new().add_filter("Audio", &["wav", "mp3", "ogg", "flac", "m4a", "aac", "opus"]);
+        if let Some(home) = std::env::var_os("HOME") {
+            let music = std::path::PathBuf::from(home).join("Music");
+            if music.is_dir() {
+                dialog = dialog.set_directory(music);
+            }
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        self.config
+            .sound_overrides
+            .insert(event.to_string(), path.to_string_lossy().into_owned());
+        self.save_config();
+        self.play_sound(event);
+        self.dirty = true;
+    }
+
+    /// Drop a sound override, back to the built-in default.
+    pub fn reset_sound(&mut self, event: &str) {
+        if self.config.sound_overrides.remove(event).is_some() {
+            self.save_config();
+            self.dirty = true;
+        }
+    }
+
     pub fn set_media_volume(&mut self, volume: f32) {
         let volume = volume.clamp(0.0, 1.0);
         self.config.media_volume = volume;
@@ -2390,6 +2496,15 @@ impl WcordApp {
             GatewayEvent::Ready(_) => true,
             _ => false,
         };
+        let prev_voice_channel = match &event {
+            GatewayEvent::VoiceState(voice) => self
+                .state
+                .guilds
+                .values()
+                .find_map(|guild| guild.voice_states.iter().find(|v| v.user_id == voice.user_id))
+                .and_then(|v| v.channel_id),
+            _ => None,
+        };
         self.state.apply(&event);
 
         if let GatewayEvent::MessageCreate(message) = &event {
@@ -2455,6 +2570,23 @@ impl WcordApp {
             }
             GatewayEvent::VoiceState(voice) => {
                 let me = self.state.me.as_ref().map(|me| me.id);
+                // Join/leave/connect/disconnect blips from the
+                // pre-apply snapshot vs the new state.
+                if !self.sounds_gated() {
+                    if me == Some(voice.user_id) {
+                        if prev_voice_channel.is_none() && voice.channel_id.is_some() {
+                            self.play_sound("connect");
+                        } else if prev_voice_channel.is_some() && voice.channel_id.is_none() && self.voice_connected {
+                            self.play_sound("disconnect");
+                        }
+                    } else if let Some(my_channel) = self.voice_channel {
+                        if voice.channel_id == Some(my_channel) && prev_voice_channel != Some(my_channel) {
+                            self.play_sound("join");
+                        } else if prev_voice_channel == Some(my_channel) && voice.channel_id != Some(my_channel) {
+                            self.play_sound("leave");
+                        }
+                    }
+                }
                 log::debug!("voice state event: user {} channel {:?}", voice.user_id, voice.channel_id);
                 if me != Some(voice.user_id) {
                     return;
@@ -2597,12 +2729,14 @@ impl WcordApp {
                     }
                     self.call = Some((**call).clone());
                 }
+                self.sync_ringtone();
             }
             GatewayEvent::CallDelete { channel_id } => {
                 if self.call.as_ref().map(|call| call.channel_id) == Some(*channel_id) {
                     self.call = None;
                     self.call_dismissed = false;
                 }
+                self.sync_ringtone();
             }
             GatewayEvent::RelationshipAdd(relationship) => {
                 self.relationships.retain(|r| r.id != relationship.id);
@@ -3357,6 +3491,7 @@ impl WcordApp {
         } else {
             format!("{}: {content}", message.author.display_name())
         };
+        self.play_sound(if mentioned { "mention" } else { "notification" });
         desktop_notify(&title, &body);
     }
 
@@ -3827,6 +3962,7 @@ impl WcordApp {
                 .insert(channel_id, Instant::now() + std::time::Duration::from_secs(rate as u64));
         }
         self.composer.clear();
+        self.play_sound("sent");
         self.reply_to = None;
         self.clear_persisted_draft(channel_id);
         self.scroll.insert(channel_id, 0.0);
@@ -8313,11 +8449,13 @@ impl WcordApp {
         let Some(channel_id) = self.call.as_ref().map(|call| call.channel_id) else { return };
         self.call_dismissed = false;
         self.join_voice(channel_id);
+        self.sync_ringtone();
     }
 
     /// Dismiss a ringing call locally (there is no server-side decline API).
     pub fn decline_call(&mut self) {
         self.call_dismissed = true;
+        self.sync_ringtone();
         self.dirty = true;
     }
 
@@ -8412,6 +8550,7 @@ impl WcordApp {
         self.voice_connected = false;
         self.soundboard_picker = None;
         self.network.voice_disconnect();
+        self.sync_ringtone();
         self.dirty = true;
     }
 

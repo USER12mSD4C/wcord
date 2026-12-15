@@ -96,6 +96,12 @@ pub struct Config {
     /// Media playback volume 0.0..=1.0 (videos and voice messages).
     #[serde(default = "default_media_volume")]
     pub media_volume: f32,
+    /// Play built-in/custom UI sounds (notifications, ringtone, ...).
+    #[serde(default = "default_true")]
+    pub sounds_enabled: bool,
+    /// Per-sound-event custom file overrides (event key -> path).
+    #[serde(default)]
+    pub sound_overrides: std::collections::HashMap<String, String>,
     /// Check GitHub Releases for a newer wcord on startup (default on).
     #[serde(default = "default_true")]
     pub update_checks: bool,
@@ -184,6 +190,8 @@ impl Default for Config {
             muted_channels: Vec::new(),
             muted_guilds: Vec::new(),
             media_volume: 1.0,
+            sounds_enabled: true,
+            sound_overrides: std::collections::HashMap::new(),
             update_checks: true,
             last_update_check: 0,
             saved_gifs: Vec::new(),

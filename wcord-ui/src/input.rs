@@ -2801,6 +2801,20 @@ impl WcordApp {
                 self.config.notifications = !self.config.notifications;
                 self.save_config();
             }
+            SettingsEntry::ToggleSounds => {
+                self.config.sounds_enabled = !self.config.sounds_enabled;
+                self.save_config();
+                if !self.config.sounds_enabled {
+                    self.ringtone_active = false;
+                    if let Some(stop) = self.ringtone_stop.take() {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                self.dirty = true;
+            }
+            SettingsEntry::SoundChoose { event } => self.pick_sound_file(&event),
+            SettingsEntry::SoundReset { event } => self.reset_sound(&event),
+            SettingsEntry::SoundTest { event } => self.play_sound(&event),
             SettingsEntry::CycleUiScale => {
                 self.config.ui_scale = match self.config.ui_scale {
                     scale if scale < 0.95 => 1.0,
@@ -7129,6 +7143,52 @@ mod tests {
         );
         assert!(!app.state.subscribed_events.contains(&50), "failed RSVP rolls back");
         assert_eq!(app.state.scheduled_events_for(10)[0].user_count, Some(7));
+    }
+
+    #[test]
+    fn sound_overrides_resolve_and_reset() {
+        let mut app = chat_app();
+        // Default: generated file appears on demand (in the test
+        // config's temp dir, via path_override).
+        let default_path = app.sound_path_for("notification").expect("default generated");
+        assert!(default_path.is_file(), "generated default exists: {default_path:?}");
+        assert!(default_path.to_string_lossy().ends_with("notification.wav"));
+
+        // A real override file wins; a missing one falls back.
+        let custom = std::env::temp_dir().join(format!("wcord-custom-sound-{}.wav", std::process::id()));
+        std::fs::write(&custom, b"RIFFfake").unwrap();
+        app.config.sound_overrides.insert("notification".into(), custom.to_string_lossy().into_owned());
+        assert_eq!(app.sound_path_for("notification"), Some(custom.clone()));
+        app.config
+            .sound_overrides
+            .insert("mention".into(), "/nonexistent/definitely-not-here.wav".into());
+        assert!(app.sound_path_for("mention").unwrap().is_file(), "missing override falls back to default");
+
+        app.reset_sound("notification");
+        assert!(!app.config.sound_overrides.contains_key("notification"));
+        assert_eq!(app.sound_path_for("notification"), Some(default_path));
+        let _ = std::fs::remove_file(&custom);
+    }
+
+    #[test]
+    fn ringtone_sync_tracks_incoming_call_state() {
+        use wcord_core::discord::model::Call;
+
+        let mut app = chat_app();
+        app.config.sounds_enabled = false;
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "1", "username": "me"}),
+        ).unwrap());
+        let call: Call = serde_json::from_value(serde_json::json!({
+            "channel_id": "11",
+            "voice_states": [{"user": {"id": "42", "username": "kai"}}]
+        }))
+        .unwrap();
+        app.call = Some(call);
+        app.sync_ringtone();
+        assert!(app.ringtone_active, "ringing starts ringtone state");
+        app.decline_call();
+        assert!(!app.ringtone_active, "declining stops the ringtone");
     }
 
     #[test]
