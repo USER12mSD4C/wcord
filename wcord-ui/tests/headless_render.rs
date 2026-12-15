@@ -2336,6 +2336,54 @@ fn webhooks_tab_lists_webhooks_and_channel_picker() {
 }
 
 #[test]
+fn stickers_tab_lists_stickers_and_form() {
+    use wcord_ui::app::{ServerSettingsTab, StickerCreateForm};
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild", "owner_id": "1",
+        "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": [],
+        "stickers": [
+            {"id": "90", "name": "wave", "format_type": 1, "available": true, "tags": "hello, hi"},
+            {"id": "91", "name": "spin", "format_type": 4, "available": false}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+    app.state.me = Some(me);
+    app.open_server_settings(10);
+    app.server_settings.as_mut().unwrap().tab = ServerSettingsTab::Stickers;
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("2 stickers"), "count line:\n{text}");
+    assert!(text.contains("Upload sticker"), "moderator upload button:\n{text}");
+    assert!(text.contains("wave"), "sticker name:\n{text}");
+    assert!(text.contains("hello, hi"), "sticker tags:\n{text}");
+    assert!(text.contains("GIF"), "animated format label:\n{text}");
+    assert!(text.contains("Delete"), "moderator delete button:\n{text}");
+
+    // The creation form replaces the list while open.
+    let mut form = StickerCreateForm::default();
+    form.file = std::path::PathBuf::from("/tmp/wave.png");
+    form.name.set("wave");
+    app.server_settings.as_mut().unwrap().sticker_form = Some(form);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("New sticker"), "form heading:\n{text}");
+    assert!(text.contains("Tags (comma separated)"), "tags field:\n{text}");
+    assert!(text.contains("File: wave.png"), "picked file shown:\n{text}");
+    assert!(text.contains("Create sticker"), "submit button:\n{text}");
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::ServerSettingsTab;
 

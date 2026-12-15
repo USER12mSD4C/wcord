@@ -5056,6 +5056,7 @@ impl WcordApp {
             (ServerSettingsTab::Emojis, "Emojis"),
             (ServerSettingsTab::Members, "Members"),
             (ServerSettingsTab::Webhooks, "Webhooks"),
+            (ServerSettingsTab::Stickers, "Stickers"),
         ];
         let mut tab_y = nav.y + 66.0;
         for (tab, label) in tabs {
@@ -5082,6 +5083,7 @@ impl WcordApp {
             ServerSettingsTab::Emojis => "Emojis",
             ServerSettingsTab::Members => "Members",
             ServerSettingsTab::Webhooks => "Webhooks",
+            ServerSettingsTab::Stickers => "Stickers",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
         paint.rect(Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0), with_alpha(self.theme.border, 0.8));
@@ -5931,6 +5933,102 @@ impl WcordApp {
                             paint.rounded(delete, 6.0, self.theme.background_selected);
                             paint.centered_text(delete.x + delete.w / 2.0, delete.y + 19.0, "Delete", 12.0, self.theme.danger, true);
                             self.hit.server_settings_rows.push((ServerSettingsAction::DeleteWebhook(webhook.id), delete));
+                        }
+                    }
+                }
+            }
+            ServerSettingsTab::Stickers => {
+                let moderator = self.can_manage_emojis(settings.guild_id);
+                if let Some(form) = &settings.sticker_form {
+                    let form = form.clone();
+                    let field = |paint: &mut Paint, y: &mut f32, label: &str, input: &TextInput, focus: u8, hits: &mut Vec<(ServerSettingsAction, Rect)>| {
+                        paint.text_top(content.x + 4.0, *y + 2.0, label, 11.0, self.theme.text_muted, false);
+                        *y += 18.0;
+                        let rect = Rect::new(content.x, *y, (content.w - 160.0).max(160.0), 32.0);
+                        paint.rounded(rect, 6.0, self.theme.background_input);
+                        paint.bordered(rect, 6.0, [0.0; 4], 1.0, if focus == form.focus { self.theme.accent } else { with_alpha(self.theme.border, 0.8) });
+                        let shown = display_text(&input.text);
+                        if !shown.is_empty() {
+                            paint.text_clipped(rect.x + 10.0, rect.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, rect.w - 20.0);
+                            if focus == form.focus {
+                                let before: String = shown.chars().take(input.cursor).collect();
+                                let cx = rect.x + 10.0 + text_width(&before, 12.0, false);
+                                paint.rounded(Rect::new(cx, rect.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+                            }
+                        }
+                        hits.push((ServerSettingsAction::FocusStickerField(focus), rect));
+                        *y += 44.0;
+                    };
+                    paint.text_top(content.x + 4.0, y + 2.0, "New sticker", 13.0, self.theme.text_bright, true);
+                    y += 30.0;
+                    field(paint, &mut y, "Name", &form.name, 0, &mut self.hit.server_settings_rows);
+                    field(paint, &mut y, "Description", &form.description, 1, &mut self.hit.server_settings_rows);
+                    field(paint, &mut y, "Tags (comma separated)", &form.tags, 2, &mut self.hit.server_settings_rows);
+                    let file_label = form.file.file_name().and_then(|n| n.to_str()).unwrap_or("sticker").to_string();
+                    paint.text_top(content.x + 4.0, y + 2.0, &format!("File: {file_label}"), 11.0, self.theme.text_muted, false);
+                    y += 28.0;
+                    let create = Rect::new(content.x, y, 120.0, 32.0);
+                    paint.rounded(create, 6.0, self.theme.accent);
+                    paint.centered_text(create.x + create.w / 2.0, create.y + 21.0, "Create sticker", 12.0, [1.0; 4], true);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::SubmitStickerCreate, create));
+                    let cancel = Rect::new(create.right() + 8.0, y, 100.0, 32.0);
+                    paint.rounded(cancel, 6.0, self.theme.background_selected);
+                    paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 21.0, "Cancel", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::CancelStickerCreate, cancel));
+                    max_y = max_y.max(cancel.bottom());
+                    y += 44.0;
+                } else {
+                    let stickers: Vec<(Snowflake, String, u8, bool, Option<String>)> = self
+                        .state
+                        .guilds
+                        .get(&settings.guild_id)
+                        .map(|g| g.stickers.iter().map(|s| (s.id, s.name.clone(), s.format_type, s.available, s.tags.clone())).collect())
+                        .unwrap_or_default();
+                    paint.text_top(content.x + 4.0, y + 4.0, &format!("{} stickers", stickers.len()), 12.0, self.theme.text_muted, false);
+                    if moderator {
+                        let upload = Rect::new(content.x + 120.0, y, 140.0, 28.0);
+                        paint.rounded(upload, 6.0, self.theme.accent);
+                        paint.centered_text(upload.x + upload.w / 2.0, upload.y + 18.0, "Upload sticker", 11.0, [1.0; 4], true);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::StartStickerCreate, upload));
+                    }
+                    y += 36.0;
+                    if stickers.is_empty() {
+                        paint.text_top(content.x + 4.0, y, "No stickers yet.", 12.0, self.theme.text_muted, false);
+                        y += 22.0;
+                    }
+                    for (sticker_id, name, format_type, available, tags) in &stickers {
+                        let row = Rect::new(content.x, y, content.w, 48.0);
+                        y += 50.0;
+                        max_y = max_y.max(row.bottom());
+                        if row.bottom() < content.y || row.y > content.bottom() {
+                            continue;
+                        }
+                        if hovered(self.mouse, row) {
+                            paint.rounded(row, 5.0, self.theme.background_hover);
+                        }
+                        let icon_rect = Rect::new(row.x + 8.0, row.y + 8.0, 32.0, 32.0);
+                        let url = crate::media::sticker_url(*sticker_id, *format_type, 64);
+                        if !self.try_draw_avatar_image(paint, icon_rect, url, 4.0) {
+                            paint.rounded(icon_rect, 4.0, self.theme.background_selected);
+                        }
+                        let name_color = if *available { self.theme.text_normal } else { self.theme.text_muted };
+                        paint.text_clipped(row.x + 50.0, row.y + 7.0, name, 13.0, name_color, false, row.w - 180.0);
+                        let format_label = match format_type {
+                            2 => "APNG",
+                            3 => "Lottie",
+                            4 => "GIF",
+                            _ => "PNG",
+                        };
+                        let sub = match tags {
+                            Some(tags) if !tags.is_empty() => format!("{format_label} · {tags}"),
+                            _ => format_label.to_string(),
+                        };
+                        paint.text_clipped(row.x + 50.0, row.y + 27.0, &sub, 11.0, self.theme.text_muted, false, row.w - 180.0);
+                        if moderator {
+                            let delete = Rect::new(row.right() - 84.0, row.y + 10.0, 76.0, 28.0);
+                            paint.rounded(delete, 6.0, self.theme.background_selected);
+                            paint.centered_text(delete.x + delete.w / 2.0, delete.y + 19.0, "Delete", 12.0, self.theme.danger, true);
+                            self.hit.server_settings_rows.push((ServerSettingsAction::DeleteSticker(*sticker_id), delete));
                         }
                     }
                 }

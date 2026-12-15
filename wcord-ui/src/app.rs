@@ -227,6 +227,7 @@ pub enum ServerSettingsTab {
     Emojis,
     Members,
     Webhooks,
+    Stickers,
 }
 
 /// What a server settings row does.
@@ -287,6 +288,11 @@ pub enum ServerSettingsAction {
     SubmitWebhookCreate,
     DeleteWebhook(Snowflake),
     CopyWebhookUrl(Snowflake),
+    StartStickerCreate,
+    FocusStickerField(u8),
+    SubmitStickerCreate,
+    CancelStickerCreate,
+    DeleteSticker(Snowflake),
 }
 
 /// Open server settings panel.
@@ -335,6 +341,8 @@ pub struct ServerSettings {
     pub webhook_channel: Option<Snowflake>,
     pub webhook_name: crate::widgets::TextInput,
     pub webhook_name_focused: bool,
+    /// Sticker creation form, if open.
+    pub sticker_form: Option<StickerCreateForm>,
     pub invites: Vec<Invite>,
     pub invites_loading: bool,
     pub bans: Vec<wcord_core::discord::model::GuildBan>,
@@ -363,6 +371,17 @@ pub struct ViewerImage {
     /// panning can clamp without re-decoding.
     pub view_w: f32,
     pub view_h: f32,
+}
+
+/// Sticker creation form state (file picked, fields pending).
+#[derive(Debug, Clone, Default)]
+pub struct StickerCreateForm {
+    pub name: TextInput,
+    pub description: TextInput,
+    pub tags: TextInput,
+    /// Focused field: 0 name, 1 description, 2 tags.
+    pub focus: u8,
+    pub file: std::path::PathBuf,
 }
 
 /// Scheduled-event creation form state.
@@ -680,7 +699,9 @@ pub enum Pending {
     DeleteEvent { guild_id: Snowflake, index: usize, event: wcord_core::discord::model::GuildScheduledEvent },
     CreateEmoji,
     CreateWebhook,
-    DeleteWebhook { index: usize, webhook: wcord_core::discord::model::Webhook },    DeleteEmoji { guild_id: Snowflake, index: usize, emoji: wcord_core::discord::model::GuildEmoji },
+    DeleteWebhook { index: usize, webhook: wcord_core::discord::model::Webhook },
+    CreateSticker,
+    DeleteSticker { guild_id: Snowflake, index: usize, sticker: wcord_core::discord::model::Sticker },    DeleteEmoji { guild_id: Snowflake, index: usize, emoji: wcord_core::discord::model::GuildEmoji },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -3005,6 +3026,21 @@ impl WcordApp {
                 self.toast_text("webhook created");
                 self.dirty = true;
             }
+            RestOutcome::GuildStickerCreated(sticker) => {
+                if let Some(settings) = &self.server_settings {
+                    let guild_id = settings.guild_id;
+                    if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+                        if !guild.stickers.iter().any(|s| s.id == sticker.id) {
+                            guild.stickers.push(sticker);
+                        }
+                    }
+                }
+                if let Some(settings) = &mut self.server_settings {
+                    settings.sticker_form = None;
+                }
+                self.toast_text("sticker added");
+                self.dirty = true;
+            }
             RestOutcome::GuildEmojiCreated(emoji) => {
                 if let Some(settings) = &self.server_settings {
                     let guild_id = settings.guild_id;
@@ -3200,6 +3236,9 @@ impl WcordApp {
                 Pending::DeleteEmoji { emoji, .. } => {
                     self.toast_text(format!("deleted :{}:", emoji.name));
                 }
+                Pending::DeleteSticker { sticker, .. } => {
+                    self.toast_text(format!("deleted sticker {}", sticker.name));
+                }
                 Pending::DeleteWebhook { webhook, .. } => {
                     let label = webhook.name.clone().unwrap_or_else(|| "webhook".to_string());
                     self.toast_text(format!("deleted {label}"));
@@ -3307,6 +3346,12 @@ impl WcordApp {
                         if let Some(prev) = prev_state {
                             guild.voice_states.push(prev.clone());
                         }
+                    }
+                }
+                if let Pending::DeleteSticker { guild_id, index, sticker } = &pending {
+                    if let Some(guild) = self.state.guilds.get_mut(guild_id) {
+                        let at = (*index).min(guild.stickers.len());
+                        guild.stickers.insert(at, sticker.clone());
                     }
                 }
                 if let Pending::DeleteWebhook { index, webhook } = &pending {
@@ -5444,6 +5489,105 @@ impl WcordApp {
         self.request(
             Pending::DeleteWebhook { index, webhook },
             RestRequest::DeleteWebhook { webhook_id },
+        );
+    }
+
+    /// Pick a sticker file and open the creation form (moderators
+    /// only). Discord caps sticker uploads at 512 KiB.
+    pub fn pick_sticker_file(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        if !self.can_manage_emojis(settings.guild_id) {
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().add_filter("Stickers", &["png", "apng", "gif", "json"]);
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = std::path::PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                dialog = dialog.set_directory(pictures);
+            }
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > 512 * 1024 => {
+                self.toast_text("sticker file too large (max 512 KiB)");
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.toast_text(format!("could not read sticker file: {error}"));
+                return;
+            }
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "sticker".to_string());
+        let mut form = StickerCreateForm::default();
+        form.file = path;
+        form.name = TextInput::new(stem);
+        form.focus = 0;
+        if let Some(settings) = &mut self.server_settings {
+            settings.sticker_form = Some(form);
+            settings.name_focused = false;
+            settings.channel_focused = false;
+            settings.member_query_focused = false;
+            settings.webhook_name_focused = false;
+        }
+        self.dirty = true;
+    }
+
+    /// Validate and submit the sticker creation form.
+    pub fn save_sticker_create(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        let Some(form) = settings.sticker_form.clone() else { return };
+        let name = form.name.text.trim().to_string();
+        if name.chars().count() < 2 || name.chars().count() > 32 {
+            self.toast_text("sticker name must be 2-32 characters");
+            return;
+        }
+        let tags = form.tags.text.trim().to_string();
+        if tags.is_empty() {
+            self.toast_text("add tags so people can find the sticker");
+            return;
+        }
+        let description = form.description.text.trim().to_string();
+        if let Some(settings) = &mut self.server_settings {
+            settings.sticker_form = None;
+        }
+        self.request(
+            Pending::CreateSticker,
+            RestRequest::CreateGuildSticker {
+                guild_id,
+                name,
+                description,
+                tags,
+                file: form.file,
+            },
+        );
+    }
+
+    /// Delete a guild sticker (optimistic removal; rolled back on failure).
+    pub fn delete_sticker(&mut self, sticker_id: Snowflake) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        if !self.can_manage_emojis(guild_id) {
+            return;
+        }
+        let removed = self.state.guilds.get_mut(&guild_id).and_then(|guild| {
+            guild
+                .stickers
+                .iter()
+                .position(|s| s.id == sticker_id)
+                .map(|index| (index, guild.stickers.remove(index)))
+        });
+        let Some((index, sticker)) = removed else { return };
+        self.dirty = true;
+        self.request(
+            Pending::DeleteSticker { guild_id, index, sticker },
+            RestRequest::DeleteGuildSticker { guild_id, sticker_id },
         );
     }
 

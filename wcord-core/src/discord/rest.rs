@@ -178,6 +178,14 @@ pub enum RestRequest {
     FetchGuildWebhooks { guild_id: Snowflake },
     CreateWebhook { channel_id: Snowflake, name: String },
     DeleteWebhook { webhook_id: Snowflake },
+    CreateGuildSticker {
+        guild_id: Snowflake,
+        name: String,
+        description: String,
+        tags: String,
+        file: std::path::PathBuf,
+    },
+    DeleteGuildSticker { guild_id: Snowflake, sticker_id: Snowflake },
     DeleteGuildEmoji { guild_id: Snowflake, emoji_id: Snowflake },
     FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
@@ -238,6 +246,7 @@ pub enum RestOutcome {
     GuildEmojiCreated(GuildEmoji),
     GuildWebhooks(Vec<Webhook>),
     WebhookCreated(Box<Webhook>),
+    GuildStickerCreated(Sticker),
     StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
         scope: AppCommandScope,
@@ -364,7 +373,8 @@ impl RestRequest {
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
             RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } | RestRequest::FetchAuditLog { .. } | RestRequest::FetchGuildWebhooks { .. } => "GET",
-            RestRequest::CreateWebhook { .. } => "POST",
+            RestRequest::CreateWebhook { .. } | RestRequest::CreateGuildSticker { .. } => "POST",
+            RestRequest::DeleteGuildSticker { .. } => "DELETE",
             RestRequest::DeleteWebhook { .. } => "DELETE",
             RestRequest::SetScheduledEventInterest { interested, .. } => if *interested { "PUT" } else { "DELETE" },
 }
@@ -518,6 +528,10 @@ impl RestRequest {
             RestRequest::FetchGuildWebhooks { guild_id } => format!("{api_base}/guilds/{guild_id}/webhooks"),
             RestRequest::CreateWebhook { channel_id, .. } => format!("{api_base}/channels/{channel_id}/webhooks"),
             RestRequest::DeleteWebhook { webhook_id } => format!("{api_base}/webhooks/{webhook_id}"),
+            RestRequest::CreateGuildSticker { guild_id, .. } => format!("{api_base}/guilds/{guild_id}/stickers"),
+            RestRequest::DeleteGuildSticker { guild_id, sticker_id } => {
+                format!("{api_base}/guilds/{guild_id}/stickers/{sticker_id}")
+            }
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => {
                 format!("{api_base}/guilds/{guild_id}/emojis/{emoji_id}")
             }
@@ -618,6 +632,8 @@ impl RestRequest {
             RestRequest::FetchGuildWebhooks { guild_id } => format!("GET /guilds/{guild_id}/webhooks"),
             RestRequest::CreateWebhook { channel_id, .. } => format!("POST /channels/{channel_id}/webhooks"),
             RestRequest::DeleteWebhook { webhook_id } => format!("DELETE /webhooks/{webhook_id}"),
+            RestRequest::CreateGuildSticker { guild_id, .. } => format!("POST /guilds/{guild_id}/stickers"),
+            RestRequest::DeleteGuildSticker { guild_id, sticker_id } => format!("DELETE /guilds/{guild_id}/stickers/{sticker_id}"),
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => format!("DELETE /guilds/{guild_id}/emojis/{emoji_id}"),
             RestRequest::EditStageInstance { channel_id, .. } => format!("PATCH /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
@@ -832,6 +848,17 @@ impl RestRequest {
             RestRequest::CreateWebhook { name, .. } => {
                 RequestBody::Json(json!({ "name": name }))
             }
+            RestRequest::CreateGuildSticker { name, description, tags, file, .. } => {
+                RequestBody::FormFields {
+                    fields: vec![
+                        ("name".into(), name.clone()),
+                        ("description".into(), description.clone()),
+                        ("tags".into(), tags.clone()),
+                    ],
+                    file: file.clone(),
+                    boundary: make_boundary(),
+                }
+            }
             RestRequest::EditScheduledEvent {
                 channel_id,
                 name,
@@ -983,6 +1010,9 @@ enum RequestBody {
     None,
     Json(Value),
     Multipart { payload: Value, files: Vec<std::path::PathBuf>, boundary: String },
+    /// Plain form fields (no payload_json wrapper) plus one file
+    /// part — the shape sticker creation expects.
+    FormFields { fields: Vec<(String, String)>, file: std::path::PathBuf, boundary: String },
 }
 
 /// Build a `data:<mime>;base64,...` avatar URI from raw image bytes,
@@ -1518,6 +1548,42 @@ fn mime_for(filename: &str) -> &'static str {
     known_mime(filename).unwrap_or("application/octet-stream")
 }
 
+/// Plain multipart form: named text fields plus one file part
+/// named `file` (sticker creation shape).
+fn build_form_fields(
+    boundary: &str,
+    fields: &[(String, String)],
+    file: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for (name, value) in fields {
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+                name.replace('"', "_"),
+                value
+            )
+            .as_bytes(),
+        );
+    }
+    let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let filename = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .replace('"', "_");
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {}\r\n\r\n",
+            mime_for(&filename)
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&data);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Ok(out)
+}
+
 /// Discord's multipart upload format: one `payload_json` field plus
 /// `files[n]` fields.
 fn build_multipart(
@@ -1789,6 +1855,10 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::CreateWebhook { .. } => serde_json::from_value::<Webhook>(value)
             .map(|webhook| RestOutcome::WebhookCreated(Box::new(webhook)))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad webhook payload: {e}"), retry_after: None }),
+        RestRequest::DeleteGuildSticker { .. } => RestOutcome::Done,
+        RestRequest::CreateGuildSticker { .. } => serde_json::from_value::<Sticker>(value)
+            .map(RestOutcome::GuildStickerCreated)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad sticker payload: {e}"), retry_after: None }),
         RestRequest::DeleteWebhook { .. } => RestOutcome::Done,
         RestRequest::CreateGuildEmoji { .. } => serde_json::from_value::<GuildEmoji>(value)
             .map(RestOutcome::GuildEmojiCreated)
@@ -1852,6 +1922,16 @@ fn execute(
                 req.set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
                     .send_bytes(&bytes)
             }
+            RequestBody::FormFields { fields, file, boundary } => {
+                let bytes = match build_form_fields(boundary, fields, file) {
+                    Ok(bytes) => bytes,
+                    Err(message) => {
+                        return RestOutcome::Error { status: None, message, retry_after: None }
+                    }
+                };
+                req.set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+                    .send_bytes(&bytes)
+            }
             RequestBody::None => req.call(),
         };
 
@@ -1861,7 +1941,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } | RestRequest::UnbanMember { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } | RestRequest::UnbanMember { .. } | RestRequest::DeleteWebhook { .. } | RestRequest::DeleteGuildSticker { .. } | RestRequest::DeleteGuildEmoji { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -2868,6 +2948,57 @@ mod tests {
         assert_eq!(delete_webhook.method(), "DELETE");
         assert_eq!(delete_webhook.path("https://x/api"), "https://x/api/webhooks/70");
         assert!(matches!(outcome_from_json(&delete_webhook, json!({})), RestOutcome::Done));
+
+        // Sticker creation: plain form fields + file part (no
+        // payload_json wrapper like message uploads).
+        let create_sticker = RestRequest::CreateGuildSticker {
+            guild_id: 10,
+            name: "wave".into(),
+            description: "waving".into(),
+            tags: "hello, wave".into(),
+            file: std::path::PathBuf::from("/tmp/wave.png"),
+        };
+        assert_eq!(create_sticker.method(), "POST");
+        assert_eq!(create_sticker.path("https://x/api"), "https://x/api/guilds/10/stickers");
+        match create_sticker.body() {
+            RequestBody::FormFields { fields, file, .. } => {
+                assert_eq!(
+                    fields,
+                    vec![
+                        ("name".into(), "wave".into()),
+                        ("description".into(), "waving".into()),
+                        ("tags".into(), "hello, wave".into()),
+                    ]
+                );
+                assert_eq!(file, std::path::PathBuf::from("/tmp/wave.png"));
+            }
+            _ => panic!("expected form fields body"),
+        }
+        // The built multipart body carries the fields and file part.
+        let sticker_file = std::env::temp_dir().join(format!("wcord-test-sticker-{}.png", std::process::id()));
+        std::fs::write(&sticker_file, b"PNGDATA").unwrap();
+        let form = build_form_fields(
+            "BOUNDARY",
+            &[("name".into(), "wave".into())],
+            &sticker_file,
+        )
+        .unwrap();
+        let form_text = String::from_utf8_lossy(&form);
+        assert!(form_text.contains("name=\"name\"\r\n\r\nwave"), "{form_text}");
+        assert!(form_text.contains("name=\"file\"; filename="), "{form_text}");
+        assert!(form_text.contains("PNGDATA"), "{form_text}");
+        assert!(form_text.contains("--BOUNDARY--"), "{form_text}");
+        let _ = std::fs::remove_file(&sticker_file);
+        match outcome_from_json(
+            &create_sticker,
+            json!({"id": "90", "name": "wave", "format_type": 1, "available": true}),
+        ) {
+            RestOutcome::GuildStickerCreated(sticker) => assert_eq!(sticker.id, 90),
+            other => panic!("expected created sticker, got {other:?}"),
+        }
+        let delete_sticker = RestRequest::DeleteGuildSticker { guild_id: 10, sticker_id: 90 };
+        assert_eq!(delete_sticker.method(), "DELETE");
+        assert_eq!(delete_sticker.path("https://x/api"), "https://x/api/guilds/10/stickers/90");
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

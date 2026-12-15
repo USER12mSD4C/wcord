@@ -3460,7 +3460,8 @@ impl WcordApp {
                             || settings.role_focus != 0,
                         settings.editing_channel.is_some()
                             || settings.editing_role.is_some()
-                            || settings.creating_role,
+                            || settings.creating_role
+                            || settings.sticker_form.is_some(),
                     )
                 })
                 .unwrap_or((false, false));
@@ -3471,6 +3472,7 @@ impl WcordApp {
                     settings.editing_role = None;
                     settings.creating_role = false;
                     settings.role_focus = 0;
+                    settings.sticker_form = None;
                 }
             } else if focused {
                 if let Some(settings) = &mut self.server_settings {
@@ -3501,7 +3503,9 @@ impl WcordApp {
                     )
                 })
                 .unwrap_or((false, false, 0, 0, false));
-            if self.server_settings.as_ref().map(|s| s.webhook_name_focused).unwrap_or(false) {
+            if self.server_settings.as_ref().map(|s| s.sticker_form.is_some()).unwrap_or(false) {
+                self.save_sticker_create();
+            } else if self.server_settings.as_ref().map(|s| s.webhook_name_focused).unwrap_or(false) {
                 self.submit_webhook_create();
             } else if member_focused {
                 if let Some(settings) = &mut self.server_settings {
@@ -3520,7 +3524,13 @@ impl WcordApp {
             return;
         }
         if let Some(settings) = &mut self.server_settings {
-            let input = if settings.role_focus == 1 {
+            let input = if let Some(form) = settings.sticker_form.as_mut() {
+                Some(match form.focus {
+                    1 => &mut form.description,
+                    2 => &mut form.tags,
+                    _ => &mut form.name,
+                })
+            } else if settings.role_focus == 1 {
                 Some(&mut settings.role_name)
             } else if settings.role_focus == 2 {
                 Some(&mut settings.role_color)
@@ -3724,6 +3734,22 @@ impl WcordApp {
             }
             Action::SubmitWebhookCreate => self.submit_webhook_create(),
             Action::DeleteWebhook(webhook_id) => self.delete_webhook(webhook_id),
+            Action::StartStickerCreate => self.pick_sticker_file(),
+            Action::FocusStickerField(field) => {
+                if let Some(settings) = &mut self.server_settings {
+                    if let Some(form) = &mut settings.sticker_form {
+                        form.focus = field;
+                    }
+                }
+            }
+            Action::SubmitStickerCreate => self.save_sticker_create(),
+            Action::CancelStickerCreate => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.sticker_form = None;
+                }
+                self.dirty = true;
+            }
+            Action::DeleteSticker(sticker_id) => self.delete_sticker(sticker_id),
             Action::CopyWebhookUrl(webhook_id) => {
                 let url = self.server_settings.as_ref().and_then(|settings| {
                     settings.webhooks.iter().find(|w| w.id == webhook_id).and_then(|w| {
@@ -8211,6 +8237,89 @@ mod tests {
     }
 
     #[test]
+    fn stickers_tab_create_validation_and_delete_rollback() {
+        use crate::app::{Pending, StickerCreateForm};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, Sticker, User};
+        use wcord_core::discord::RestOutcome;
+
+        fn stickers_app(with_power: bool) -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let my_roles = if with_power {
+                serde_json::json!(["20"])
+            } else {
+                serde_json::json!([])
+            };
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "84", "name": "Stickers",
+                "channels": [{"id": "61", "type": 0, "name": "chat", "guild_id": "84", "position": 0}],
+                "members": [{"user": {"id": "1", "username": "alice"}, "roles": my_roles}],
+                "roles": [{"id": "20", "name": "mod", "permissions": "1073741824"}],
+                "stickers": [{"id": "90", "name": "wave", "format_type": 1, "available": true, "tags": "hello"}]
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+            app.state.me = Some(me);
+            app.open_server_settings(84);
+            app
+        }
+
+        // No MANAGE_EMOJIS: delete is a no-op.
+        let mut app = stickers_app(false);
+        app.delete_sticker(90);
+        assert_eq!(app.state.guilds[&84].stickers.len(), 1);
+
+        let mut app = stickers_app(true);
+        assert!(app.can_manage_emojis(84));
+
+        // Form validation: tags required, name 2-32 chars.
+        let mut form = StickerCreateForm::default();
+        form.file = std::path::PathBuf::from("/tmp/wave.png");
+        form.name.set("w");
+        form.tags.set("hello");
+        app.server_settings.as_mut().unwrap().sticker_form = Some(form.clone());
+        app.save_sticker_create();
+        assert!(app.server_settings.as_ref().unwrap().sticker_form.is_some(), "short name keeps form open");
+        form.name.set("wave");
+        form.tags.clear();
+        app.server_settings.as_mut().unwrap().sticker_form = Some(form);
+        app.save_sticker_create();
+        assert!(app.server_settings.as_ref().unwrap().sticker_form.is_some(), "missing tags keeps form open");
+        assert!(!app.pending.values().any(|p| matches!(p, Pending::CreateSticker)));
+
+        // Valid submit queues the upload; outcome appends the sticker.
+        app.server_settings.as_mut().unwrap().sticker_form.as_mut().unwrap().tags.set("hello, wave");
+        app.save_sticker_create();
+        assert!(app.server_settings.as_ref().unwrap().sticker_form.is_none(), "form closes on submit");
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::CreateSticker).then_some(*id))
+            .expect("create sticker pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::GuildStickerCreated(Sticker { id: 91, name: "wave".into(), description: None, tags: Some("hello, wave".into()), format_type: 1, available: true }),
+        );
+        assert_eq!(app.state.guilds[&84].stickers.len(), 2, "created sticker appended");
+
+        // Delete optimistic + rollback.
+        app.delete_sticker(90);
+        assert_eq!(app.state.guilds[&84].stickers.len(), 1);
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::DeleteSticker { .. }).then_some(*id))
+            .expect("delete sticker pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
+        );
+        assert_eq!(app.state.guilds[&84].stickers.len(), 2, "failed delete rolls back");
+        assert_eq!(app.state.guilds[&84].stickers[0].id, 90, "rollback restores index");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
@@ -8627,7 +8736,7 @@ mod tests {
         assert!(app.server_settings.is_some());
         app.draw(&mut canvas);
         assert!(app.hit.server_settings_panel.w > 700.0);
-        assert_eq!(app.hit.server_settings_tabs.len(), 9, "overview/channels/roles/invites/bans/audit/emojis/members/webhooks");
+        assert_eq!(app.hit.server_settings_tabs.len(), 10, "overview/channels/roles/invites/bans/audit/emojis/members/webhooks/stickers");
 
         // Channels tab: focus the name field, type, create.
         let (_, channels_tab) = app
