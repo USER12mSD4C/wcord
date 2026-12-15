@@ -88,9 +88,9 @@ pub enum RestRequest {
     /// Block a user.
     BlockUser { user_id: Snowflake },
     /// Create a role in a guild.
-    CreateRole { guild_id: Snowflake, name: String, color: u32, permissions: u64, hoist: bool, mentionable: bool },
+    CreateRole { guild_id: Snowflake, name: String, color: u32, permissions: u64, hoist: bool, mentionable: bool, icon: Option<Option<String>> },
     /// Edit a role's name/color/permissions/hoist/mentionable.
-    EditRole { guild_id: Snowflake, role_id: Snowflake, name: String, color: u32, permissions: u64, hoist: bool, mentionable: bool },
+    EditRole { guild_id: Snowflake, role_id: Snowflake, name: String, color: u32, permissions: u64, hoist: bool, mentionable: bool, icon: Option<Option<String>> },
     /// Delete a role.
     DeleteRole { guild_id: Snowflake, role_id: Snowflake },
     /// Grant a role to a guild member.
@@ -935,23 +935,31 @@ impl RestRequest {
                     "channel_id": channel_id.map(|id| id.to_string()),
                 }))
             }
-            RestRequest::CreateRole { name, color, permissions, hoist, mentionable, .. } => {
-                RequestBody::Json(json!({
+            RestRequest::CreateRole { name, color, permissions, hoist, mentionable, icon, .. } => {
+                let mut body = json!({
                     "name": name,
                     "color": color,
                     "permissions": permissions.to_string(),
                     "hoist": hoist,
                     "mentionable": mentionable,
-                }))
+                });
+                if let Some(icon) = icon {
+                    body["icon"] = icon.clone().map(Value::String).unwrap_or(Value::Null);
+                }
+                RequestBody::Json(body)
             }
-            RestRequest::EditRole { name, color, permissions, hoist, mentionable, .. } => {
-                RequestBody::Json(json!({
+            RestRequest::EditRole { name, color, permissions, hoist, mentionable, icon, .. } => {
+                let mut body = json!({
                     "name": name,
                     "color": color,
                     "permissions": permissions.to_string(),
                     "hoist": hoist,
                     "mentionable": mentionable,
-                }))
+                });
+                if let Some(icon) = icon {
+                    body["icon"] = icon.clone().map(Value::String).unwrap_or(Value::Null);
+                }
+                RequestBody::Json(body)
             }
             RestRequest::EditChannel { name, topic, rate_limit_per_user, permission_overwrites, parent_id, position, nsfw, user_limit, .. } => {
                 let mut body = serde_json::Map::new();
@@ -3043,6 +3051,7 @@ mod tests {
             permissions: 8,
             hoist: true,
             mentionable: false,
+            icon: None,
         };
         assert_eq!(role.method(), "POST");
         assert_eq!(role.path("https://x/api"), "https://x/api/guilds/10/roles");
@@ -3063,9 +3072,29 @@ mod tests {
             permissions: 16,
             hoist: false,
             mentionable: true,
+            icon: Some(Some("data:image/png;base64,aGk=".into())),
         };
         assert_eq!(edit_role.method(), "PATCH");
         assert_eq!(edit_role.path("https://x/api"), "https://x/api/guilds/10/roles/13");
+        match edit_role.body() {
+            RequestBody::Json(body) => assert_eq!(body["icon"], "data:image/png;base64,aGk="),
+            _ => panic!("expected a JSON body"),
+        }
+        // Clearing an icon sends an explicit null.
+        let clear_icon = RestRequest::EditRole {
+            guild_id: 10,
+            role_id: 13,
+            name: "moderators".into(),
+            color: 0,
+            permissions: 16,
+            hoist: false,
+            mentionable: true,
+            icon: Some(None),
+        };
+        match clear_icon.body() {
+            RequestBody::Json(body) => assert!(body["icon"].is_null()),
+            _ => panic!("expected a JSON body"),
+        }
         let delete_role = RestRequest::DeleteRole { guild_id: 10, role_id: 13 };
         assert_eq!(delete_role.method(), "DELETE");
         assert_eq!(delete_role.path("https://x/api"), "https://x/api/guilds/10/roles/13");

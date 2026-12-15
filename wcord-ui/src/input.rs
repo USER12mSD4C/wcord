@@ -3687,6 +3687,14 @@ impl WcordApp {
                     settings.role_hoist = !settings.role_hoist;
                 }
             }
+            Action::UploadRoleIcon => self.pick_role_icon(),
+            Action::RemoveRoleIcon => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.role_icon_uri = None;
+                    settings.role_icon_cleared = true;
+                }
+                self.dirty = true;
+            }
             Action::ToggleRoleMentionable => {
                 if let Some(settings) = &mut self.server_settings {
                     settings.role_mentionable = !settings.role_mentionable;
@@ -8353,6 +8361,47 @@ mod tests {
         }
         assert_eq!(app.server_settings.as_ref().unwrap().audit_filter_idx, 0);
         assert_eq!(app.audit_action_filter(), None);
+    }
+
+    #[test]
+    fn role_icon_clear_and_pending_upload_flow() {
+        use crate::app::{Pending, ServerSettingsAction};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "85", "name": "Icons",
+            "channels": [{"id": "61", "type": 0, "name": "chat", "guild_id": "85", "position": 0}],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "roles": [{"id": "20", "name": "mod", "icon": "abc123", "position": 1}]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.open_server_settings(85);
+
+        // Removing the icon sends a clear and drops it locally.
+        app.begin_edit_role(20);
+        app.run_server_settings_action(ServerSettingsAction::RemoveRoleIcon);
+        assert!(app.server_settings.as_ref().unwrap().role_icon_cleared);
+        app.save_role();
+        assert_eq!(app.state.guilds[&85].roles[0].icon, None, "cleared icon removed locally");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "role PATCH queued");
+        {
+            let settings = app.server_settings.as_ref().unwrap();
+            assert!(!settings.role_icon_cleared && settings.role_icon_uri.is_none(), "editor icon state resets after save");
+        }
+
+        // A pending upload keeps the old hash until the gateway syncs.
+        app.state.guilds.get_mut(&85).unwrap().roles[0].icon = Some("abc123".into());
+        app.begin_edit_role(20);
+        app.server_settings.as_mut().unwrap().role_icon_uri = Some("data:image/png;base64,aGk=".into());
+        app.save_role();
+        assert_eq!(
+            app.state.guilds[&85].roles[0].icon.as_deref(),
+            Some("abc123"),
+            "upload does not overwrite the hash locally"
+        );
     }
 
     #[test]

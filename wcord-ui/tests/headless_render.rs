@@ -2409,6 +2409,45 @@ fn stickers_tab_lists_stickers_and_form() {
 }
 
 #[test]
+fn role_editor_shows_icon_controls() {
+    use wcord_ui::app::ServerSettingsTab;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild",
+        "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": [
+            {"id": "20", "name": "mod", "icon": "abc123", "position": 2},
+            {"id": "21", "name": "plain", "position": 1}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.open_server_settings(10);
+    app.server_settings.as_mut().unwrap().tab = ServerSettingsTab::Roles;
+
+    // Iconed role: upload + remove controls in the editor.
+    app.begin_edit_role(20);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Role icon"), "icon row:\n{text}");
+    assert!(text.contains("Upload icon"), "upload button:\n{text}");
+    assert!(text.contains("Remove icon"), "remove button with existing icon:\n{text}");
+
+    // Plain role: no remove button.
+    app.begin_edit_role(21);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Upload icon"), "upload still offered:\n{text}");
+    assert!(!text.contains("Remove icon"), "no remove without an icon:\n{text}");
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::{ServerSettingsAction, ServerSettingsTab};
 

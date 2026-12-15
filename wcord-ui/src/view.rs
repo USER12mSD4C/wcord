@@ -5406,7 +5406,7 @@ impl WcordApp {
 
                 // Role editor panel (create or edit).
                 if settings.creating_role || settings.editing_role.is_some() {
-                    let panel_h = 370.0;
+                    let panel_h = 404.0;
                     let panel = Rect::new(content.x, y, content.w, panel_h);
                     paint.rounded(panel, 8.0, self.theme.background_secondary);
                     let mut ey = y + 10.0;
@@ -5447,6 +5447,45 @@ impl WcordApp {
                     paint.text_top(mention_box.right() + 8.0, ey + 4.0, "Allow anyone to @mention this role", 12.0, self.theme.text_normal, false);
                     self.hit.server_settings_rows.push((ServerSettingsAction::ToggleRoleMentionable, Rect::new(mention_box.x, ey, 320.0, 24.0)));
                     ey += 34.0;
+                    // Role icon: preview + upload/remove.
+                    {
+                        let existing_icon = settings.editing_role.and_then(|role_id| {
+                            self.state
+                                .guilds
+                                .get(&settings.guild_id)
+                                .and_then(|g| g.roles.iter().find(|r| r.id == role_id))
+                                .and_then(|r| r.icon.clone())
+                                .filter(|h| !h.is_empty())
+                                .map(|hash| format!("https://cdn.discordapp.com/role-icons/{role_id}/{hash}.png?size=64"))
+                        });
+                        let preview = Rect::new(panel.x + 12.0, ey, 30.0, 30.0);
+                        let has_existing = existing_icon.is_some();
+                        if settings.role_icon_uri.is_some() {
+                            paint.rounded(preview, 6.0, with_alpha(self.theme.accent, 0.5));
+                            paint.bordered(preview, 6.0, [0.0; 4], 1.0, self.theme.accent);
+                        } else if !settings.role_icon_cleared && has_existing {
+                            if !self.try_draw_avatar_image(paint, preview, existing_icon, 6.0) {
+                                paint.rounded(preview, 6.0, self.theme.background_tertiary);
+                            }
+                        } else {
+                            paint.rounded(preview, 6.0, self.theme.background_tertiary);
+                            paint.bordered(preview, 6.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.8));
+                        }
+                        paint.text_top(preview.right() + 10.0, ey + 9.0, "Role icon", 12.0, self.theme.text_normal, false);
+                        let upload = Rect::new(preview.right() + 90.0, ey + 2.0, 110.0, 26.0);
+                        paint.rounded(upload, 6.0, self.theme.background_selected);
+                        paint.centered_text(upload.x + upload.w / 2.0, upload.y + 17.0, "Upload icon", 11.0, self.theme.text_normal, false);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::UploadRoleIcon, upload));
+                        let has_icon = settings.role_icon_uri.is_some()
+                            || (has_existing && !settings.role_icon_cleared);
+                        if has_icon {
+                            let remove = Rect::new(upload.right() + 8.0, ey + 2.0, 110.0, 26.0);
+                            paint.rounded(remove, 6.0, self.theme.background_selected);
+                            paint.centered_text(remove.x + remove.w / 2.0, remove.y + 17.0, "Remove icon", 11.0, self.theme.danger, false);
+                            self.hit.server_settings_rows.push((ServerSettingsAction::RemoveRoleIcon, remove));
+                        }
+                    }
+                    ey += 40.0;
                     paint.text_top(panel.x + 12.0, ey, "Permissions", 11.0, self.theme.text_muted, false);
                     ey += 18.0;
                     for (i, (label, bit)) in ROLE_PERMS.iter().enumerate() {
@@ -5455,7 +5494,12 @@ impl WcordApp {
                         let bx = panel.x + 12.0 + col * 300.0;
                         let by = ey + row_i * 26.0;
                         let on = settings.role_perms & bit != 0;
-                        checkbox(paint, on, Rect::new(bx, by + 2.0, 18.0, 18.0));
+                        let perm_box = Rect::new(bx, by + 2.0, 18.0, 18.0);
+                        paint.rounded(perm_box, 4.0, if on { self.theme.accent } else { self.theme.background_tertiary });
+                        paint.bordered(perm_box, 4.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                        if on {
+                            icon(paint, perm_box, ICON_CHECK, 12.0, [1.0; 4]);
+                        }
                         paint.text_top(bx + 26.0, by + 4.0, label, 12.0, if on { self.theme.text_bright } else { self.theme.text_normal }, false);
                         self.hit.server_settings_rows.push((ServerSettingsAction::ToggleRolePerm(*bit), Rect::new(bx, by, 290.0, 24.0)));
                     }
@@ -5474,10 +5518,15 @@ impl WcordApp {
 
                 // Role list, highest position first (like Discord).
                 let Some(guild) = self.state.guilds.get(&settings.guild_id) else { return };
-                let mut roles: Vec<&m::Role> = guild.roles.iter().collect();
-                roles.sort_by_key(|r| std::cmp::Reverse(r.position));
+                let mut sorted_refs: Vec<&m::Role> = guild.roles.iter().collect();
+                sorted_refs.sort_by_key(|r| std::cmp::Reverse(r.position));
+                let roles: Vec<(Snowflake, String, u32, bool, Option<String>)> = sorted_refs
+                    .iter()
+                    .map(|r| (r.id, r.name.clone(), r.color, r.managed, r.icon.clone()))
+                    .collect();
                 let members_snapshot: Vec<Vec<Snowflake>> = guild.members.iter().map(|mem| mem.roles.clone()).collect();
-                for role in roles {
+                for role in &roles {
+                    let (role_id, role_name, role_color_value, role_managed, role_icon) = (role.0, &role.1, role.2, role.3, &role.4);
                     let row = Rect::new(content.x, y, content.w, 34.0);
                     y += 38.0;
                     max_y = max_y.max(row.bottom());
@@ -5487,26 +5536,37 @@ impl WcordApp {
                     if hovered(self.mouse, row) {
                         paint.rounded(row, 5.0, self.theme.background_hover);
                     }
-                    let dot_color = if role.color != 0 { role_color(role.color) } else { self.theme.text_muted };
-                    paint.circle(Vec2::new(row.x + 14.0, row.y + 17.0), 6.0, dot_color);
-                    let name_color = if role.color != 0 { role_color(role.color) } else { self.theme.text_normal };
-                    paint.text_clipped(row.x + 28.0, row.y + 9.0, &role.name, 13.0, name_color, false, row.w - 220.0);
-                    let count = members_snapshot.iter().filter(|roles_of| roles_of.contains(&role.id)).count();
-                    let managed_note = if role.managed { " (managed)" } else { "" };
+                    let dot_color = if role_color_value != 0 { role_color(role_color_value) } else { self.theme.text_muted };
+                    let role_icon_url = role_icon
+                        .as_deref()
+                        .filter(|hash| !hash.is_empty())
+                        .map(|hash| format!("https://cdn.discordapp.com/role-icons/{}/{}.png?size=64", role_id, hash));
+                    if role_icon_url.is_some() {
+                        let icon_rect = Rect::new(row.x + 6.0, row.y + 5.0, 24.0, 24.0);
+                        if !self.try_draw_avatar_image(paint, icon_rect, role_icon_url, 6.0) {
+                            paint.circle(Vec2::new(row.x + 14.0, row.y + 17.0), 6.0, dot_color);
+                        }
+                    } else {
+                        paint.circle(Vec2::new(row.x + 14.0, row.y + 17.0), 6.0, dot_color);
+                    }
+                    let name_color = if role_color_value != 0 { role_color(role_color_value) } else { self.theme.text_normal };
+                    paint.text_clipped(row.x + 28.0, row.y + 9.0, role_name, 13.0, name_color, false, row.w - 220.0);
+                    let count = members_snapshot.iter().filter(|roles_of| roles_of.contains(&role_id)).count();
+                    let managed_note = if role_managed { " (managed)" } else { "" };
                     paint.text_top(row.right() - 210.0, row.y + 10.0, &format!("{count} members{managed_note}"), 11.0, self.theme.text_muted, false);
                     let edit = Rect::new(row.right() - 92.0, row.y + 6.0, 56.0, 22.0);
                     if hovered(self.mouse, edit) {
                         paint.rounded(edit, 4.0, self.theme.background_hover);
                     }
                     paint.centered_text(edit.x + edit.w / 2.0, edit.y + 6.0, "Edit", 11.0, self.theme.text_normal, false);
-                    self.hit.server_settings_rows.push((ServerSettingsAction::EditRole(role.id), edit));
-                    if role.id != settings.guild_id && !role.managed {
+                    self.hit.server_settings_rows.push((ServerSettingsAction::EditRole(role_id), edit));
+                    if role_id != settings.guild_id && !role_managed {
                         let delete = Rect::new(row.right() - 28.0, row.y + 6.0, 22.0, 22.0);
                         if hovered(self.mouse, delete) {
                             paint.rounded(delete, 4.0, with_alpha(self.theme.danger, 0.25));
                         }
                         icon(paint, delete, ICON_DELETE, 12.0, self.theme.danger);
-                        self.hit.server_settings_rows.push((ServerSettingsAction::DeleteRole(role.id), delete));
+                        self.hit.server_settings_rows.push((ServerSettingsAction::DeleteRole(role_id), delete));
                     }
                 }
             }

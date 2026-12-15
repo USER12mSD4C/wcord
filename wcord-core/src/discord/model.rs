@@ -171,6 +171,9 @@ pub struct Role {
     pub mentionable: bool,
     #[serde(default, with = "permission_bits")]
     pub permissions: u64,
+    /// Role icon hash (CDN: role-icons/{role_id}/{icon}.png).
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 /// VIEW_AUDIT_LOG and friends live above this, SEND_MESSAGES is bit 11.

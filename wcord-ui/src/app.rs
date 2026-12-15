@@ -259,6 +259,8 @@ pub enum ServerSettingsAction {
     FocusRoleColor,
     ToggleRolePerm(u64),
     ToggleRoleHoist,
+    UploadRoleIcon,
+    RemoveRoleIcon,
     ToggleRoleMentionable,
     SaveRole,
     CancelRoleEdit,
@@ -329,6 +331,10 @@ pub struct ServerSettings {
     pub role_color: crate::widgets::TextInput,
     pub role_perms: u64,
     pub role_hoist: bool,
+    /// Pending role-icon upload (data URI) in the role editor.
+    pub role_icon_uri: Option<String>,
+    /// Role icon removal requested in the editor.
+    pub role_icon_cleared: bool,
     pub role_mentionable: bool,
     /// Which role field is focused: 0 none, 1 name, 2 color.
     pub role_focus: u8,
@@ -7527,6 +7533,8 @@ impl WcordApp {
             settings.role_perms = PERM_VIEW_CHANNEL | PERM_SEND_MESSAGES;
             settings.role_hoist = false;
             settings.role_mentionable = false;
+            settings.role_icon_uri = None;
+            settings.role_icon_cleared = false;
             settings.role_focus = 1;
             settings.scroll = 0.0;
             settings.editing_channel = None;
@@ -7559,6 +7567,8 @@ impl WcordApp {
             settings.role_perms = role.permissions;
             settings.role_hoist = role.hoist;
             settings.role_mentionable = role.mentionable;
+            settings.role_icon_uri = None;
+            settings.role_icon_cleared = false;
             settings.role_focus = 1;
             settings.scroll = 0.0;
             settings.editing_channel = None;
@@ -7569,6 +7579,32 @@ impl WcordApp {
 
     /// Save the role editor (create or edit), with optimistic local
     /// state for edits; gateway role events confirm both.
+    /// Pick a role icon file; held as a data URI and sent with the
+    /// next role save.
+    pub fn pick_role_icon(&mut self) {
+        let mut dialog = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = std::path::PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                dialog = dialog.set_directory(pictures);
+            }
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() <= 512 * 1024 => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("icon.png").to_string();
+                let uri = wcord_core::discord::rest::avatar_data_uri(&bytes, &name);
+                if let Some(settings) = &mut self.server_settings {
+                    settings.role_icon_uri = Some(uri);
+                    settings.role_icon_cleared = false;
+                }
+                self.dirty = true;
+            }
+            Ok(_) => self.toast_text("role icon too large (max 512 KiB)"),
+            Err(error) => self.toast_text(format!("could not read icon file: {error}")),
+        }
+    }
+
     pub fn save_role(&mut self) {
         let Some(settings) = &self.server_settings else { return };
         let guild_id = settings.guild_id;
@@ -7590,16 +7626,21 @@ impl WcordApp {
             }
         };
         let (permissions, hoist, mentionable) = (settings.role_perms, settings.role_hoist, settings.role_mentionable);
+        let icon: Option<Option<String>> = if settings.role_icon_cleared {
+            Some(None)
+        } else {
+            settings.role_icon_uri.clone().map(Some)
+        };
         if settings.creating_role {
             self.request(
                 Pending::Server,
-                RestRequest::CreateRole { guild_id, name, color, permissions, hoist, mentionable },
+                RestRequest::CreateRole { guild_id, name, color, permissions, hoist, mentionable, icon },
             );
             self.toast_text("role created");
         } else if let Some(role_id) = settings.editing_role {
             self.request(
                 Pending::Server,
-                RestRequest::EditRole { guild_id, role_id, name: name.clone(), color, permissions, hoist, mentionable },
+                RestRequest::EditRole { guild_id, role_id, name: name.clone(), color, permissions, hoist, mentionable, icon: icon.clone() },
             );
             if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
                 if let Some(role) = guild.roles.iter_mut().find(|r| r.id == role_id) {
@@ -7608,6 +7649,10 @@ impl WcordApp {
                     role.permissions = permissions;
                     role.hoist = hoist;
                     role.mentionable = mentionable;
+                    if icon == Some(None) {
+                        role.icon = None;
+                    }
+                    // Uploads keep the old hash until the gateway syncs.
                 }
             }
             self.toast_text("role updated");
@@ -7618,6 +7663,8 @@ impl WcordApp {
             settings.creating_role = false;
             settings.editing_role = None;
             settings.role_focus = 0;
+            settings.role_icon_uri = None;
+            settings.role_icon_cleared = false;
         }
         self.dirty = true;
     }
