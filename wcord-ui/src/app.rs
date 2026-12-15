@@ -73,6 +73,7 @@ pub enum SettingsEntry {
     CycleCamera,
     CycleCameraResolution,
     CycleVoiceMode,
+    ToggleNoiseSuppression,
     CyclePttKey,
     RefreshDevices,
     Logout,
@@ -2083,6 +2084,7 @@ impl WcordApp {
     /// Settings slider drag update: map pointer x onto the track.
     /// Push the configured voice mode to the voice worker.
     pub fn apply_voice_mode(&self) {
+        self.network.voice_set_noise_suppression(self.config.noise_suppression);
         match self.config.voice_mode.as_str() {
             "ptt" => {
                 self.network.voice_set_activation(None);

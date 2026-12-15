@@ -95,6 +95,9 @@ pub struct Config {
     /// Voice input mode: "open", "ptt", or "activity".
     #[serde(default = "default_voice_mode")]
     pub voice_mode: String,
+    /// RNNoise microphone noise suppression.
+    #[serde(default)]
+    pub noise_suppression: bool,
     /// Voice-activity sensitivity 0.0..=1.0 (higher = quieter gate).
     #[serde(default = "default_voice_threshold")]
     pub voice_threshold: f32,
@@ -202,6 +205,7 @@ impl Default for Config {
             camera_height: 720,
             voice_mode: "open".to_string(),
             voice_threshold: 0.5,
+            noise_suppression: false,
             ptt_key: "alt_right".to_string(),
             muted_channels: Vec::new(),
             muted_guilds: Vec::new(),

@@ -86,6 +86,8 @@ pub enum VoiceCommand {
     /// Voice-activity gate: Some(threshold 0..=1) only transmits
     /// frames louder than the threshold; None disables the gate.
     SetActivation { threshold: Option<f32> },
+    /// RNNoise microphone noise suppression on/off.
+    SetNoiseSuppression { enabled: bool },
     /// Per-user playback volume multiplier (1.0 = unchanged, 0..=2).
     SetUserVolume { user_id: Snowflake, volume: f32 },
     /// Leave the current connection.
@@ -252,6 +254,7 @@ fn voice_session(
     let ptt_gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let activation_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let activation_threshold = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.5f32.to_bits()));
+    let noise_suppression = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut deafened = false;
     let mut _microphone: Option<MicSender> = None;
     // DAVE (E2EE) state: the MLS session, the negotiated protocol version
@@ -335,6 +338,9 @@ fn voice_session(
                 }
                 Ok(VoiceCommand::SetDeafened { deafened: now_deafened }) => {
                     deafened = now_deafened;
+                }
+                Ok(VoiceCommand::SetNoiseSuppression { enabled }) => {
+                    noise_suppression.store(enabled, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(VoiceCommand::SetActivation { threshold }) => {
                     match threshold {
@@ -610,6 +616,7 @@ fn voice_session(
                                         ptt_gate.clone(),
                                         activation_on.clone(),
                                         activation_threshold.clone(),
+                                        noise_suppression.clone(),
                                         dave.clone(),
                                         audio_input.map(str::to_string),
                                     );
@@ -1169,6 +1176,7 @@ impl MicSender {
         ptt_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
         activation_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
         activation_threshold: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        noise_suppression: std::sync::Arc<std::sync::atomic::AtomicBool>,
         dave: SharedDave,
         device: Option<String>,
     ) -> Option<Self> {
@@ -1176,7 +1184,7 @@ impl MicSender {
         let stop_thread = stop.clone();
         let handle = std::thread::Builder::new()
             .name("wcord-mic".into())
-            .spawn(move || mic_loop(socket, server, key, ssrc, muted, ptt_gate, activation_on, activation_threshold, dave, stop_thread, device))
+            .spawn(move || mic_loop(socket, server, key, ssrc, muted, ptt_gate, activation_on, activation_threshold, noise_suppression, dave, stop_thread, device))
             .ok()?;
         Some(Self { stop, _handle: Some(handle) })
     }
@@ -1431,6 +1439,36 @@ fn frame_rms(pcm: &[i16]) -> f64 {
     energy.sqrt()
 }
 
+/// Run one stereo 20 ms frame (960 samples/channel) through RNNoise:
+/// downmix to mono, denoise two 480-sample subframes, write back to
+/// both channels. The first processed frame's output is discarded
+/// (fade-in artifacts), per the nnnoiseless docs.
+fn denoise_stereo_frame(state: &mut Option<Box<nnnoiseless::DenoiseState<'static>>>, pcm: &mut [i16]) {
+    let state = state.get_or_insert_with(nnnoiseless::DenoiseState::new);
+    let mut input = [0f32; 480];
+    let mut output = [0f32; 480];
+    for sub in 0..2 {
+        for i in 0..480 {
+            let index = (sub * 480 + i) * 2;
+            if index + 1 >= pcm.len() {
+                break;
+            }
+            let mono = (pcm[index] as i32 + pcm[index + 1] as i32) / 2;
+            input[i] = mono as f32 / 32768.0;
+        }
+        state.process_frame(&mut output, &input);
+        for i in 0..480 {
+            let index = (sub * 480 + i) * 2;
+            if index + 1 >= pcm.len() {
+                break;
+            }
+            let value = (output[i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
+            pcm[index] = value;
+            pcm[index + 1] = value;
+        }
+    }
+}
+
 /// Whether a frame at `rms` passes a voice-activity threshold
 /// (0..=1 sensitivity; 1.0 needs RMS >= 4000, silence never passes
 /// unless the threshold is 0).
@@ -1448,6 +1486,7 @@ fn mic_loop(
     ptt_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     activation_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
     activation_threshold: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    noise_suppression: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dave: SharedDave,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     device: Option<String>,
@@ -1485,6 +1524,7 @@ fn mic_loop(
             return;
         };
         log::info!("voice: microphone capturing (device {device_name:?})");
+        let mut denoise_state: Option<Box<nnnoiseless::DenoiseState<'static>>> = None;
         let mut pcm = [0i16; FRAME_SAMPLES * 2];
         let mut encoded = [0u8; 4000];
         let mut sequence: u16 = 0;
@@ -1508,6 +1548,11 @@ fn mic_loop(
                 if !activation_allows(frame_rms(&pcm), threshold) {
                     continue;
                 }
+            }
+            if noise_suppression.load(Ordering::Relaxed) {
+                denoise_stereo_frame(&mut denoise_state, &mut pcm);
+            } else {
+                denoise_state = None;
             }
             let len = opus_encode(encoder, pcm.as_ptr(), FRAME_SAMPLES as i32, encoded.as_mut_ptr(), encoded.len() as i32);
             if len <= 0 {
@@ -1670,6 +1715,38 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn denoise_preserves_tone_and_rejects_silence() {
+        // A steady 440 Hz tone at healthy level survives RNNoise.
+        let mut state: Option<Box<nnnoiseless::DenoiseState<'static>>> = None;
+        let mut pcm = [0i16; FRAME_SAMPLES * 2];
+        let mut set_tone = |pcm: &mut [i16; FRAME_SAMPLES * 2], phase: f32| {
+            for i in 0..FRAME_SAMPLES {
+                let t = (phase + i as f32) / 48_000.0;
+                let v = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 12_000.0;
+                pcm[i * 2] = v as i16;
+                pcm[i * 2 + 1] = v as i16;
+            }
+        };
+        set_tone(&mut pcm, 0.0);
+        let in_rms = frame_rms(&pcm);
+        // Warm up a few frames, then measure the last.
+        for step in 1..6 {
+            set_tone(&mut pcm, (step * FRAME_SAMPLES) as f32);
+            denoise_stereo_frame(&mut state, &mut pcm);
+        }
+        let out_rms = frame_rms(&pcm);
+        assert!(out_rms > in_rms * 0.4, "tone preserved: in {in_rms} out {out_rms}");
+
+        // Silence with a fresh state stays near-silent out.
+        let mut fresh: Option<Box<nnnoiseless::DenoiseState<'static>>> = None;
+        let mut silent = [0i16; FRAME_SAMPLES * 2];
+        for _ in 0..4 {
+            denoise_stereo_frame(&mut fresh, &mut silent);
+        }
+        assert!(frame_rms(&silent) < 50.0, "silence stays silent: {}", frame_rms(&silent));
+    }
 
     #[test]
     fn activation_gate_uses_rms_threshold() {

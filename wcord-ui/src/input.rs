@@ -3044,6 +3044,12 @@ impl WcordApp {
                 self.save_config();
                 self.dirty = true;
             }
+            SettingsEntry::ToggleNoiseSuppression => {
+                self.config.noise_suppression = !self.config.noise_suppression;
+                self.network.voice_set_noise_suppression(self.config.noise_suppression);
+                self.save_config();
+                self.dirty = true;
+            }
             SettingsEntry::CyclePttKey => {
                 let ids: Vec<&str> = crate::app::PTT_KEYS.iter().map(|(id, _)| *id).collect();
                 let current = ids.iter().position(|id| *id == self.config.ptt_key).unwrap_or(0);
@@ -4260,6 +4266,7 @@ mod tests {
             SettingsEntry::CycleCamera,
             SettingsEntry::RefreshDevices,
             SettingsEntry::CycleVoiceMode,
+            SettingsEntry::ToggleNoiseSuppression,
         ] {
             assert!(
                 app.settings_entries.iter().any(|entry| std::mem::discriminant(entry) == std::mem::discriminant(&expected)),
@@ -8624,6 +8631,13 @@ mod tests {
         assert_eq!(app.config.voice_threshold, 0.0, "threshold clamps low");
         app.set_voice_threshold(0.25);
         assert_eq!(app.config.voice_threshold, 0.25);
+
+        // Noise suppression defaults off and toggles.
+        assert!(!app.config.noise_suppression);
+        app.activate_settings(SettingsEntry::ToggleNoiseSuppression);
+        assert!(app.config.noise_suppression);
+        app.activate_settings(SettingsEntry::ToggleNoiseSuppression);
+        assert!(!app.config.noise_suppression);
     }
 
     #[test]

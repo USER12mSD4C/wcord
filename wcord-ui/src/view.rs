@@ -9753,6 +9753,7 @@ impl WcordApp {
                     _ => "Open mic",
                 };
                 self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::CycleVoiceMode, "Voice mode", voice_mode_label, false);
+                self.settings_row(paint, content, &mut y, &mut max_y, &mut row_index, SettingsEntry::ToggleNoiseSuppression, "Noise suppression", if self.config.noise_suppression { "On" } else { "Off" }, false);
                 if self.config.voice_mode == "activity" {
                     let sens_row = Rect::new(content.x, y, content.w, 36.0);
                     if sens_row.y >= content.y && sens_row.bottom() <= content.bottom() {
