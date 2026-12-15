@@ -500,6 +500,39 @@ impl WcordApp {
             self.dirty = true;
             return;
         }
+        if self.emoji_name_prompt.is_some() {
+            match &key.logical_key {
+                Key::Named(NamedKey::Escape) => self.emoji_name_prompt = None,
+                Key::Named(NamedKey::Enter) => self.save_emoji_name(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some((_, _, input)) = &mut self.emoji_name_prompt { input.backspace(); }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some((_, _, input)) = &mut self.emoji_name_prompt { input.delete(); }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some((_, _, input)) = &mut self.emoji_name_prompt { input.left(); }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some((_, _, input)) = &mut self.emoji_name_prompt { input.right(); }
+                }
+                Key::Named(NamedKey::Home) => {
+                    if let Some((_, _, input)) = &mut self.emoji_name_prompt { input.home(); }
+                }
+                Key::Named(NamedKey::End) => {
+                    if let Some((_, _, input)) = &mut self.emoji_name_prompt { input.end(); }
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        if !text.chars().any(|c| c.is_control()) {
+                            if let Some((_, _, input)) = &mut self.emoji_name_prompt { input.insert(text); }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         if self.stage_topic_prompt.is_some() {
             match &key.logical_key {
                 Key::Named(NamedKey::Escape) => self.stage_topic_prompt = None,
@@ -1479,6 +1512,10 @@ impl WcordApp {
             input.insert(text);
             return;
         }
+        if let Some((_, _, input)) = &mut self.emoji_name_prompt {
+            input.insert(text);
+            return;
+        }
         if let Some(input) = self.event_focused_input() {
             input.insert(text);
             return;
@@ -1734,6 +1771,16 @@ impl WcordApp {
                 }
             } else if !self.hit.modal_panel.contains(position) {
                 self.modal = None;
+                self.dirty = true;
+            }
+            return;
+        }
+        // Emoji-name prompt captures clicks while open.
+        if self.emoji_name_prompt.is_some() {
+            if self.hit.emoji_prompt_save.contains(position) {
+                self.save_emoji_name();
+            } else if self.hit.emoji_prompt_cancel.contains(position) || !self.hit.emoji_prompt_panel.contains(position) {
+                self.emoji_name_prompt = None;
                 self.dirty = true;
             }
             return;
@@ -3608,6 +3655,8 @@ impl WcordApp {
             Action::LoadMoreBans => self.load_more_bans(),
             Action::FetchAuditLog => self.fetch_audit_log(),
             Action::LoadMoreAudit => self.load_more_audit(),
+            Action::UploadEmoji => self.pick_emoji_file(),
+            Action::DeleteEmoji(emoji_id) => self.delete_emoji(emoji_id),
             Action::UnbanMember(user_id) => self.unban_member(user_id),
             Action::RevokeInvite(code) => self.revoke_server_invite(code),
         }
@@ -7661,6 +7710,88 @@ mod tests {
     }
 
     #[test]
+    fn emoji_sanitize_prompt_and_delete_flow() {
+        use crate::app::{sanitize_emoji_name, Pending};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, GuildEmoji, User};
+        use wcord_core::discord::RestOutcome;
+
+        assert_eq!(sanitize_emoji_name("My Cat!"), "MyCat");
+        assert_eq!(sanitize_emoji_name("__weird__name"), "weird_name");
+        assert_eq!(sanitize_emoji_name(""), "");
+        assert_eq!(sanitize_emoji_name(&"a".repeat(50)).len(), 32);
+
+        fn emojis_app(with_permission: bool) -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let member_roles = if with_permission {
+                serde_json::json!(["20"])
+            } else {
+                serde_json::json!([])
+            };
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "79", "name": "Emojis",
+                "channels": [{"id": "61", "type": 0, "name": "chat", "guild_id": "79", "position": 0}],
+                "members": [{"user": {"id": "1", "username": "alice"}, "roles": member_roles}],
+                // MANAGE_EMOJIS = 1<<30.
+                "roles": [{"id": "20", "name": "mod", "permissions": "1073741824"}],
+                "emojis": [{"id": "40", "name": "wave", "animated": false}]
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+            app.state.me = Some(me);
+            app.open_server_settings(79);
+            app
+        }
+
+        // No MANAGE_EMOJIS: delete is a no-op.
+        let mut app = emojis_app(false);
+        assert!(!app.can_manage_emojis(79));
+        app.delete_emoji(40);
+        assert_eq!(app.state.guilds[&79].emojis.len(), 1, "no permission -> emoji kept");
+
+        let mut app = emojis_app(true);
+        assert!(app.can_manage_emojis(79));
+
+        // Prompt validation: too-short sanitized name stays open.
+        app.emoji_name_prompt = Some((79, "data:image/png;base64,aGk=".into(), crate::widgets::TextInput::new("x!")));
+        app.save_emoji_name();
+        assert!(app.emoji_name_prompt.is_some(), "invalid name keeps prompt open");
+        assert!(!app.pending.values().any(|p| matches!(p, Pending::CreateEmoji)));
+
+        // Valid name queues the upload; the outcome appends the emoji.
+        app.emoji_name_prompt.as_mut().unwrap().2.set("party_cat");
+        app.save_emoji_name();
+        assert!(app.emoji_name_prompt.is_none());
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::CreateEmoji).then_some(*id))
+            .expect("create emoji pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::GuildEmojiCreated(GuildEmoji { id: 41, name: "party_cat".into(), animated: false, available: None }),
+        );
+        assert_eq!(app.state.guilds[&79].emojis.len(), 2, "created emoji appended");
+
+        // Delete removes optimistically; failure rolls back in place.
+        app.delete_emoji(40);
+        assert_eq!(app.state.guilds[&79].emojis.len(), 1);
+        assert_eq!(app.state.guilds[&79].emojis[0].name, "party_cat");
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::DeleteEmoji { .. }).then_some(*id))
+            .expect("delete emoji pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
+        );
+        assert_eq!(app.state.guilds[&79].emojis.len(), 2, "failed delete rolls back");
+        assert_eq!(app.state.guilds[&79].emojis[0].name, "wave", "rollback restores original index");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
@@ -8077,7 +8208,7 @@ mod tests {
         assert!(app.server_settings.is_some());
         app.draw(&mut canvas);
         assert!(app.hit.server_settings_panel.w > 700.0);
-        assert_eq!(app.hit.server_settings_tabs.len(), 6, "overview/channels/roles/invites/bans/audit");
+        assert_eq!(app.hit.server_settings_tabs.len(), 7, "overview/channels/roles/invites/bans/audit/emojis");
 
         // Channels tab: focus the name field, type, create.
         let (_, channels_tab) = app

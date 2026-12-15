@@ -2094,6 +2094,53 @@ fn events_panel_shows_moderator_edit_delete_and_edit_form() {
 }
 
 #[test]
+fn emojis_tab_lists_guild_emojis_and_prompt_draws() {
+    use wcord_ui::app::ServerSettingsTab;
+    use wcord_ui::widgets::TextInput as AppTextInput;
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    // Make alice (id 1) the guild owner so emoji moderation is allowed,
+    // and give the guild two emojis (one animated/unavailable).
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild", "owner_id": "1",
+        "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": [],
+        "emojis": [
+            {"id": "40", "name": "wave", "animated": false},
+            {"id": "41", "name": "party", "animated": true, "available": false}
+        ]
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+    app.state.me = Some(me);
+    app.open_server_settings(10);
+    app.server_settings.as_mut().unwrap().tab = ServerSettingsTab::Emojis;
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("2 emojis"), "count line:\n{text}");
+    assert!(text.contains("Upload emoji"), "moderator upload button:\n{text}");
+    assert!(text.contains(":wave:"), "emoji label:\n{text}");
+    assert!(text.contains(":party:"), "animated emoji label:\n{text}");
+    assert!(text.contains("animated"), "animated tag:\n{text}");
+    assert!(text.contains("Delete"), "moderator delete button:\n{text}");
+
+    // The name prompt draws over the settings with its save button.
+    app.emoji_name_prompt = Some((10, "data:image/png;base64,aGk=".into(), AppTextInput::new("wave")));
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Name your emoji"), "prompt title:\n{text}");
+    assert!(text.contains("Upload"), "prompt save:\n{text}");
+    assert!(app.hit.emoji_prompt_save.w > 0.0, "prompt save recorded");
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::ServerSettingsTab;
 

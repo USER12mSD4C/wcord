@@ -1766,6 +1766,7 @@ impl WcordApp {
         self.draw_events_panel(&mut paint, screen);
         self.draw_rename_dm(&mut paint, screen);
         self.draw_stage_topic_prompt(&mut paint, screen);
+        self.draw_emoji_name_prompt(&mut paint, screen);
         self.draw_folder_rename(&mut paint, screen);
         self.draw_forward_picker(&mut paint, screen);
         self.draw_group_add_picker(&mut paint, screen);
@@ -2500,6 +2501,39 @@ impl WcordApp {
     }
 
     /// Start-stage topic prompt modal.
+    /// Emoji-name prompt shown after picking an upload file.
+    fn draw_emoji_name_prompt(&mut self, paint: &mut Paint, screen: Rect) {
+        let Some((_, _, input)) = self.emoji_name_prompt.clone() else { return };
+        paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
+        let w = 380.0f32.min(screen.w - 32.0);
+        let h = 172.0f32;
+        let panel = Rect::new((screen.w - w) / 2.0, ((screen.h - h) / 2.0).max(8.0), w, h);
+        paint.rounded(panel, 10.0, self.theme.background_secondary);
+        paint.bordered(panel, 10.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+        self.hit.emoji_prompt_panel = panel;
+        paint.text_top(panel.x + 16.0, panel.y + 14.0, "Name your emoji", 16.0, self.theme.text_bright, true);
+        let field = Rect::new(panel.x + 16.0, panel.y + 48.0, panel.w - 32.0, 36.0);
+        paint.rounded(field, 6.0, self.theme.background_input);
+        paint.bordered(field, 6.0, [0.0; 4], 1.0, self.theme.accent);
+        let shown = display_text(&input.text);
+        if shown.is_empty() {
+            paint.text_top(field.x + 10.0, field.y + 10.0, "emoji_name", 12.0, self.theme.text_muted, false);
+        } else {
+            paint.text_clipped(field.x + 10.0, field.y + 10.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, field.w - 20.0);
+            let before: String = shown.chars().take(input.cursor).collect();
+            let cx = field.x + 10.0 + text_width(&before, 12.0, false);
+            paint.rounded(Rect::new(cx, field.y + 9.0, 2.0, 18.0), 1.0, self.theme.accent);
+        }
+        let save = Rect::new(panel.right() - 204.0, panel.bottom() - 48.0, 90.0, 32.0);
+        paint.rounded(save, 6.0, if hovered(self.mouse, save) { lighten(self.theme.accent, 0.1) } else { self.theme.accent });
+        paint.centered_text(save.x + save.w / 2.0, save.y + 9.0, "Upload", 12.0, [1.0; 4], true);
+        self.hit.emoji_prompt_save = save;
+        let cancel = Rect::new(save.right() + 8.0, save.y, 90.0, 32.0);
+        paint.rounded(cancel, 6.0, if hovered(self.mouse, cancel) { self.theme.background_hover } else { self.theme.background_selected });
+        paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 9.0, "Cancel", 12.0, self.theme.text_normal, false);
+        self.hit.emoji_prompt_cancel = cancel;
+    }
+
     fn draw_stage_topic_prompt(&mut self, paint: &mut Paint, screen: Rect) {
         let Some((_, input)) = self.stage_topic_prompt.clone() else { return };
         paint.rect(screen, [0.0, 0.0, 0.0, 0.55]);
@@ -5019,6 +5053,7 @@ impl WcordApp {
             (ServerSettingsTab::Invites, "Invites"),
             (ServerSettingsTab::Bans, "Bans"),
             (ServerSettingsTab::AuditLog, "Audit Log"),
+            (ServerSettingsTab::Emojis, "Emojis"),
         ];
         let mut tab_y = nav.y + 66.0;
         for (tab, label) in tabs {
@@ -5042,6 +5077,7 @@ impl WcordApp {
             ServerSettingsTab::Invites => "Invites",
             ServerSettingsTab::Bans => "Bans",
             ServerSettingsTab::AuditLog => "Audit Log",
+            ServerSettingsTab::Emojis => "Emojis",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
         paint.rect(Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0), with_alpha(self.theme.border, 0.8));
@@ -5555,6 +5591,59 @@ impl WcordApp {
                     self.hit.server_settings_rows.push((ServerSettingsAction::LoadMoreAudit, more));
                     max_y = max_y.max(more.bottom());
                     y += 38.0;
+                }
+            }
+            ServerSettingsTab::Emojis => {
+                let emojis: Vec<(Snowflake, String, bool, Option<bool>)> = self
+                    .state
+                    .guilds
+                    .get(&settings.guild_id)
+                    .map(|g| g.emojis.iter().map(|e| (e.id, e.name.clone(), e.animated, e.available)).collect())
+                    .unwrap_or_default();
+                let moderator = self.can_manage_emojis(settings.guild_id);
+                paint.text_top(content.x + 4.0, y + 4.0, &format!("{} emojis", emojis.len()), 12.0, self.theme.text_muted, false);
+                if moderator {
+                    let upload = Rect::new(content.x + 110.0, y, 120.0, 28.0);
+                    paint.rounded(upload, 6.0, self.theme.accent);
+                    paint.centered_text(upload.x + upload.w / 2.0, upload.y + 18.0, "Upload emoji", 11.0, [1.0; 4], true);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::UploadEmoji, upload));
+                }
+                y += 36.0;
+                if emojis.is_empty() {
+                    paint.text_top(content.x + 4.0, y, "No custom emojis yet.", 12.0, self.theme.text_muted, false);
+                    y += 22.0;
+                }
+                for (emoji_id, name, animated, available) in &emojis {
+                    let row = Rect::new(content.x, y, content.w, 44.0);
+                    y += 46.0;
+                    max_y = max_y.max(row.bottom());
+                    if row.bottom() < content.y || row.y > content.bottom() {
+                        continue;
+                    }
+                    if hovered(self.mouse, row) {
+                        paint.rounded(row, 5.0, self.theme.background_hover);
+                    }
+                    let icon_rect = Rect::new(row.x + 8.0, row.y + 6.0, 32.0, 32.0);
+                    let url = crate::media::custom_emoji_url(*emoji_id, *animated);
+                    if !self.try_draw_avatar_image(paint, icon_rect, Some(url), 4.0) {
+                        paint.rounded(icon_rect, 4.0, self.theme.background_selected);
+                    }
+                    let label = format!(":{name}:");
+                    let label_color = if *available == Some(false) {
+                        self.theme.text_muted
+                    } else {
+                        self.theme.text_normal
+                    };
+                    paint.text_top(row.x + 50.0, row.y + 6.0, &label, 13.0, label_color, false);
+                    if *animated {
+                        paint.text_top(row.x + 50.0, row.y + 25.0, "animated", 11.0, self.theme.text_muted, false);
+                    }
+                    if moderator {
+                        let delete = Rect::new(row.right() - 84.0, row.y + 8.0, 76.0, 28.0);
+                        paint.rounded(delete, 6.0, self.theme.background_selected);
+                        paint.centered_text(delete.x + delete.w / 2.0, delete.y + 19.0, "Delete", 12.0, self.theme.danger, true);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::DeleteEmoji(*emoji_id), delete));
+                    }
                 }
             }
         }

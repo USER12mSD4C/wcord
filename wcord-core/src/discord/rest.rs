@@ -166,6 +166,8 @@ pub enum RestRequest {
         location: Option<String>,
     },
     DeleteScheduledEvent { guild_id: Snowflake, event_id: Snowflake },
+    CreateGuildEmoji { guild_id: Snowflake, name: String, image: String },
+    DeleteGuildEmoji { guild_id: Snowflake, emoji_id: Snowflake },
     FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
     FetchScheduledEvents { guild_id: Snowflake },
@@ -222,6 +224,7 @@ pub enum RestOutcome {
     ScheduledEvents { guild_id: Snowflake, events: Vec<GuildScheduledEvent> },
     ScheduledEventCreated(Box<GuildScheduledEvent>),
     ScheduledEventEdited(Box<GuildScheduledEvent>),
+    GuildEmojiCreated(GuildEmoji),
     StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
         scope: AppCommandScope,
@@ -317,7 +320,8 @@ impl RestRequest {
             RestRequest::AddGroupRecipient { .. } | RestRequest::InviteSpeaker { .. } => "PUT",
             RestRequest::CreateStageInstance { .. } | RestRequest::CreateScheduledEvent { .. } => "POST",
             RestRequest::EditScheduledEvent { .. } => "PATCH",
-            RestRequest::DeleteScheduledEvent { .. } => "DELETE",
+            RestRequest::DeleteScheduledEvent { .. } | RestRequest::DeleteGuildEmoji { .. } => "DELETE",
+            RestRequest::CreateGuildEmoji { .. } => "POST",
             RestRequest::EndStageInstance { .. } => "DELETE",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
             RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } | RestRequest::SetGuildMemberVoice { .. } | RestRequest::EditStageInstance { .. } => "PATCH",
@@ -493,6 +497,12 @@ impl RestRequest {
             RestRequest::DeleteScheduledEvent { guild_id, event_id } => {
                 format!("{api_base}/guilds/{guild_id}/scheduled-events/{event_id}")
             }
+            RestRequest::CreateGuildEmoji { guild_id, .. } => {
+                format!("{api_base}/guilds/{guild_id}/emojis")
+            }
+            RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => {
+                format!("{api_base}/guilds/{guild_id}/emojis/{emoji_id}")
+            }
             RestRequest::FetchGuildBans { guild_id, after } => {
                 let mut url = format!("{api_base}/guilds/{guild_id}/bans?limit=100");
                 if let Some(after) = after {
@@ -586,6 +596,8 @@ impl RestRequest {
             RestRequest::CreateScheduledEvent { guild_id, .. } => format!("POST /guilds/{guild_id}/scheduled-events"),
             RestRequest::EditScheduledEvent { guild_id, event_id, .. } => format!("PATCH /guilds/{guild_id}/scheduled-events/{event_id}"),
             RestRequest::DeleteScheduledEvent { guild_id, event_id } => format!("DELETE /guilds/{guild_id}/scheduled-events/{event_id}"),
+            RestRequest::CreateGuildEmoji { guild_id, .. } => format!("POST /guilds/{guild_id}/emojis"),
+            RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => format!("DELETE /guilds/{guild_id}/emojis/{emoji_id}"),
             RestRequest::EditStageInstance { channel_id, .. } => format!("PATCH /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
             RestRequest::InviteSpeaker { channel_id, .. } => format!("PUT /channels/{channel_id}/stage-instances/speakers"),
@@ -774,6 +786,9 @@ impl RestRequest {
             }
             RestRequest::EditStageInstance { topic, .. } => {
                 RequestBody::Json(json!({ "topic": topic }))
+            }
+            RestRequest::CreateGuildEmoji { name, image, .. } => {
+                RequestBody::Json(json!({ "name": name, "image": image }))
             }
             RestRequest::EditScheduledEvent {
                 channel_id,
@@ -1719,7 +1734,10 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::EditScheduledEvent { .. } => serde_json::from_value::<GuildScheduledEvent>(value)
             .map(|event| RestOutcome::ScheduledEventEdited(Box::new(event)))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled event payload: {e}"), retry_after: None }),
-        RestRequest::DeleteScheduledEvent { .. } => RestOutcome::Done,
+        RestRequest::DeleteScheduledEvent { .. } | RestRequest::DeleteGuildEmoji { .. } => RestOutcome::Done,
+        RestRequest::CreateGuildEmoji { .. } => serde_json::from_value::<GuildEmoji>(value)
+            .map(RestOutcome::GuildEmojiCreated)
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad emoji payload: {e}"), retry_after: None }),
         RestRequest::CreateScheduledEvent { .. } => serde_json::from_value::<GuildScheduledEvent>(value)
             .map(|event| RestOutcome::ScheduledEventCreated(Box::new(event)))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad scheduled event payload: {e}"), retry_after: None }),
@@ -2722,6 +2740,32 @@ mod tests {
         assert_eq!(delete_event.method(), "DELETE");
         assert_eq!(delete_event.path("https://x/api"), "https://x/api/guilds/10/scheduled-events/500");
         assert!(matches!(outcome_from_json(&delete_event, json!({})), RestOutcome::Done));
+
+        let create_emoji = RestRequest::CreateGuildEmoji {
+            guild_id: 10,
+            name: "wave".into(),
+            image: "data:image/png;base64,aGk=".into(),
+        };
+        assert_eq!(create_emoji.method(), "POST");
+        assert_eq!(create_emoji.path("https://x/api"), "https://x/api/guilds/10/emojis");
+        match create_emoji.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "wave");
+                assert_eq!(body["image"], "data:image/png;base64,aGk=");
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        match outcome_from_json(&create_emoji, json!({"id": "40", "name": "wave", "animated": false})) {
+            RestOutcome::GuildEmojiCreated(emoji) => {
+                assert_eq!(emoji.id, 40);
+                assert_eq!(emoji.name, "wave");
+            }
+            other => panic!("expected created emoji, got {other:?}"),
+        }
+        let delete_emoji = RestRequest::DeleteGuildEmoji { guild_id: 10, emoji_id: 40 };
+        assert_eq!(delete_emoji.method(), "DELETE");
+        assert_eq!(delete_emoji.path("https://x/api"), "https://x/api/guilds/10/emojis/40");
+        assert!(matches!(outcome_from_json(&delete_emoji, json!({})), RestOutcome::Done));
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

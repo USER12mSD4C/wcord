@@ -224,6 +224,7 @@ pub enum ServerSettingsTab {
     Invites,
     Bans,
     AuditLog,
+    Emojis,
 }
 
 /// What a server settings row does.
@@ -264,6 +265,8 @@ pub enum ServerSettingsAction {
     LoadMoreBans,
     FetchAuditLog,
     LoadMoreAudit,
+    UploadEmoji,
+    DeleteEmoji(Snowflake),
     UnbanMember(Snowflake),
 }
 
@@ -345,6 +348,21 @@ pub struct EventCreateForm {
     pub focus: u8,
     /// Event being edited (save sends PATCH instead of POST).
     pub editing: Option<Snowflake>,
+}
+
+/// Keep only the characters Discord allows in emoji names
+/// (letters, digits, underscore), collapsing repeats of `_`.
+pub fn sanitize_emoji_name(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || (c == '_' && !out.ends_with('_') && !out.is_empty()) {
+            out.push(c);
+        }
+    }
+    while out.len() > 32 {
+        out.pop();
+    }
+    out
 }
 
 /// Normalize a user-entered event time to ISO-8601 UTC:
@@ -627,6 +645,8 @@ pub enum Pending {
     CreateEvent,
     EditEvent,
     DeleteEvent { guild_id: Snowflake, index: usize, event: wcord_core::discord::model::GuildScheduledEvent },
+    CreateEmoji,
+    DeleteEmoji { guild_id: Snowflake, index: usize, emoji: wcord_core::discord::model::GuildEmoji },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -949,6 +969,9 @@ pub struct Hitboxes {
     pub stage_edit_topic: Rect,
     pub stage_end: Rect,
     pub stage_topic_panel: Rect,
+    pub emoji_prompt_panel: Rect,
+    pub emoji_prompt_save: Rect,
+    pub emoji_prompt_cancel: Rect,
     pub stage_topic_input: Rect,
     pub stage_topic_save: Rect,
     pub stage_topic_cancel: Rect,
@@ -1161,6 +1184,9 @@ pub struct WcordApp {
     pub stage_instance: Option<(Snowflake, Snowflake, String)>,
     /// Start-stage topic prompt: (channel, topic input).
     pub stage_topic_prompt: Option<(Snowflake, TextInput)>,
+    /// Emoji-name prompt after picking an upload file:
+    /// (guild_id, image data URI, name input).
+    pub emoji_name_prompt: Option<(Snowflake, String, TextInput)>,
     /// Server-folder rename modal: (index into config.server_folders, name input).
     pub folder_rename: Option<(usize, TextInput)>,
     /// Forward-message picker: (source channel, message, search input).
@@ -1496,6 +1522,7 @@ impl WcordApp {
             rename_dm: None,
             stage_instance: None,
             stage_topic_prompt: None,
+            emoji_name_prompt: None,
             folder_rename: None,
             forward_picker: None,
             group_add: None,
@@ -2925,6 +2952,19 @@ impl WcordApp {
                 self.toast_text("event updated");
                 self.dirty = true;
             }
+            RestOutcome::GuildEmojiCreated(emoji) => {
+                if let Some(settings) = &self.server_settings {
+                    let guild_id = settings.guild_id;
+                    if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+                        if !guild.emojis.iter().any(|e| e.id == emoji.id) {
+                            guild.emojis.push(emoji);
+                        }
+                    }
+                }
+                self.emoji_name_prompt = None;
+                self.toast_text("emoji added");
+                self.dirty = true;
+            }
             RestOutcome::StageInstance(instance) => {
                 match &pending {
                     Pending::InviteSpeaker { channel_id, user_id } => {
@@ -3104,6 +3144,9 @@ impl WcordApp {
                 Pending::DeleteEvent { .. } => {
                     self.toast_text("event deleted");
                 }
+                Pending::DeleteEmoji { emoji, .. } => {
+                    self.toast_text(format!("deleted :{}:", emoji.name));
+                }
                 _ => {}
             },
             RestOutcome::Invite(invite) => {
@@ -3207,6 +3250,12 @@ impl WcordApp {
                         if let Some(prev) = prev_state {
                             guild.voice_states.push(prev.clone());
                         }
+                    }
+                }
+                if let Pending::DeleteEmoji { guild_id, index, emoji } = &pending {
+                    if let Some(guild) = self.state.guilds.get_mut(guild_id) {
+                        let at = (*index).min(guild.emojis.len());
+                        guild.emojis.insert(at, emoji.clone());
                     }
                 }
                 if let Pending::DeleteEvent { guild_id, index, event } = &pending {
@@ -5182,6 +5231,90 @@ impl WcordApp {
         self.request(
             Pending::DeleteEvent { guild_id, index, event },
             RestRequest::DeleteScheduledEvent { guild_id, event_id },
+        );
+    }
+
+    /// Whether our member can manage emojis (MANAGE_EMOJIS or
+    /// ADMINISTRATOR, or the guild owner).
+    pub fn can_manage_emojis(&self, guild_id: Snowflake) -> bool {
+        self.guild_perm_check(guild_id, (1u64 << 30) | (1 << 3))
+    }
+
+    /// Pick an image file for a new guild emoji, then prompt for its
+    /// name (prefilled from the file stem, sanitized).
+    pub fn pick_emoji_file(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        if !self.can_manage_emojis(guild_id) {
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = std::path::PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                dialog = dialog.set_directory(pictures);
+            }
+        }
+        let Some(path) = dialog.pick_file() else { return };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.toast_text(format!("could not read emoji file: {error}"));
+                return;
+            }
+        };
+        // Discord caps emoji uploads at 256 KiB.
+        if bytes.len() > 256 * 1024 {
+            self.toast_text("emoji file too large (max 256 KiB)");
+            return;
+        }
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("emoji.png").to_string();
+        let image = wcord_core::discord::rest::avatar_data_uri(&bytes, &filename);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_emoji_name)
+            .filter(|s| s.len() >= 2)
+            .unwrap_or_else(|| "emoji".to_string());
+        self.emoji_name_prompt = Some((guild_id, image, TextInput::new(stem)));
+        self.dirty = true;
+    }
+
+    /// Submit the emoji-name prompt: validate the name (2-32 chars,
+    /// letters/digits/underscore) and queue the upload.
+    pub fn save_emoji_name(&mut self) {
+        let Some((guild_id, image, input)) = self.emoji_name_prompt.clone() else { return };
+        let name = sanitize_emoji_name(&input.text);
+        if name.len() < 2 || name.len() > 32 {
+            self.toast_text("emoji name must be 2-32 letters, numbers or underscores");
+            return;
+        }
+        self.emoji_name_prompt = None;
+        self.request(
+            Pending::CreateEmoji,
+            RestRequest::CreateGuildEmoji { guild_id, name, image },
+        );
+    }
+
+    /// Delete a guild emoji (optimistic removal; rolled back on failure).
+    pub fn delete_emoji(&mut self, emoji_id: Snowflake) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        if !self.can_manage_emojis(guild_id) {
+            return;
+        }
+        let removed = self.state.guilds.get_mut(&guild_id).and_then(|guild| {
+            guild
+                .emojis
+                .iter()
+                .position(|e| e.id == emoji_id)
+                .map(|index| (index, guild.emojis.remove(index)))
+        });
+        let Some((index, emoji)) = removed else { return };
+        self.dirty = true;
+        self.request(
+            Pending::DeleteEmoji { guild_id, index, emoji },
+            RestRequest::DeleteGuildEmoji { guild_id, emoji_id },
         );
     }
 
