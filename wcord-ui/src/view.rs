@@ -5493,11 +5493,22 @@ impl WcordApp {
 
         // Snapshot post data first: drawing takes &mut self.
         #[allow(clippy::type_complexity)]
-        let posts: Vec<(Snowflake, String, Option<Snowflake>, u32, bool, Option<Snowflake>, String)> = self
+        let posts: Vec<(Snowflake, String, Option<Snowflake>, u32, bool, Option<Snowflake>, String, String)> = self
             .state
             .forum_posts(forum_id)
             .iter()
             .map(|post| {
+                let tags = post
+                    .applied_tags
+                    .iter()
+                    .filter_map(|tag_id| {
+                        self.state
+                            .channel(forum_id)
+                            .and_then(|forum| forum.available_tags.iter().find(|t| t.id == *tag_id))
+                            .map(|t| t.name.clone())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let snippet = self
                     .state
                     .messages(post.id)
@@ -5515,6 +5526,7 @@ impl WcordApp {
                     post.thread_metadata.as_ref().map(|t| t.locked).unwrap_or(false),
                     post.last_message_id,
                     snippet,
+                    tags,
                 )
             })
             .collect();
@@ -5544,7 +5556,7 @@ impl WcordApp {
         if posts.is_empty() && !self.forum_create {
             paint.text_top(panel.x + 16.0, y + 8.0, "No posts yet - create the first one.", 13.0, self.theme.text_muted, false);
         }
-        for (post_id, name, owner_id, count, locked, last_id, snippet) in &posts {
+        for (post_id, name, owner_id, count, locked, last_id, snippet, tags) in &posts {
             let row = Rect::new(panel.x + 8.0, y, panel.w - 16.0, 58.0);
             if row.bottom() > list_bottom {
                 break;
@@ -5579,6 +5591,9 @@ impl WcordApp {
             let mut sub = format!("{author} - {count} messages");
             if *locked {
                 sub.push_str(" - Locked");
+            }
+            if !tags.is_empty() {
+                sub.push_str(&format!(" - {tags}"));
             }
             if !snippet.is_empty() {
                 sub.push_str(&format!(" - {snippet}"));

@@ -1966,6 +1966,35 @@ fn member_list_marks_streaming_users_live() {
 }
 
 #[test]
+fn forum_post_row_shows_applied_tag_names() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Guild",
+        "channels": [
+            {"id": "20", "type": 15, "name": "help", "guild_id": "10", "position": 0,
+             "available_tags": [{"id": "101", "name": "Question"}, {"id": "102", "name": "Bug"}]},
+            {"id": "21", "type": 11, "name": "How do I compile?", "guild_id": "10", "parent_id": "20",
+             "owner_id": "1", "message_count": 3, "applied_tags": ["101", "102"],
+             "thread_metadata": {"archived": false, "locked": false, "auto_archive_duration": 60}}
+        ],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.active_guild = Some(10);
+    app.select_channel(20);
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("How do I compile?"), "{text}");
+    assert!(text.contains("Question"), "applied tag names resolve on the post row:\n{text}");
+    assert!(text.contains("Bug"), "{text}");
+}
+
+#[test]
 fn component_embed_draws_its_container_blocks() {
     let mut app = test_app();
     app.screen = Screen::Main;

@@ -429,6 +429,9 @@ pub struct Channel {
     /// Forum channels (15) only: tags applicable to posts.
     #[serde(default)]
     pub available_tags: Vec<ForumTag>,
+    /// Forum threads only: tags applied to this post.
+    #[serde(default, with = "snowflake::vec")]
+    pub applied_tags: Vec<Snowflake>,
 }
 
 /// A tag that can be applied to a forum post.
