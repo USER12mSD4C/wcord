@@ -3208,6 +3208,17 @@ impl WcordApp {
                 ContextIcon::Profile,
                 ContextAction::ViewProfile(author),
             ));
+            let guild_part = self
+                .state
+                .channel(channel)
+                .and_then(|c| c.guild_id)
+                .map(|guild_id| guild_id.to_string())
+                .unwrap_or_else(|| "@me".to_string());
+            entries.push(ContextEntry::new(
+                "Copy message link",
+                ContextIcon::Copy,
+                ContextAction::CopyText(format!("https://discord.com/channels/{guild_part}/{channel}/{message}")),
+            ));
         } else if let Some((user, _)) =
             self.hit.member_rows.iter().find(|(_, rect)| rect.contains(position)).cloned()
         {
@@ -4261,6 +4272,18 @@ mod tests {
         assert!(labels.contains(&"Add reaction"), "{labels:?}");
         assert!(labels.contains(&"Pin message"), "{labels:?}");
         assert!(labels.contains(&"Copy text"), "{labels:?}");
+        assert!(labels.contains(&"Copy message link"), "{labels:?}");
+        // The link points at the message in its guild/channel.
+        let (_, msg_id, _) = app.hit.message_rows.first().cloned().expect("message row");
+        let link_entry = menu
+            .entries
+            .iter()
+            .find(|e| e.label == "Copy message link")
+            .expect("copy link entry");
+        assert_eq!(
+            link_entry.action,
+            crate::app::ContextAction::CopyText(format!("https://discord.com/channels/10/11/{msg_id}"))
+        );
 
         // The menu is redrawn with clickable rows; picking Reply starts a reply.
         app.draw(&mut canvas);
