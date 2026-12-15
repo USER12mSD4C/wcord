@@ -4596,6 +4596,15 @@ impl WcordApp {
                 return;
             }
         }
+        if let Some(code) = invite_link_code(url) {
+            // Invite links open the in-app join preview.
+            self.open_add_server();
+            if let Some(panel) = &mut self.add_server {
+                panel.invite.set(&code);
+            }
+            self.resolve_invite();
+            return;
+        }
         for program in ["xdg-open", "gio", "gnome-open", "kde-open"] {
             let mut command = std::process::Command::new(program);
             if program == "gio" {
@@ -8983,6 +8992,27 @@ pub fn reorder_guilds(order: &mut Vec<Snowflake>, guild_id: Snowflake, target: S
     // target_index was measured before the removal: it is exactly the slot
     // that gives the direction-aware result described above.
     order.insert(target_index.min(order.len()), moved);
+}
+
+/// The invite code if `url` is a Discord invite link
+/// (`discord.gg/{code}` or `discord.com/invite/{code}`), else None.
+pub fn invite_link_code(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let mut segments = rest.split('/');
+    let host = segments.next()?;
+    let path: Vec<&str> = segments.filter(|s| !s.is_empty()).collect();
+    if host == "discord.gg" || host.ends_with(".discord.gg") {
+        if path.len() == 1 {
+            let code = invite_code(path[0]);
+            return (!code.is_empty()).then_some(code);
+        }
+        return None;
+    }
+    if host.contains("discord") && path.first() == Some(&"invite") && path.len() == 2 {
+        let code = invite_code(path[1]);
+        return (!code.is_empty()).then_some(code);
+    }
+    None
 }
 
 /// Extract the invite code from a link (`discord.gg/x`, `discord.com/invite/x`)

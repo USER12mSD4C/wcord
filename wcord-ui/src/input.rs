@@ -6654,6 +6654,27 @@ mod tests {
     }
 
     #[test]
+    fn invite_links_open_the_join_preview() {
+        use crate::app::{Pending, invite_link_code};
+
+        assert_eq!(invite_link_code("https://discord.gg/abc123").as_deref(), Some("abc123"));
+        assert_eq!(invite_link_code("https://discord.com/invite/abc123").as_deref(), Some("abc123"));
+        assert_eq!(invite_link_code("https://discord.gg/abc123/extra"), None);
+        assert_eq!(invite_link_code("https://example.com/abc123"), None);
+        assert_eq!(invite_link_code("https://discord.com/channels/10/11/20"), None);
+
+        let mut app = chat_app();
+        app.open_url("https://discord.gg/abc123");
+        let panel = app.add_server.as_ref().expect("add-server panel opens for invite links");
+        assert_eq!(panel.invite.text, "abc123");
+        assert!(panel.loading, "preview resolution in flight");
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::ResolveInvite)),
+            "invite resolve request queued instead of launching a browser"
+        );
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
