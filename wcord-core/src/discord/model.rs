@@ -1022,6 +1022,60 @@ pub struct Webhook {
     pub r#type: u8,
 }
 
+/// One auto-moderation rule.
+/// Trigger types: 1 keyword, 3 spam, 4 keyword preset, 5 mention
+/// spam, 6 member profile. Action types: 1 block message (custom
+/// message), 2 send alert (channel), 3 timeout (duration seconds).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AutoModRule {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub creator_id: Option<Snowflake>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub trigger_type: u8,
+    #[serde(default)]
+    pub event_type: u8,
+    #[serde(default)]
+    pub actions: Vec<AutoModAction>,
+    #[serde(default)]
+    pub trigger_metadata: Option<AutoModTriggerMetadata>,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AutoModAction {
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+    #[serde(default)]
+    pub metadata: Option<AutoModActionMetadata>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AutoModActionMetadata {
+    #[serde(default, with = "snowflake::option")]
+    pub channel_id: Option<Snowflake>,
+    #[serde(default)]
+    pub duration_seconds: Option<u32>,
+    #[serde(default)]
+    pub custom_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AutoModTriggerMetadata {
+    #[serde(default)]
+    pub keyword_filter: Vec<String>,
+    #[serde(default)]
+    pub mention_total_limit: Option<u32>,
+    #[serde(default)]
+    pub presets: Vec<u8>,
+}
+
 /// One soundboard sound of a guild.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SoundboardSound {

@@ -186,6 +186,15 @@ pub enum RestRequest {
         file: std::path::PathBuf,
     },
     DeleteGuildSticker { guild_id: Snowflake, sticker_id: Snowflake },
+    FetchAutoModRules { guild_id: Snowflake },
+    CreateAutoModRule {
+        guild_id: Snowflake,
+        name: String,
+        trigger_type: u8,
+        actions: Vec<crate::discord::model::AutoModAction>,
+        trigger_metadata: crate::discord::model::AutoModTriggerMetadata,
+    },
+    DeleteAutoModRule { guild_id: Snowflake, rule_id: Snowflake },
     DeleteGuildEmoji { guild_id: Snowflake, emoji_id: Snowflake },
     FetchAuditLog { guild_id: Snowflake, before: Option<Snowflake>, action_type: Option<u32>, user_id: Option<Snowflake> },
     UnbanMember { guild_id: Snowflake, user_id: Snowflake },
@@ -247,6 +256,8 @@ pub enum RestOutcome {
     GuildWebhooks(Vec<Webhook>),
     WebhookCreated(Box<Webhook>),
     GuildStickerCreated(Sticker),
+    GuildAutoModRules { guild_id: Snowflake, rules: Vec<AutoModRule> },
+    AutoModRuleCreated(Box<AutoModRule>),
     StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
         scope: AppCommandScope,
@@ -372,8 +383,9 @@ impl RestRequest {
             RestRequest::SubmitModalWithFiles { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
-            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } | RestRequest::FetchAuditLog { .. } | RestRequest::FetchGuildWebhooks { .. } => "GET",
-            RestRequest::CreateWebhook { .. } | RestRequest::CreateGuildSticker { .. } => "POST",
+            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } | RestRequest::FetchGuildBans { .. } | RestRequest::FetchAuditLog { .. } | RestRequest::FetchGuildWebhooks { .. } | RestRequest::FetchAutoModRules { .. } => "GET",
+            RestRequest::CreateWebhook { .. } | RestRequest::CreateGuildSticker { .. } | RestRequest::CreateAutoModRule { .. } => "POST",
+            RestRequest::DeleteAutoModRule { .. } => "DELETE",
             RestRequest::DeleteGuildSticker { .. } => "DELETE",
             RestRequest::DeleteWebhook { .. } => "DELETE",
             RestRequest::SetScheduledEventInterest { interested, .. } => if *interested { "PUT" } else { "DELETE" },
@@ -532,6 +544,15 @@ impl RestRequest {
             RestRequest::DeleteGuildSticker { guild_id, sticker_id } => {
                 format!("{api_base}/guilds/{guild_id}/stickers/{sticker_id}")
             }
+            RestRequest::FetchAutoModRules { guild_id } => {
+                format!("{api_base}/guilds/{guild_id}/auto-moderation/rules")
+            }
+            RestRequest::CreateAutoModRule { guild_id, .. } => {
+                format!("{api_base}/guilds/{guild_id}/auto-moderation/rules")
+            }
+            RestRequest::DeleteAutoModRule { guild_id, rule_id } => {
+                format!("{api_base}/guilds/{guild_id}/auto-moderation/rules/{rule_id}")
+            }
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => {
                 format!("{api_base}/guilds/{guild_id}/emojis/{emoji_id}")
             }
@@ -640,6 +661,9 @@ impl RestRequest {
             RestRequest::DeleteWebhook { webhook_id } => format!("DELETE /webhooks/{webhook_id}"),
             RestRequest::CreateGuildSticker { guild_id, .. } => format!("POST /guilds/{guild_id}/stickers"),
             RestRequest::DeleteGuildSticker { guild_id, sticker_id } => format!("DELETE /guilds/{guild_id}/stickers/{sticker_id}"),
+            RestRequest::FetchAutoModRules { guild_id } => format!("GET /guilds/{guild_id}/auto-moderation/rules"),
+            RestRequest::CreateAutoModRule { guild_id, .. } => format!("POST /guilds/{guild_id}/auto-moderation/rules"),
+            RestRequest::DeleteAutoModRule { guild_id, rule_id } => format!("DELETE /guilds/{guild_id}/auto-moderation/rules/{rule_id}"),
             RestRequest::DeleteGuildEmoji { guild_id, emoji_id } => format!("DELETE /guilds/{guild_id}/emojis/{emoji_id}"),
             RestRequest::EditStageInstance { channel_id, .. } => format!("PATCH /channels/{channel_id}/stage-instances"),
             RestRequest::EndStageInstance { channel_id, .. } => format!("DELETE /channels/{channel_id}/stage-instances"),
@@ -856,6 +880,46 @@ impl RestRequest {
             }
             RestRequest::CreateWebhook { name, .. } => {
                 RequestBody::Json(json!({ "name": name }))
+            }
+            RestRequest::CreateAutoModRule { name, trigger_type, actions, trigger_metadata, .. } => {
+                let mut metadata = json!({});
+                if !trigger_metadata.keyword_filter.is_empty() {
+                    metadata["keyword_filter"] = json!(trigger_metadata.keyword_filter);
+                }
+                if let Some(limit) = trigger_metadata.mention_total_limit {
+                    metadata["mention_total_limit"] = json!(limit);
+                }
+                if !trigger_metadata.presets.is_empty() {
+                    metadata["presets"] = json!(trigger_metadata.presets);
+                }
+                let actions: Vec<Value> = actions
+                    .iter()
+                    .map(|action| {
+                        let mut entry = json!({ "type": action.kind });
+                        if let Some(meta) = &action.metadata {
+                            let mut action_meta = json!({});
+                            if let Some(channel_id) = meta.channel_id {
+                                action_meta["channel_id"] = json!(channel_id.to_string());
+                            }
+                            if let Some(duration) = meta.duration_seconds {
+                                action_meta["duration_seconds"] = json!(duration);
+                            }
+                            if let Some(message) = &meta.custom_message {
+                                action_meta["custom_message"] = json!(message);
+                            }
+                            entry["metadata"] = action_meta;
+                        }
+                        entry
+                    })
+                    .collect();
+                RequestBody::Json(json!({
+                    "name": name,
+                    "event_type": 1,
+                    "trigger_type": trigger_type,
+                    "enabled": true,
+                    "actions": actions,
+                    "trigger_metadata": metadata,
+                }))
             }
             RestRequest::CreateGuildSticker { name, description, tags, file, .. } => {
                 RequestBody::FormFields {
@@ -1872,7 +1936,13 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::CreateWebhook { .. } => serde_json::from_value::<Webhook>(value)
             .map(|webhook| RestOutcome::WebhookCreated(Box::new(webhook)))
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad webhook payload: {e}"), retry_after: None }),
-        RestRequest::DeleteGuildSticker { .. } => RestOutcome::Done,
+        RestRequest::DeleteGuildSticker { .. } | RestRequest::DeleteAutoModRule { .. } => RestOutcome::Done,
+        RestRequest::FetchAutoModRules { guild_id } => serde_json::from_value::<Vec<AutoModRule>>(value)
+            .map(|rules| RestOutcome::GuildAutoModRules { guild_id: *guild_id, rules })
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad automod rules payload: {e}"), retry_after: None }),
+        RestRequest::CreateAutoModRule { .. } => serde_json::from_value::<AutoModRule>(value)
+            .map(|rule| RestOutcome::AutoModRuleCreated(Box::new(rule)))
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad automod rule payload: {e}"), retry_after: None }),
         RestRequest::CreateGuildSticker { .. } => serde_json::from_value::<Sticker>(value)
             .map(RestOutcome::GuildStickerCreated)
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad sticker payload: {e}"), retry_after: None }),
@@ -1958,7 +2028,7 @@ fn execute(
                 let status = response.status();
                 if status == 204 {
                     return match request {
-                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } | RestRequest::UnbanMember { .. } | RestRequest::DeleteWebhook { .. } | RestRequest::DeleteGuildSticker { .. } | RestRequest::DeleteGuildEmoji { .. } => RestOutcome::Done,
+                        RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } | RestRequest::EditChannel { .. } | RestRequest::DeleteRole { .. } | RestRequest::AddMemberRole { .. } | RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } | RestRequest::BanMember { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::VotePoll { .. } | RestRequest::SendSoundboardSound { .. } | RestRequest::AddGroupRecipient { .. } | RestRequest::EndStageInstance { .. } | RestRequest::SetScheduledEventInterest { .. } | RestRequest::UnbanMember { .. } | RestRequest::DeleteWebhook { .. } | RestRequest::DeleteGuildSticker { .. } | RestRequest::DeleteGuildEmoji { .. } | RestRequest::DeleteAutoModRule { .. } => RestOutcome::Done,
                         RestRequest::DeleteMessage { channel_id, message_id } => RestOutcome::MessageDeleted { channel_id: *channel_id, message_id: *message_id },
                         RestRequest::SendTyping { .. } => RestOutcome::Typing,
                         RestRequest::AckMessage { .. } | RestRequest::SetUserNote { .. } => RestOutcome::Acked,
@@ -3031,6 +3101,58 @@ mod tests {
         let delete_sticker = RestRequest::DeleteGuildSticker { guild_id: 10, sticker_id: 90 };
         assert_eq!(delete_sticker.method(), "DELETE");
         assert_eq!(delete_sticker.path("https://x/api"), "https://x/api/guilds/10/stickers/90");
+
+        // AutoMod rules: keyword preset create with block action.
+        let automod = RestRequest::CreateAutoModRule {
+            guild_id: 10,
+            name: "Block keywords".into(),
+            trigger_type: 1,
+            actions: vec![AutoModAction {
+                kind: 1,
+                metadata: Some(AutoModActionMetadata {
+                    channel_id: None,
+                    duration_seconds: None,
+                    custom_message: Some("nope".into()),
+                }),
+            }],
+            trigger_metadata: AutoModTriggerMetadata {
+                keyword_filter: vec!["cat*".into(), "dog".into()],
+                mention_total_limit: None,
+                presets: vec![],
+            },
+        };
+        assert_eq!(automod.method(), "POST");
+        assert_eq!(automod.path("https://x/api"), "https://x/api/guilds/10/auto-moderation/rules");
+        match automod.body() {
+            RequestBody::Json(body) => {
+                assert_eq!(body["name"], "Block keywords");
+                assert_eq!(body["event_type"], 1);
+                assert_eq!(body["trigger_type"], 1);
+                assert_eq!(body["enabled"], true);
+                assert_eq!(body["actions"][0]["type"], 1);
+                assert_eq!(body["actions"][0]["metadata"]["custom_message"], "nope");
+                assert_eq!(body["trigger_metadata"]["keyword_filter"], json!(["cat*", "dog"]));
+                assert!(body["trigger_metadata"].get("mention_total_limit").is_none());
+            }
+            _ => panic!("expected a JSON body"),
+        }
+        let fetch_automod = RestRequest::FetchAutoModRules { guild_id: 10 };
+        assert_eq!(fetch_automod.method(), "GET");
+        assert_eq!(fetch_automod.path("https://x/api"), "https://x/api/guilds/10/auto-moderation/rules");
+        match outcome_from_json(
+            &fetch_automod,
+            json!([{"id": "80", "guild_id": "10", "name": "Block keywords", "creator_id": "7", "trigger_type": 1, "event_type": 1, "enabled": true, "actions": [{"type": 1}], "trigger_metadata": {"keyword_filter": ["cat*"]}}]),
+        ) {
+            RestOutcome::GuildAutoModRules { guild_id, rules } => {
+                assert_eq!(guild_id, 10);
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].trigger_metadata.as_ref().unwrap().keyword_filter, vec!["cat*".to_string()]);
+            }
+            other => panic!("expected automod rules, got {other:?}"),
+        }
+        let delete_automod = RestRequest::DeleteAutoModRule { guild_id: 10, rule_id: 80 };
+        assert_eq!(delete_automod.method(), "DELETE");
+        assert_eq!(delete_automod.path("https://x/api"), "https://x/api/guilds/10/auto-moderation/rules/80");
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

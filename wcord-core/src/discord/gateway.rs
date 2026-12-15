@@ -103,6 +103,9 @@ pub enum GatewayEvent {
     MessageDelete { id: Snowflake, channel_id: Snowflake },
     MessageDeleteBulk { ids: Vec<Snowflake>, channel_id: Snowflake },
     GuildEmojisUpdate { guild_id: Snowflake, emojis: Vec<GuildEmoji> },
+    AutoModRuleCreate(Box<AutoModRule>),
+    AutoModRuleUpdate(Box<AutoModRule>),
+    AutoModRuleDelete { guild_id: Snowflake, rule_id: Snowflake },
     GuildStickersUpdate { guild_id: Snowflake, stickers: Vec<Sticker> },
     UserUpdate(Box<User>),
     ChannelPinsUpdate { channel_id: Snowflake },
@@ -854,6 +857,26 @@ fn dispatch(name: &str, d: Value, emit: &dyn Fn(GatewayEvent)) {
                 if !ids.is_empty() {
                     emit(GatewayEvent::MessageDeleteBulk { ids, channel_id });
                 }
+            }
+            return;
+        }
+        "AUTOMOD_RULE_CREATE" => {
+            if let Ok(rule) = serde_json::from_value::<AutoModRule>(d.clone()) {
+                emit(GatewayEvent::AutoModRuleCreate(Box::new(rule)));
+            }
+            return;
+        }
+        "AUTOMOD_RULE_UPDATE" => {
+            if let Ok(rule) = serde_json::from_value::<AutoModRule>(d.clone()) {
+                emit(GatewayEvent::AutoModRuleUpdate(Box::new(rule)));
+            }
+            return;
+        }
+        "AUTOMOD_RULE_DELETE" => {
+            let guild_id = d.get("guild_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            let rule_id = d.get("rule_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
+            if let (Some(guild_id), Some(rule_id)) = (guild_id, rule_id) {
+                emit(GatewayEvent::AutoModRuleDelete { guild_id, rule_id });
             }
             return;
         }

@@ -78,6 +78,8 @@ pub struct ClientState {
     pub gateway_session_id: String,
     /// Scheduled events per guild, kept sorted by start time on read.
     pub scheduled_events: HashMap<Snowflake, Vec<GuildScheduledEvent>>,
+    /// Auto-moderation rules per guild.
+    pub automod_rules: HashMap<Snowflake, Vec<AutoModRule>>,
     /// Events we RSVP'd to (tracked from our own user add/remove echoes).
     pub subscribed_events: std::collections::HashSet<Snowflake>,
 }
@@ -105,6 +107,7 @@ impl ClientState {
             gateway_session_id: String::new(),
             scheduled_events: HashMap::new(),
             subscribed_events: std::collections::HashSet::new(),
+            automod_rules: HashMap::new(),
         }
     }
 
@@ -850,6 +853,20 @@ impl ClientState {
             GatewayEvent::MessageDeleteBulk { ids, channel_id } => {
                 for id in ids {
                     self.remove_message(*channel_id, *id);
+                }
+            }
+            GatewayEvent::AutoModRuleCreate(rule) | GatewayEvent::AutoModRuleUpdate(rule) => {
+                if let Some(guild_id) = rule.guild_id {
+                    let list = self.automod_rules.entry(guild_id).or_default();
+                    match list.iter().position(|r| r.id == rule.id) {
+                        Some(index) => list[index] = (**rule).clone(),
+                        None => list.push((**rule).clone()),
+                    }
+                }
+            }
+            GatewayEvent::AutoModRuleDelete { guild_id, rule_id } => {
+                if let Some(list) = self.automod_rules.get_mut(guild_id) {
+                    list.retain(|r| r.id != *rule_id);
                 }
             }
             GatewayEvent::GuildEmojisUpdate { guild_id, emojis } => {

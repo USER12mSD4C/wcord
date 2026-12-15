@@ -2450,6 +2450,60 @@ fn role_editor_shows_icon_controls() {
 }
 
 #[test]
+fn automod_tab_lists_rules_and_create_form() {
+    use wcord_ui::app::{AutoModCreateForm, ServerSettingsTab};
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild", "owner_id": "1",
+        "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+    app.state.me = Some(me);
+    let rule: wcord_core::discord::model::AutoModRule = serde_json::from_value(serde_json::json!({
+        "id": "80", "guild_id": "10", "name": "Block keywords", "trigger_type": 1, "event_type": 1,
+        "enabled": true, "actions": [{"type": 1}], "trigger_metadata": {"keyword_filter": ["cat*", "dog", "egg"]}
+    }))
+    .unwrap();
+    app.state.automod_rules.insert(10, vec![rule]);
+    app.open_server_settings(10);
+    app.server_settings.as_mut().unwrap().tab = ServerSettingsTab::AutoMod;
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Block keywords"), "rule name:\n{text}");
+    assert!(text.contains("Keywords · 3 keywords"), "rule detail:\n{text}");
+    assert!(text.contains("Create rule"), "create button:\n{text}");
+    assert!(text.contains("Delete"), "moderator delete:\n{text}");
+
+    // Keyword preset form fields.
+    let mut form = AutoModCreateForm::default();
+    form.name.set("Block keywords");
+    app.server_settings.as_mut().unwrap().automod_form = Some(form);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("New AutoMod rule"), "form heading:\n{text}");
+    assert!(text.contains("Block keywords >"), "preset pill:\n{text}");
+    assert!(text.contains("Keywords (comma separated)"), "keywords field:\n{text}");
+
+    // Mention-spam preset swaps in the limit field.
+    app.server_settings.as_mut().unwrap().automod_form.as_mut().unwrap().preset = 1;
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Mention spam >"), "mention preset pill:\n{text}");
+    assert!(text.contains("Max unique mentions"), "limit field:\n{text}");
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::{ServerSettingsAction, ServerSettingsTab};
 

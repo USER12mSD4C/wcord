@@ -5057,6 +5057,7 @@ impl WcordApp {
             (ServerSettingsTab::Members, "Members"),
             (ServerSettingsTab::Webhooks, "Webhooks"),
             (ServerSettingsTab::Stickers, "Stickers"),
+            (ServerSettingsTab::AutoMod, "AutoMod"),
         ];
         let mut tab_y = nav.y + 66.0;
         for (tab, label) in tabs {
@@ -5084,6 +5085,7 @@ impl WcordApp {
             ServerSettingsTab::Members => "Members",
             ServerSettingsTab::Webhooks => "Webhooks",
             ServerSettingsTab::Stickers => "Stickers",
+            ServerSettingsTab::AutoMod => "AutoMod",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
         paint.rect(Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0), with_alpha(self.theme.border, 0.8));
@@ -6115,6 +6117,134 @@ impl WcordApp {
                             paint.rounded(delete, 6.0, self.theme.background_selected);
                             paint.centered_text(delete.x + delete.w / 2.0, delete.y + 19.0, "Delete", 12.0, self.theme.danger, true);
                             self.hit.server_settings_rows.push((ServerSettingsAction::DeleteSticker(*sticker_id), delete));
+                        }
+                    }
+                }
+            }
+            ServerSettingsTab::AutoMod => {
+                let moderator = self.can_manage_guild(settings.guild_id);
+                if let Some(form) = &settings.automod_form {
+                    let form = form.clone();
+                    let (trigger_type, preset_label, _) = crate::app::AUTOMOD_PRESETS[form.preset as usize % crate::app::AUTOMOD_PRESETS.len()];
+                    let _ = trigger_type;
+                    paint.text_top(content.x + 4.0, y + 2.0, "New AutoMod rule", 13.0, self.theme.text_bright, true);
+                    y += 30.0;
+                    // Preset cycle pill.
+                    let preset_text = format!("{preset_label} >");
+                    let preset_w = (text_width(&preset_text, 11.0, false) + 16.0).max(140.0);
+                    let preset_btn = Rect::new(content.x, y, preset_w, 30.0);
+                    paint.rounded(preset_btn, 6.0, self.theme.background_selected);
+                    paint.centered_text(preset_btn.x + preset_btn.w / 2.0, preset_btn.y + 20.0, &preset_text, 11.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::CycleAutoModPreset, preset_btn));
+                    y += 42.0;
+                    let field = |paint: &mut Paint, y: &mut f32, label: &str, input: &TextInput, focus: u8, hits: &mut Vec<(ServerSettingsAction, Rect)>| {
+                        paint.text_top(content.x + 4.0, *y + 2.0, label, 11.0, self.theme.text_muted, false);
+                        *y += 18.0;
+                        let rect = Rect::new(content.x, *y, (content.w - 160.0).max(160.0), 32.0);
+                        paint.rounded(rect, 6.0, self.theme.background_input);
+                        paint.bordered(rect, 6.0, [0.0; 4], 1.0, if focus == form.focus { self.theme.accent } else { with_alpha(self.theme.border, 0.8) });
+                        let shown = display_text(&input.text);
+                        if !shown.is_empty() {
+                            paint.text_clipped(rect.x + 10.0, rect.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, rect.w - 20.0);
+                            if focus == form.focus {
+                                let before: String = shown.chars().take(input.cursor).collect();
+                                let cx = rect.x + 10.0 + text_width(&before, 12.0, false);
+                                paint.rounded(Rect::new(cx, rect.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+                            }
+                        }
+                        hits.push((ServerSettingsAction::FocusAutoModField(focus), rect));
+                        *y += 44.0;
+                    };
+                    field(paint, &mut y, "Rule name", &form.name, 0, &mut self.hit.server_settings_rows);
+                    match form.preset {
+                        0 => field(paint, &mut y, "Keywords (comma separated)", &form.keywords, 1, &mut self.hit.server_settings_rows),
+                        1 => field(paint, &mut y, "Max unique mentions (1-50)", &form.limit, 1, &mut self.hit.server_settings_rows),
+                        _ => {
+                            paint.text_top(content.x + 4.0, y + 2.0, "Blocks Discord's profanity preset wordset.", 11.0, self.theme.text_muted, false);
+                            y += 28.0;
+                        }
+                    }
+                    let create = Rect::new(content.x, y, 120.0, 32.0);
+                    paint.rounded(create, 6.0, self.theme.accent);
+                    paint.centered_text(create.x + create.w / 2.0, create.y + 21.0, "Create rule", 12.0, [1.0; 4], true);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::SubmitAutoModCreate, create));
+                    let cancel = Rect::new(create.right() + 8.0, y, 100.0, 32.0);
+                    paint.rounded(cancel, 6.0, self.theme.background_selected);
+                    paint.centered_text(cancel.x + cancel.w / 2.0, cancel.y + 21.0, "Cancel", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::CancelAutoModCreate, cancel));
+                    max_y = max_y.max(cancel.bottom());
+                    y += 44.0;
+                } else {
+                    let refresh = Rect::new(content.x, y, 100.0, 30.0);
+                    paint.rounded(refresh, 6.0, self.theme.background_hover);
+                    paint.centered_text(refresh.x + refresh.w / 2.0, refresh.y + 7.0, "Refresh", 12.0, self.theme.text_normal, false);
+                    self.hit.server_settings_rows.push((ServerSettingsAction::FetchAutoMod, refresh));
+                    if moderator {
+                        let create = Rect::new(content.x + 108.0, y, 120.0, 30.0);
+                        paint.rounded(create, 6.0, self.theme.accent);
+                        paint.centered_text(create.x + create.w / 2.0, create.y + 19.0, "Create rule", 12.0, [1.0; 4], true);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::StartAutoModCreate, create));
+                    }
+                    y += 42.0;
+                    let rules: Vec<(Snowflake, String, u8, bool, String)> = self
+                        .state
+                        .automod_rules
+                        .get(&settings.guild_id)
+                        .map(|list| {
+                            list.iter()
+                                .map(|rule| {
+                                    let type_label = match rule.trigger_type {
+                                        1 => "Keywords",
+                                        3 => "Spam",
+                                        4 => "Keyword preset",
+                                        5 => "Mention spam",
+                                        6 => "Member profile",
+                                        _ => "AutoMod",
+                                    };
+                                    let detail = match rule.trigger_type {
+                                        1 | 6 => {
+                                            let count = rule.trigger_metadata.as_ref().map(|m| m.keyword_filter.len()).unwrap_or(0);
+                                            format!("{count} keywords")
+                                        }
+                                        5 => format!(
+                                            "max {} mentions",
+                                            rule.trigger_metadata.as_ref().and_then(|m| m.mention_total_limit).unwrap_or(0)
+                                        ),
+                                        4 => "profanity preset".to_string(),
+                                        _ => String::new(),
+                                    };
+                                    (rule.id, rule.name.clone(), rule.trigger_type, rule.enabled, format!("{type_label} · {detail}"))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if settings.automod_loading {
+                        paint.text_top(content.x + 4.0, y, "Loading...", 12.0, self.theme.text_muted, false);
+                        y += 22.0;
+                    } else if rules.is_empty() {
+                        paint.text_top(content.x + 4.0, y, "No AutoMod rules.", 12.0, self.theme.text_muted, false);
+                        y += 22.0;
+                    }
+                    for (rule_id, name, _trigger, enabled, sub) in &rules {
+                        let row = Rect::new(content.x, y, content.w, 44.0);
+                        y += 46.0;
+                        max_y = max_y.max(row.bottom());
+                        if row.bottom() < content.y || row.y > content.bottom() {
+                            continue;
+                        }
+                        if hovered(self.mouse, row) {
+                            paint.rounded(row, 5.0, self.theme.background_hover);
+                        }
+                        let dot = if *enabled { self.theme.success } else { self.theme.text_muted };
+                        paint.circle(Vec2::new(row.x + 14.0, row.y + 22.0), 5.0, dot);
+                        let name_color = if *enabled { self.theme.text_normal } else { self.theme.text_muted };
+                        paint.text_clipped(row.x + 28.0, row.y + 7.0, name, 13.0, name_color, false, row.w - 180.0);
+                        paint.text_clipped(row.x + 28.0, row.y + 26.0, &sub, 11.0, self.theme.text_muted, false, row.w - 180.0);
+                        if moderator {
+                            let delete = Rect::new(row.right() - 84.0, row.y + 8.0, 76.0, 28.0);
+                            paint.rounded(delete, 6.0, self.theme.background_selected);
+                            paint.centered_text(delete.x + delete.w / 2.0, delete.y + 19.0, "Delete", 12.0, self.theme.danger, true);
+                            self.hit.server_settings_rows.push((ServerSettingsAction::DeleteAutoModRule(*rule_id), delete));
                         }
                     }
                 }

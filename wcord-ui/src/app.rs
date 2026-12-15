@@ -228,6 +228,7 @@ pub enum ServerSettingsTab {
     Members,
     Webhooks,
     Stickers,
+    AutoMod,
 }
 
 /// What a server settings row does.
@@ -297,6 +298,13 @@ pub enum ServerSettingsAction {
     SubmitStickerCreate,
     CancelStickerCreate,
     DeleteSticker(Snowflake),
+    FetchAutoMod,
+    StartAutoModCreate,
+    CycleAutoModPreset,
+    FocusAutoModField(u8),
+    SubmitAutoModCreate,
+    CancelAutoModCreate,
+    DeleteAutoModRule(Snowflake),
 }
 
 /// Open server settings panel.
@@ -351,6 +359,9 @@ pub struct ServerSettings {
     pub webhook_name_focused: bool,
     /// Sticker creation form, if open.
     pub sticker_form: Option<StickerCreateForm>,
+    /// AutoMod tab state.
+    pub automod_loading: bool,
+    pub automod_form: Option<AutoModCreateForm>,
     pub invites: Vec<Invite>,
     pub invites_loading: bool,
     pub bans: Vec<wcord_core::discord::model::GuildBan>,
@@ -381,6 +392,28 @@ pub struct ViewerImage {
     /// panning can clamp without re-decoding.
     pub view_w: f32,
     pub view_h: f32,
+}
+
+/// AutoMod rule presets offered in the create form:
+/// (trigger_type, label, default rule name).
+pub const AUTOMOD_PRESETS: [(u8, &str, &str); 3] = [
+    (1, "Block keywords", "Block keywords"),
+    (5, "Mention spam", "Limit mentions"),
+    (4, "Block profanity", "Profanity filter"),
+];
+
+/// AutoMod creation form state.
+#[derive(Debug, Clone, Default)]
+pub struct AutoModCreateForm {
+    /// Index into AUTOMOD_PRESETS.
+    pub preset: u8,
+    pub name: TextInput,
+    /// Comma-separated keywords (preset 0).
+    pub keywords: TextInput,
+    /// Mention limit as text (preset 1).
+    pub limit: TextInput,
+    /// Focused field: 0 name, 1 keywords/limit.
+    pub focus: u8,
 }
 
 /// Sticker creation form state (file picked, fields pending).
@@ -729,7 +762,9 @@ pub enum Pending {
     CreateWebhook,
     DeleteWebhook { index: usize, webhook: wcord_core::discord::model::Webhook },
     CreateSticker,
-    DeleteSticker { guild_id: Snowflake, index: usize, sticker: wcord_core::discord::model::Sticker },    DeleteEmoji { guild_id: Snowflake, index: usize, emoji: wcord_core::discord::model::GuildEmoji },
+    DeleteSticker { guild_id: Snowflake, index: usize, sticker: wcord_core::discord::model::Sticker },
+    CreateAutoMod,
+    DeleteAutoMod { guild_id: Snowflake, index: usize, rule: wcord_core::discord::model::AutoModRule },    DeleteEmoji { guild_id: Snowflake, index: usize, emoji: wcord_core::discord::model::GuildEmoji },
     ServerVoiceMod { guild_id: Snowflake, user_id: Snowflake, prev_mute: bool, prev_deaf: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
@@ -3054,6 +3089,26 @@ impl WcordApp {
                 self.toast_text("webhook created");
                 self.dirty = true;
             }
+            RestOutcome::GuildAutoModRules { guild_id, rules } => {
+                self.state.automod_rules.insert(guild_id, rules);
+                if let Some(settings) = &mut self.server_settings {
+                    settings.automod_loading = false;
+                }
+                self.dirty = true;
+            }
+            RestOutcome::AutoModRuleCreated(rule) => {
+                if let Some(guild_id) = rule.guild_id {
+                    let list = self.state.automod_rules.entry(guild_id).or_default();
+                    if !list.iter().any(|r| r.id == rule.id) {
+                        list.push((*rule).clone());
+                    }
+                }
+                if let Some(settings) = &mut self.server_settings {
+                    settings.automod_form = None;
+                }
+                self.toast_text("rule created");
+                self.dirty = true;
+            }
             RestOutcome::GuildStickerCreated(sticker) => {
                 if let Some(settings) = &self.server_settings {
                     let guild_id = settings.guild_id;
@@ -3264,6 +3319,9 @@ impl WcordApp {
                 Pending::DeleteEmoji { emoji, .. } => {
                     self.toast_text(format!("deleted :{}:", emoji.name));
                 }
+                Pending::DeleteAutoMod { rule, .. } => {
+                    self.toast_text(format!("deleted rule {}", rule.name));
+                }
                 Pending::DeleteSticker { sticker, .. } => {
                     self.toast_text(format!("deleted sticker {}", sticker.name));
                 }
@@ -3375,6 +3433,11 @@ impl WcordApp {
                             guild.voice_states.push(prev.clone());
                         }
                     }
+                }
+                if let Pending::DeleteAutoMod { guild_id, index, rule } = &pending {
+                    let list = self.state.automod_rules.entry(*guild_id).or_default();
+                    let at = (*index).min(list.len());
+                    list.insert(at, rule.clone());
                 }
                 if let Pending::DeleteSticker { guild_id, index, sticker } = &pending {
                     if let Some(guild) = self.state.guilds.get_mut(guild_id) {
@@ -5616,6 +5679,107 @@ impl WcordApp {
         self.request(
             Pending::DeleteSticker { guild_id, index, sticker },
             RestRequest::DeleteGuildSticker { guild_id, sticker_id },
+        );
+    }
+
+    pub fn fetch_automod_rules(&mut self) {
+        let Some(settings) = &mut self.server_settings else { return };
+        settings.automod_loading = true;
+        let guild_id = settings.guild_id;
+        self.request(Pending::Server, RestRequest::FetchAutoModRules { guild_id });
+    }
+
+    /// Open the AutoMod create form with the first preset.
+    pub fn start_automod_create(&mut self) {
+        let Some(guild_id) = self.server_settings.as_ref().map(|s| s.guild_id) else { return };
+        if !self.can_manage_guild(guild_id) {
+            return;
+        }
+        let Some(settings) = &mut self.server_settings else { return };
+        let mut form = AutoModCreateForm::default();
+        form.name = TextInput::new(AUTOMOD_PRESETS[0].2);
+        form.limit = TextInput::new("4");
+        settings.automod_form = Some(form);
+        settings.name_focused = false;
+        settings.channel_focused = false;
+        settings.member_query_focused = false;
+        settings.webhook_name_focused = false;
+        self.dirty = true;
+    }
+
+    /// Validate and submit the AutoMod create form.
+    pub fn save_automod_create(&mut self) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        let Some(form) = settings.automod_form.clone() else { return };
+        let (trigger_type, _, default_name) = AUTOMOD_PRESETS[form.preset as usize % AUTOMOD_PRESETS.len()];
+        let name = {
+            let trimmed = form.name.text.trim().to_string();
+            if trimmed.is_empty() { default_name.to_string() } else { trimmed }
+        };
+        let mut metadata = wcord_core::discord::model::AutoModTriggerMetadata::default();
+        match form.preset {
+            0 => {
+                let keywords: Vec<String> = form
+                    .keywords
+                    .text
+                    .split(',')
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                if keywords.is_empty() {
+                    self.toast_text("add at least one keyword");
+                    return;
+                }
+                metadata.keyword_filter = keywords;
+            }
+            1 => {
+                let limit: u32 = form.limit.text.trim().parse().unwrap_or(0);
+                if limit == 0 || limit > 50 {
+                    self.toast_text("mention limit must be 1-50");
+                    return;
+                }
+                metadata.mention_total_limit = Some(limit);
+            }
+            _ => {
+                metadata.presets = vec![1];
+            }
+        }
+        if let Some(settings) = &mut self.server_settings {
+            settings.automod_form = None;
+        }
+        self.request(
+            Pending::CreateAutoMod,
+            RestRequest::CreateAutoModRule {
+                guild_id,
+                name,
+                trigger_type,
+                actions: vec![wcord_core::discord::model::AutoModAction {
+                    kind: 1,
+                    metadata: None,
+                }],
+                trigger_metadata: metadata,
+            },
+        );
+    }
+
+    /// Delete an AutoMod rule (optimistic removal; rolled back on failure).
+    pub fn delete_automod_rule(&mut self, rule_id: Snowflake) {
+        let Some(settings) = &self.server_settings else { return };
+        let guild_id = settings.guild_id;
+        if !self.can_manage_guild(guild_id) {
+            return;
+        }
+        let removed = self.state.automod_rules.get_mut(&guild_id).and_then(|list| {
+            list.iter()
+                .position(|r| r.id == rule_id)
+                .map(|index| (index, list.remove(index)))
+        });
+        let Some((index, rule)) = removed else { return };
+        self.dirty = true;
+        self.request(
+            Pending::DeleteAutoMod { guild_id, index, rule },
+            RestRequest::DeleteAutoModRule { guild_id, rule_id },
         );
     }
 

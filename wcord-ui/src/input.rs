@@ -3461,7 +3461,8 @@ impl WcordApp {
                         settings.editing_channel.is_some()
                             || settings.editing_role.is_some()
                             || settings.creating_role
-                            || settings.sticker_form.is_some(),
+                            || settings.sticker_form.is_some()
+                            || settings.automod_form.is_some(),
                     )
                 })
                 .unwrap_or((false, false));
@@ -3473,6 +3474,7 @@ impl WcordApp {
                     settings.creating_role = false;
                     settings.role_focus = 0;
                     settings.sticker_form = None;
+                    settings.automod_form = None;
                 }
             } else if focused {
                 if let Some(settings) = &mut self.server_settings {
@@ -3503,7 +3505,9 @@ impl WcordApp {
                     )
                 })
                 .unwrap_or((false, false, 0, 0, false));
-            if self.server_settings.as_ref().map(|s| s.sticker_form.is_some()).unwrap_or(false) {
+            if self.server_settings.as_ref().map(|s| s.automod_form.is_some()).unwrap_or(false) {
+                self.save_automod_create();
+            } else if self.server_settings.as_ref().map(|s| s.sticker_form.is_some()).unwrap_or(false) {
                 self.save_sticker_create();
             } else if self.server_settings.as_ref().map(|s| s.webhook_name_focused).unwrap_or(false) {
                 self.submit_webhook_create();
@@ -3524,7 +3528,13 @@ impl WcordApp {
             return;
         }
         if let Some(settings) = &mut self.server_settings {
-            let input = if let Some(form) = settings.sticker_form.as_mut() {
+            let input = if let Some(form) = settings.automod_form.as_mut() {
+                Some(match form.focus {
+                    1 if form.preset == 1 => &mut form.limit,
+                    1 => &mut form.keywords,
+                    _ => &mut form.name,
+                })
+            } else if let Some(form) = settings.sticker_form.as_mut() {
                 Some(match form.focus {
                     1 => &mut form.description,
                     2 => &mut form.tags,
@@ -3593,6 +3603,9 @@ impl WcordApp {
                 }
                 if tab == ServerSettingsTab::Webhooks {
                     self.fetch_server_webhooks();
+                }
+                if tab == ServerSettingsTab::AutoMod {
+                    self.fetch_automod_rules();
                 }
             }
             Action::FocusName => {
@@ -3759,6 +3772,32 @@ impl WcordApp {
                 self.dirty = true;
             }
             Action::DeleteSticker(sticker_id) => self.delete_sticker(sticker_id),
+            Action::FetchAutoMod => self.fetch_automod_rules(),
+            Action::StartAutoModCreate => self.start_automod_create(),
+            Action::CycleAutoModPreset => {
+                if let Some(settings) = &mut self.server_settings {
+                    if let Some(form) = &mut settings.automod_form {
+                        form.preset = (form.preset + 1) % 3;
+                        form.focus = 0;
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::FocusAutoModField(field) => {
+                if let Some(settings) = &mut self.server_settings {
+                    if let Some(form) = &mut settings.automod_form {
+                        form.focus = field;
+                    }
+                }
+            }
+            Action::SubmitAutoModCreate => self.save_automod_create(),
+            Action::CancelAutoModCreate => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.automod_form = None;
+                }
+                self.dirty = true;
+            }
+            Action::DeleteAutoModRule(rule_id) => self.delete_automod_rule(rule_id),
             Action::CopyWebhookUrl(webhook_id) => {
                 let url = self.server_settings.as_ref().and_then(|settings| {
                     settings.webhooks.iter().find(|w| w.id == webhook_id).and_then(|w| {
@@ -8406,6 +8445,93 @@ mod tests {
     }
 
     #[test]
+    fn automod_tab_fetch_create_delete_flow() {
+        use crate::app::{AutoModCreateForm, Pending, ServerSettingsAction, ServerSettingsTab};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{AutoModRule, Guild, User};
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "86", "name": "Automod", "owner_id": "1",
+            "channels": [{"id": "61", "type": 0, "name": "chat", "guild_id": "86", "position": 0}],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+        app.state.me = Some(me);
+        app.open_server_settings(86);
+        assert!(app.can_manage_guild(86), "owner can manage automod");
+
+        // Opening the tab fetches rules into state.
+        app.run_server_settings_action(ServerSettingsAction::Tab(ServerSettingsTab::AutoMod));
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "automod fetch queued");
+        let rule = |id: u64, name: &str| -> AutoModRule {
+            serde_json::from_value(serde_json::json!({
+                "id": id.to_string(), "guild_id": "86", "name": name, "trigger_type": 1,
+                "event_type": 1, "enabled": true, "actions": [{"type": 1}],
+                "trigger_metadata": {"keyword_filter": ["cat*", "dog"]}
+            }))
+            .unwrap()
+        };
+        let pending_id = app.pending.iter().find(|(_, p)| matches!(p, Pending::Server)).map(|(id, _)| *id).unwrap();
+        app.handle_rest(pending_id, RestOutcome::GuildAutoModRules { guild_id: 86, rules: vec![rule(80, "Block keywords")] });
+        assert_eq!(app.state.automod_rules[&86].len(), 1);
+
+        // Gateway create upserts too.
+        app.state.apply(&GatewayEvent::AutoModRuleCreate(Box::new(rule(81, "Second"))));
+        assert_eq!(app.state.automod_rules[&86].len(), 2);
+
+        // Keyword create: empty keywords keep the form open, valid submits.
+        let mut form = AutoModCreateForm::default();
+        form.name.set("Block keywords");
+        app.server_settings.as_mut().unwrap().automod_form = Some(form);
+        app.save_automod_create();
+        assert!(app.server_settings.as_ref().unwrap().automod_form.is_some(), "no keywords -> form stays");
+        app.server_settings.as_mut().unwrap().automod_form.as_mut().unwrap().keywords.set("spam, eggs");
+        app.save_automod_create();
+        assert!(app.server_settings.as_ref().unwrap().automod_form.is_none());
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::CreateAutoMod).then_some(*id))
+            .expect("create automod pending");
+        app.handle_rest(pending_id, RestOutcome::AutoModRuleCreated(Box::new(rule(82, "Block keywords"))));
+        assert_eq!(app.state.automod_rules[&86].len(), 3, "created rule appended");
+
+        // Mention-limit validation.
+        let mut form = AutoModCreateForm::default();
+        form.preset = 1;
+        form.limit.set("0");
+        app.server_settings.as_mut().unwrap().automod_form = Some(form);
+        app.save_automod_create();
+        assert!(app.server_settings.as_ref().unwrap().automod_form.is_some(), "limit 0 rejected");
+        app.server_settings.as_mut().unwrap().automod_form.as_mut().unwrap().limit.set("51");
+        app.save_automod_create();
+        assert!(app.server_settings.as_ref().unwrap().automod_form.is_some(), "limit 51 rejected");
+        app.server_settings.as_mut().unwrap().automod_form = None;
+
+        // Delete optimistic + rollback on failure; gateway delete removes.
+        app.delete_automod_rule(80);
+        assert_eq!(app.state.automod_rules[&86].len(), 2);
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::DeleteAutoMod { .. }).then_some(*id))
+            .expect("delete automod pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
+        );
+        assert_eq!(app.state.automod_rules[&86].len(), 3, "failed delete rolls back");
+        assert_eq!(app.state.automod_rules[&86][0].id, 80, "rollback restores index");
+        app.state.apply(&GatewayEvent::AutoModRuleDelete { guild_id: 86, rule_id: 80 });
+        assert_eq!(app.state.automod_rules[&86].len(), 2, "gateway delete removes");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
@@ -8822,7 +8948,7 @@ mod tests {
         assert!(app.server_settings.is_some());
         app.draw(&mut canvas);
         assert!(app.hit.server_settings_panel.w > 700.0);
-        assert_eq!(app.hit.server_settings_tabs.len(), 10, "overview/channels/roles/invites/bans/audit/emojis/members/webhooks/stickers");
+        assert_eq!(app.hit.server_settings_tabs.len(), 11, "overview/channels/roles/invites/bans/audit/emojis/members/webhooks/stickers/automod");
 
         // Channels tab: focus the name field, type, create.
         let (_, channels_tab) = app
