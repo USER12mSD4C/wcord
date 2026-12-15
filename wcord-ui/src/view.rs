@@ -5218,7 +5218,7 @@ impl WcordApp {
                         } else {
                             0.0
                         };
-                    let panel_h = (if voice_edit { 114.0 } else { 218.0 }) + ow_extra;
+                    let panel_h = (if voice_edit { 166.0 } else { 252.0 }) + ow_extra;
                     let panel = Rect::new(content.x, y, content.w, panel_h);
                     paint.rounded(panel, 8.0, self.theme.background_secondary);
                     let mut ey = y + 10.0;
@@ -5240,6 +5240,23 @@ impl WcordApp {
                         let rate_rect = Rect::new(panel.x + 12.0, ey + 16.0, 140.0, 30.0);
                         field(paint, ey, "Slowmode (seconds)", &settings.edit_rate.text, settings.edit_focus == 3, rate_rect);
                         self.hit.server_settings_rows.push((ServerSettingsAction::FocusEditRate, rate_rect));
+                        ey += 52.0;
+                        // NSFW toggle (text channels).
+                        let nsfw_row = Rect::new(panel.x + 12.0, ey, 280.0, 26.0);
+                        let checkbox = Rect::new(nsfw_row.x, nsfw_row.y + 3.0, 18.0, 18.0);
+                        paint.rounded(checkbox, 4.0, if settings.edit_nsfw { self.theme.accent } else { self.theme.background_tertiary });
+                        paint.bordered(checkbox, 4.0, [0.0; 4], 1.0, with_alpha(self.theme.border, 0.9));
+                        if settings.edit_nsfw {
+                            icon(paint, checkbox, ICON_CHECK, 12.0, [1.0; 4]);
+                        }
+                        paint.text_top(nsfw_row.x + 26.0, nsfw_row.y + 6.0, "Age-restricted (NSFW)", 12.0, self.theme.text_normal, false);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::ToggleEditNsfw, nsfw_row));
+                        ey += 34.0;
+                    } else {
+                        // Voice channels: user limit (empty = unlimited).
+                        let limit_rect = Rect::new(panel.x + 12.0, ey + 16.0, 140.0, 30.0);
+                        field(paint, ey, "User limit (blank = none)", &settings.edit_user_limit.text, settings.edit_focus == 4, limit_rect);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::FocusEditUserLimit, limit_rect));
                         ey += 52.0;
                     }
                     // Permission overwrites (per-role allow/deny grid).

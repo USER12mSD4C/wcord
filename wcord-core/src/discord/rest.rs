@@ -145,6 +145,8 @@ pub enum RestRequest {
         /// channel out of any category.
         parent_id: Option<Option<Snowflake>>,
         position: Option<i32>,
+        nsfw: Option<bool>,
+        user_limit: Option<u32>,
     },
     DeleteChannel { channel_id: Snowflake },
     CreateInvite { channel_id: Snowflake },
@@ -902,7 +904,7 @@ impl RestRequest {
                     "mentionable": mentionable,
                 }))
             }
-            RestRequest::EditChannel { name, topic, rate_limit_per_user, permission_overwrites, parent_id, position, .. } => {
+            RestRequest::EditChannel { name, topic, rate_limit_per_user, permission_overwrites, parent_id, position, nsfw, user_limit, .. } => {
                 let mut body = serde_json::Map::new();
                 if let Some(parent) = parent_id {
                     body.insert(
@@ -921,6 +923,12 @@ impl RestRequest {
                 }
                 if let Some(rate) = rate_limit_per_user {
                     body.insert("rate_limit_per_user".into(), Value::Number((*rate).into()));
+                }
+                if let Some(nsfw) = nsfw {
+                    body.insert("nsfw".into(), json!(*nsfw));
+                }
+                if let Some(limit) = user_limit {
+                    body.insert("user_limit".into(), json!(*limit));
                 }
                 if let Some(overwrites) = permission_overwrites {
                     body.insert(
@@ -2073,6 +2081,8 @@ mod tests {
             permission_overwrites: None,
             parent_id,
             position,
+            nsfw: None,
+            user_limit: None,
         };
         let RequestBody::Json(body) = base(Some(Some(51)), Some(7)).body() else {
             panic!("expected JSON body");
@@ -2898,6 +2908,8 @@ mod tests {
             }]),
             parent_id: None,
             position: None,
+            nsfw: Some(true),
+            user_limit: Some(0),
         };
         assert_eq!(edit_channel.method(), "PATCH");
         assert_eq!(edit_channel.path("https://x/api"), "https://x/api/channels/11");
@@ -2906,6 +2918,8 @@ mod tests {
                 assert_eq!(body["name"], "general");
                 assert_eq!(body["permission_overwrites"][0]["id"], "10");
                 assert_eq!(body["permission_overwrites"][0]["allow"], "2048");
+                assert_eq!(body["nsfw"], true);
+                assert_eq!(body["user_limit"], 0);
                 assert!(body.get("topic").is_none());
             }
             _ => panic!("expected a JSON body"),

@@ -2236,6 +2236,43 @@ fn overview_shows_guild_safety_setting_cycles() {
 }
 
 #[test]
+fn channel_edit_panel_shows_nsfw_toggle_and_voice_limit() {
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild",
+        "channels": [
+            {"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0},
+            {"id": "12", "type": 2, "name": "lounge", "guild_id": "10", "position": 1, "user_limit": 7}
+        ],
+        "members": [{"user": {"id": "1", "username": "alice"}}],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    app.open_server_settings(10);
+    app.server_settings.as_mut().unwrap().tab = wcord_ui::app::ServerSettingsTab::Channels;
+
+    // Text channel edit shows the NSFW toggle, not a user limit.
+    app.begin_edit_channel(11);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Age-restricted (NSFW)"), "nsfw toggle:\n{text}");
+    assert!(!text.contains("User limit"), "no voice field for text channels:\n{text}");
+
+    // Voice channel edit shows the user-limit field with its value.
+    app.begin_edit_channel(12);
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("User limit"), "voice limit field:\n{text}");
+    assert!(!text.contains("Age-restricted"), "no NSFW toggle for voice:\n{text}");
+    assert_eq!(app.server_settings.as_ref().unwrap().edit_user_limit.text, "7", "prefilled limit");
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::ServerSettingsTab;
 

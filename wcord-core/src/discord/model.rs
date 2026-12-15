@@ -422,6 +422,12 @@ pub struct Channel {
     /// Slowmode delay in seconds (0 = off).
     #[serde(default)]
     pub rate_limit_per_user: u32,
+    /// Voice user limit (0 = unlimited).
+    #[serde(default)]
+    pub user_limit: u32,
+    /// Voice bitrate in bits/sec.
+    #[serde(default)]
+    pub bitrate: u32,
     #[serde(default)]
     pub thread_metadata: Option<ThreadMetadata>,
     #[serde(default)]

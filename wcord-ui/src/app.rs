@@ -241,6 +241,8 @@ pub enum ServerSettingsAction {
     DeleteChannel(Snowflake),
     EditChannel(Snowflake),
     FocusEditName,
+    FocusEditUserLimit,
+    ToggleEditNsfw,
     FocusEditTopic,
     FocusEditRate,
     SaveChannelEdit,
@@ -296,6 +298,10 @@ pub struct ServerSettings {
     pub edit_rate: crate::widgets::TextInput,
     /// Which edit field is focused: 0 none, 1 name, 2 topic, 3 slowmode.
     pub edit_focus: u8,
+    /// NSFW toggle in the channel edit panel (text channels).
+    pub edit_nsfw: bool,
+    /// Voice user-limit text in the channel edit panel (voice channels).
+    pub edit_user_limit: crate::widgets::TextInput,
     /// Permission-overwrite editor inside the channel edit panel.
     pub edit_overwrites_open: bool,
     pub edit_overwrite_role: Option<Snowflake>,
@@ -7121,6 +7127,12 @@ impl WcordApp {
             } else {
                 String::new()
             });
+            settings.edit_nsfw = channel.nsfw;
+            settings.edit_user_limit = TextInput::new(if channel.user_limit > 0 {
+                channel.user_limit.to_string()
+            } else {
+                String::new()
+            });
             settings.edit_focus = 1;
             settings.name_focused = false;
             settings.channel_focused = false;
@@ -7175,6 +7187,14 @@ impl WcordApp {
         let name = settings.edit_name.text.trim().to_string();
         let topic = settings.edit_topic.text.trim().to_string();
         let rate: u32 = settings.edit_rate.text.trim().parse().unwrap_or(0);
+        let voice_edit = self.state.channel(channel_id).map(|c| c.is_voice_like()).unwrap_or(false);
+        let nsfw = if voice_edit { None } else { Some(settings.edit_nsfw) };
+        let user_limit = if voice_edit {
+            let parsed: u32 = settings.edit_user_limit.text.trim().parse().unwrap_or(0);
+            Some(parsed.min(99))
+        } else {
+            None
+        };
         // Role overwrites with both bits clear are dropped; member
         // overwrites pass through untouched.
         let overwrites: Vec<wcord_core::discord::model::PermissionOverwrite> = settings
@@ -7193,6 +7213,8 @@ impl WcordApp {
                 permission_overwrites: Some(overwrites.clone()),
                 parent_id: None,
                 position: None,
+                nsfw,
+                user_limit,
             },
         );
         if let Some(channel) = self.state.channels.get_mut(&channel_id) {
@@ -7202,6 +7224,12 @@ impl WcordApp {
             channel.topic = if topic.is_empty() { None } else { Some(topic) };
             channel.rate_limit_per_user = rate;
             channel.permission_overwrites = overwrites;
+            if let Some(nsfw) = nsfw {
+                channel.nsfw = nsfw;
+            }
+            if let Some(limit) = user_limit {
+                channel.user_limit = limit;
+            }
         }
         if let Some(settings) = &mut self.server_settings {
             settings.editing_channel = None;
@@ -8062,6 +8090,8 @@ impl WcordApp {
                 permission_overwrites: None,
                 parent_id: None,
                 position: None,
+                nsfw: None,
+                user_limit: None,
             },
         );
         if let Some(channel) = self.state.channels.get_mut(&channel_id) {
@@ -8770,6 +8800,8 @@ impl WcordApp {
                     permission_overwrites: None,
                     parent_id: Some(new_parent),
                     position: new_position,
+                    nsfw: None,
+                    user_limit: None,
                 },
             );
             log::debug!(
@@ -8820,6 +8852,8 @@ impl WcordApp {
                                     permission_overwrites: None,
                                     parent_id: None,
                                     position: Some(new_position),
+                                    nsfw: None,
+                                    user_limit: None,
                                 },
                             );
                             log::debug!(
@@ -8899,6 +8933,8 @@ impl WcordApp {
                                 permission_overwrites: None,
                                 parent_id: None,
                                 position: Some(new_position),
+                                nsfw: None,
+                                user_limit: None,
                             },
                         );
                         log::debug!(

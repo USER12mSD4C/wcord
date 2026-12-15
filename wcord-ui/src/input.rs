@@ -3525,6 +3525,8 @@ impl WcordApp {
                 Some(&mut settings.edit_topic)
             } else if settings.edit_focus == 3 {
                 Some(&mut settings.edit_rate)
+            } else if settings.edit_focus == 4 {
+                Some(&mut settings.edit_user_limit)
             } else if settings.name_focused {
                 Some(&mut settings.name)
             } else if settings.channel_focused {
@@ -3609,6 +3611,17 @@ impl WcordApp {
                 if let Some(settings) = &mut self.server_settings {
                     settings.edit_focus = 3;
                 }
+            }
+            Action::FocusEditUserLimit => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.edit_focus = 4;
+                }
+            }
+            Action::ToggleEditNsfw => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.edit_nsfw = !settings.edit_nsfw;
+                }
+                self.dirty = true;
             }
             Action::SaveChannelEdit => self.save_channel_edit(),
             Action::CancelChannelEdit => {
@@ -7990,6 +8003,55 @@ mod tests {
         assert_eq!(app.state.guilds[&81].default_message_notifications, 0, "notifications wraps 1 -> 0");
         app.cycle_guild_setting(2);
         assert_eq!(app.state.guilds[&81].default_message_notifications, 1);
+    }
+
+    #[test]
+    fn channel_edit_nsfw_toggle_and_voice_user_limit() {
+        use crate::app::{Pending, ServerSettingsAction};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::Guild;
+
+        let mut app = chat_app();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "82", "name": "ChanEdit",
+            "channels": [
+                {"id": "61", "type": 0, "name": "chat", "guild_id": "82", "position": 0},
+                {"id": "62", "type": 2, "name": "voice", "guild_id": "82", "position": 1}
+            ],
+            "members": [{"user": {"id": "1", "username": "alice"}}],
+            "roles": []
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.open_server_settings(82);
+
+        // Text channel: NSFW toggle starts from the channel flag and
+        // lands optimistically on save.
+        app.begin_edit_channel(61);
+        assert!(!app.server_settings.as_ref().unwrap().edit_nsfw);
+        app.run_server_settings_action(ServerSettingsAction::ToggleEditNsfw);
+        assert!(app.server_settings.as_ref().unwrap().edit_nsfw);
+        app.save_channel_edit();
+        assert!(app.state.channel(61).unwrap().nsfw, "nsfw saved optimistically");
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "channel PATCH queued");
+
+        // Voice channel: user limit parses and clamps to 99.
+        app.begin_edit_channel(62);
+        app.server_settings.as_mut().unwrap().edit_user_limit.set("15");
+        app.save_channel_edit();
+        assert_eq!(app.state.channel(62).unwrap().user_limit, 15);
+
+        app.begin_edit_channel(62);
+        assert_eq!(app.server_settings.as_ref().unwrap().edit_user_limit.text, "15", "prefilled from channel");
+        app.server_settings.as_mut().unwrap().edit_user_limit.set("250");
+        app.save_channel_edit();
+        assert_eq!(app.state.channel(62).unwrap().user_limit, 99, "clamped to Discord max");
+
+        // Blank clears back to unlimited.
+        app.begin_edit_channel(62);
+        app.server_settings.as_mut().unwrap().edit_user_limit.clear();
+        app.save_channel_edit();
+        assert_eq!(app.state.channel(62).unwrap().user_limit, 0);
     }
 
     #[test]
