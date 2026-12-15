@@ -3050,6 +3050,12 @@ impl WcordApp {
                 self.save_config();
                 self.dirty = true;
             }
+            SettingsEntry::ToggleAgc => {
+                self.config.agc = !self.config.agc;
+                self.network.voice_set_agc(self.config.agc);
+                self.save_config();
+                self.dirty = true;
+            }
             SettingsEntry::CyclePttKey => {
                 let ids: Vec<&str> = crate::app::PTT_KEYS.iter().map(|(id, _)| *id).collect();
                 let current = ids.iter().position(|id| *id == self.config.ptt_key).unwrap_or(0);
@@ -8648,6 +8654,11 @@ mod tests {
         assert!(app.config.noise_suppression);
         app.activate_settings(SettingsEntry::ToggleNoiseSuppression);
         assert!(!app.config.noise_suppression);
+
+        // AGC defaults off and toggles like NS.
+        assert!(!app.config.agc);
+        app.activate_settings(SettingsEntry::ToggleAgc);
+        assert!(app.config.agc);
     }
 
     #[test]

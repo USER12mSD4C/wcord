@@ -102,6 +102,9 @@ pub struct Config {
     /// Remembered per-user voice playback volumes (user id, 0..=2).
     #[serde(default)]
     pub user_volumes: Vec<(u64, f32)>,
+    /// Automatic microphone gain control.
+    #[serde(default)]
+    pub agc: bool,
     /// RNNoise microphone noise suppression.
     #[serde(default)]
     pub noise_suppression: bool,
@@ -213,6 +216,7 @@ impl Default for Config {
             voice_mode: "open".to_string(),
             voice_threshold: 0.5,
             noise_suppression: false,
+            agc: false,
             ptt_key: "alt_right".to_string(),
             muted_channels: Vec::new(),
             muted_guilds: Vec::new(),

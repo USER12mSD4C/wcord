@@ -88,6 +88,8 @@ pub enum VoiceCommand {
     SetActivation { threshold: Option<f32> },
     /// RNNoise microphone noise suppression on/off.
     SetNoiseSuppression { enabled: bool },
+    /// Automatic gain control on/off.
+    SetAgc { enabled: bool },
     /// Per-user playback volume multiplier (1.0 = unchanged, 0..=2).
     SetUserVolume { user_id: Snowflake, volume: f32 },
     /// Leave the current connection.
@@ -255,6 +257,7 @@ fn voice_session(
     let activation_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let activation_threshold = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.5f32.to_bits()));
     let noise_suppression = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let agc_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut deafened = false;
     let mut _microphone: Option<MicSender> = None;
     // DAVE (E2EE) state: the MLS session, the negotiated protocol version
@@ -338,6 +341,9 @@ fn voice_session(
                 }
                 Ok(VoiceCommand::SetDeafened { deafened: now_deafened }) => {
                     deafened = now_deafened;
+                }
+                Ok(VoiceCommand::SetAgc { enabled }) => {
+                    agc_on.store(enabled, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(VoiceCommand::SetNoiseSuppression { enabled }) => {
                     noise_suppression.store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -617,6 +623,7 @@ fn voice_session(
                                         activation_on.clone(),
                                         activation_threshold.clone(),
                                         noise_suppression.clone(),
+                                        agc_on.clone(),
                                         dave.clone(),
                                         audio_input.map(str::to_string),
                                     );
@@ -1177,6 +1184,7 @@ impl MicSender {
         activation_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
         activation_threshold: std::sync::Arc<std::sync::atomic::AtomicU32>,
         noise_suppression: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        agc_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
         dave: SharedDave,
         device: Option<String>,
     ) -> Option<Self> {
@@ -1184,7 +1192,7 @@ impl MicSender {
         let stop_thread = stop.clone();
         let handle = std::thread::Builder::new()
             .name("wcord-mic".into())
-            .spawn(move || mic_loop(socket, server, key, ssrc, muted, ptt_gate, activation_on, activation_threshold, noise_suppression, dave, stop_thread, device))
+            .spawn(move || mic_loop(socket, server, key, ssrc, muted, ptt_gate, activation_on, activation_threshold, noise_suppression, agc_on, dave, stop_thread, device))
             .ok()?;
         Some(Self { stop, _handle: Some(handle) })
     }
@@ -1439,6 +1447,17 @@ fn frame_rms(pcm: &[i16]) -> f64 {
     energy.sqrt()
 }
 
+/// Next AGC gain for a frame with the given RMS: nudges the gain
+/// toward a 9000 RMS target (square-root step, clamped 0.1..=8).
+/// Near-silence leaves the gain unchanged so it never pumps noise up.
+fn agc_next_gain(gain: f32, rms: f64) -> f32 {
+    if rms < 10.0 {
+        return gain;
+    }
+    let ratio = (9000.0 / rms) as f32;
+    (gain * ratio.sqrt()).clamp(0.1, 8.0)
+}
+
 /// Run one stereo 20 ms frame (960 samples/channel) through RNNoise:
 /// downmix to mono, denoise two 480-sample subframes, write back to
 /// both channels. The first processed frame's output is discarded
@@ -1487,6 +1506,7 @@ fn mic_loop(
     activation_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
     activation_threshold: std::sync::Arc<std::sync::atomic::AtomicU32>,
     noise_suppression: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    agc_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dave: SharedDave,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     device: Option<String>,
@@ -1525,6 +1545,7 @@ fn mic_loop(
         };
         log::info!("voice: microphone capturing (device {device_name:?})");
         let mut denoise_state: Option<Box<nnnoiseless::DenoiseState<'static>>> = None;
+        let mut agc_gain = 1.0f32;
         let mut pcm = [0i16; FRAME_SAMPLES * 2];
         let mut encoded = [0u8; 4000];
         let mut sequence: u16 = 0;
@@ -1542,6 +1563,14 @@ fn mic_loop(
             }
             if muted.load(Ordering::Relaxed) || !ptt_gate.load(Ordering::Relaxed) {
                 continue;
+            }
+            if agc_on.load(Ordering::Relaxed) {
+                agc_gain = agc_next_gain(agc_gain, frame_rms(&pcm));
+                if (agc_gain - 1.0).abs() > 0.001 {
+                    for sample in pcm.iter_mut() {
+                        *sample = (*sample as f32 * agc_gain).clamp(-32768.0, 32767.0) as i16;
+                    }
+                }
             }
             if activation_on.load(Ordering::Relaxed) {
                 let threshold = f32::from_bits(activation_threshold.load(Ordering::Relaxed));
@@ -1715,6 +1744,29 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn agc_gain_moves_toward_target_and_clamps() {
+        // Quiet speech gets louder, loud speech gets quieter.
+        assert!(agc_next_gain(1.0, 1000.0) > 1.0);
+        assert!(agc_next_gain(1.0, 20_000.0) < 1.0);
+        // On-target stays put.
+        assert!((agc_next_gain(1.0, 9000.0) - 1.0).abs() < 0.01);
+        // Silence never pumps the gain up.
+        assert_eq!(agc_next_gain(2.5, 0.0), 2.5);
+        assert_eq!(agc_next_gain(2.5, 5.0), 2.5);
+        // Clamped to a sane range even after repeated quiet frames.
+        let mut gain = 1.0;
+        for _ in 0..100 {
+            gain = agc_next_gain(gain, 100.0);
+        }
+        assert!(gain <= 8.0, "gain clamped: {gain}");
+        let mut gain = 8.0;
+        for _ in 0..100 {
+            gain = agc_next_gain(gain, 30_000.0);
+        }
+        assert!(gain >= 0.1, "gain floor held: {gain}");
+    }
 
     #[test]
     fn denoise_preserves_tone_and_rejects_silence() {
