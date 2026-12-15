@@ -5054,6 +5054,7 @@ impl WcordApp {
             (ServerSettingsTab::Bans, "Bans"),
             (ServerSettingsTab::AuditLog, "Audit Log"),
             (ServerSettingsTab::Emojis, "Emojis"),
+            (ServerSettingsTab::Members, "Members"),
         ];
         let mut tab_y = nav.y + 66.0;
         for (tab, label) in tabs {
@@ -5078,6 +5079,7 @@ impl WcordApp {
             ServerSettingsTab::Bans => "Bans",
             ServerSettingsTab::AuditLog => "Audit Log",
             ServerSettingsTab::Emojis => "Emojis",
+            ServerSettingsTab::Members => "Members",
         };
         paint.text_top(body.x + 32.0, body.y + 20.0, heading, 17.0, self.theme.text_bright, false);
         paint.rect(Rect::new(body.x + 32.0, body.y + 52.0, body.w - 64.0, 1.0), with_alpha(self.theme.border, 0.8));
@@ -5643,6 +5645,94 @@ impl WcordApp {
                         paint.rounded(delete, 6.0, self.theme.background_selected);
                         paint.centered_text(delete.x + delete.w / 2.0, delete.y + 19.0, "Delete", 12.0, self.theme.danger, true);
                         self.hit.server_settings_rows.push((ServerSettingsAction::DeleteEmoji(*emoji_id), delete));
+                    }
+                }
+            }
+            ServerSettingsTab::Members => {
+                // Search field (focused via FocusMemberQuery).
+                let query_rect = Rect::new(content.x, y, (content.w - 160.0).max(160.0), 32.0);
+                paint.rounded(query_rect, 6.0, self.theme.background_input);
+                paint.bordered(
+                    query_rect,
+                    6.0,
+                    [0.0; 4],
+                    1.0,
+                    if settings.member_query_focused { self.theme.accent } else { with_alpha(self.theme.border, 0.8) },
+                );
+                let shown = display_text(&settings.member_query.text);
+                if shown.is_empty() {
+                    paint.text_top(query_rect.x + 10.0, query_rect.y + 9.0, "Search members", 12.0, self.theme.text_muted, false);
+                } else {
+                    paint.text_clipped(query_rect.x + 10.0, query_rect.y + 9.0 + 12.0 * ASCENT, &shown, 12.0, self.theme.text_normal, false, query_rect.w - 20.0);
+                    if settings.member_query_focused {
+                        let before: String = shown.chars().take(settings.member_query.cursor).collect();
+                        let cx = query_rect.x + 10.0 + text_width(&before, 12.0, false);
+                        paint.rounded(Rect::new(cx, query_rect.y + 8.0, 2.0, 16.0), 1.0, self.theme.accent);
+                    }
+                }
+                self.hit.server_settings_rows.push((ServerSettingsAction::FocusMemberQuery, query_rect));
+                y += 40.0;
+
+                let query = settings.member_query.text.trim().to_lowercase();
+                let all_rows = self.state.member_rows(settings.guild_id);
+                let total = all_rows.len();
+                let rows: Vec<_> = all_rows
+                    .into_iter()
+                    .filter(|row| query.is_empty() || row.name.to_lowercase().contains(&query))
+                    .collect();
+                paint.text_top(content.x + 4.0, y + 2.0, &format!("{} members", rows.len()), 12.0, self.theme.text_muted, false);
+                let _ = total;
+                y += 24.0;
+                if rows.is_empty() {
+                    paint.text_top(content.x + 4.0, y, "No members match.", 12.0, self.theme.text_muted, false);
+                    y += 22.0;
+                }
+                for row_data in &rows {
+                    let row = Rect::new(content.x, y, content.w, 44.0);
+                    y += 46.0;
+                    max_y = max_y.max(row.bottom());
+                    if row.bottom() < content.y || row.y > content.bottom() {
+                        continue;
+                    }
+                    if hovered(self.mouse, row) {
+                        paint.rounded(row, 5.0, self.theme.background_hover);
+                    }
+                    let (can_kick, can_ban, _) = self.moderation_power(settings.guild_id, row_data.user_id);
+                    // Moderator buttons first (first-match dispatch).
+                    if can_ban {
+                        let ban = Rect::new(row.right() - 84.0, row.y + 8.0, 76.0, 28.0);
+                        paint.rounded(ban, 6.0, self.theme.background_selected);
+                        paint.centered_text(ban.x + ban.w / 2.0, ban.y + 19.0, "Ban", 12.0, self.theme.danger, true);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::BanMember(row_data.user_id), ban));
+                    }
+                    if can_kick {
+                        let kick = Rect::new(row.right() - 168.0, row.y + 8.0, 76.0, 28.0);
+                        paint.rounded(kick, 6.0, self.theme.background_selected);
+                        paint.centered_text(kick.x + kick.w / 2.0, kick.y + 19.0, "Kick", 12.0, self.theme.text_normal, false);
+                        self.hit.server_settings_rows.push((ServerSettingsAction::KickMember(row_data.user_id), kick));
+                    }
+                    let button_w = (if can_ban { 84.0 } else { 0.0 }) + (if can_kick { 84.0 } else { 0.0 });
+                    self.hit.server_settings_rows.push((ServerSettingsAction::ViewMember(row_data.user_id), Rect::new(row.x, row.y, row.w - button_w, row.h)));
+                    let avatar_rect = Rect::new(row.x + 8.0, row.y + 6.0, 32.0, 32.0);
+                    let avatar = self.state.user(row_data.user_id).and_then(|u| crate::media::avatar_url(u, 64));
+                    if !self.try_draw_avatar_image(paint, avatar_rect, avatar, 16.0) {
+                        paint.circle(Vec2::new(avatar_rect.x + 16.0, avatar_rect.y + 16.0), 16.0, avatar_color(row_data.user_id));
+                    }
+                    paint.circle(Vec2::new(avatar_rect.right() - 1.0, avatar_rect.bottom() - 1.0), 5.0, dot_color(&self.theme, &row_data.status));
+                    let name_color = if row_data.color != 0 { role_color(row_data.color) } else { self.theme.text_normal };
+                    paint.text_clipped(row.x + 50.0, row.y + 7.0, &row_data.name, 13.0, name_color, false, row.w - 60.0 - button_w);
+                    let mut sub = String::new();
+                    if row_data.bot {
+                        sub.push_str("BOT");
+                    }
+                    if row_data.timed_out {
+                        if !sub.is_empty() {
+                            sub.push_str(" · ");
+                        }
+                        sub.push_str("timed out");
+                    }
+                    if !sub.is_empty() {
+                        paint.text_top(row.x + 50.0, row.y + 26.0, &sub, 11.0, self.theme.text_muted, false);
                     }
                 }
             }

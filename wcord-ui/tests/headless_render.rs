@@ -2141,6 +2141,63 @@ fn emojis_tab_lists_guild_emojis_and_prompt_draws() {
 }
 
 #[test]
+fn members_tab_lists_members_with_search_and_status() {
+    use wcord_ui::app::{ServerSettingsAction, ServerSettingsTab};
+
+    let mut app = test_app();
+    app.screen = Screen::Main;
+    seed_chat(&mut app);
+    let guild: Guild = serde_json::from_value(serde_json::json!({
+        "id": "10", "name": "Test Guild", "owner_id": "1",
+        "channels": [{"id": "11", "type": 0, "name": "general", "guild_id": "10", "position": 0}],
+        "members": [
+            {"user": {"id": "1", "username": "alice"}},
+            {"user": {"id": "2", "username": "robbie", "bot": true}, "communication_disabled_until": "2027-01-01T00:00:00Z"}
+        ],
+        "roles": []
+    }))
+    .unwrap();
+    app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+    let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+    app.state.me = Some(me);
+    app.open_server_settings(10);
+    app.server_settings.as_mut().unwrap().tab = ServerSettingsTab::Members;
+
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("Search members"), "search field:\n{text}");
+    assert!(text.contains("2 members"), "count line:\n{text}");
+    assert!(text.contains("robbie"), "member row:\n{text}");
+    assert!(text.contains("BOT"), "bot tag:\n{text}");
+    assert!(text.contains("timed out"), "timeout tag:\n{text}");
+    // The owner can kick/ban the other member (not themselves).
+    assert!(
+        app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::KickMember(2))),
+        "owner kick button for bob"
+    );
+    assert!(
+        !app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::KickMember(1))),
+        "no kick button for the owner/self"
+    );
+
+    // Filtering narrows the rows to matches only.
+    app.server_settings.as_mut().unwrap().member_query.set("ali");
+    let mut canvas = test_canvas();
+    app.draw(&mut canvas);
+    let text = all_text(&canvas);
+    assert!(text.contains("1 members"), "filtered count:\n{text}");
+    assert!(
+        app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::ViewMember(1))),
+        "alice row remains"
+    );
+    assert!(
+        !app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::ViewMember(2))),
+        "robbie filtered out"
+    );
+}
+
+#[test]
 fn audit_log_tab_lists_entries_with_changes() {
     use wcord_ui::app::ServerSettingsTab;
 

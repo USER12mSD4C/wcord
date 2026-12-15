@@ -225,6 +225,7 @@ pub enum ServerSettingsTab {
     Bans,
     AuditLog,
     Emojis,
+    Members,
 }
 
 /// What a server settings row does.
@@ -267,6 +268,10 @@ pub enum ServerSettingsAction {
     LoadMoreAudit,
     UploadEmoji,
     DeleteEmoji(Snowflake),
+    FocusMemberQuery,
+    ViewMember(Snowflake),
+    KickMember(Snowflake),
+    BanMember(Snowflake),
     UnbanMember(Snowflake),
 }
 
@@ -302,6 +307,9 @@ pub struct ServerSettings {
     pub role_mentionable: bool,
     /// Which role field is focused: 0 none, 1 name, 2 color.
     pub role_focus: u8,
+    /// Member search text (Members tab).
+    pub member_query: crate::widgets::TextInput,
+    pub member_query_focused: bool,
     pub invites: Vec<Invite>,
     pub invites_loading: bool,
     pub bans: Vec<wcord_core::discord::model::GuildBan>,
@@ -7544,6 +7552,10 @@ impl WcordApp {
     /// Kick a member from the active guild (optimistic local removal).
     pub fn kick_member(&mut self, user_id: Snowflake) {
         let Some(guild_id) = self.active_guild else { return };
+        self.kick_member_guild(guild_id, user_id);
+    }
+
+    pub fn kick_member_guild(&mut self, guild_id: Snowflake, user_id: Snowflake) {
         let name = self.state.user_name(user_id);
         self.request(Pending::Server, RestRequest::KickMember { guild_id, user_id });
         if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
@@ -7556,6 +7568,10 @@ impl WcordApp {
     /// Ban a member from the active guild (optimistic local removal).
     pub fn ban_member(&mut self, user_id: Snowflake) {
         let Some(guild_id) = self.active_guild else { return };
+        self.ban_member_guild(guild_id, user_id);
+    }
+
+    pub fn ban_member_guild(&mut self, guild_id: Snowflake, user_id: Snowflake) {
         let name = self.state.user_name(user_id);
         self.request(Pending::Server, RestRequest::BanMember { guild_id, user_id });
         if let Some(guild) = self.state.guilds.get_mut(&guild_id) {

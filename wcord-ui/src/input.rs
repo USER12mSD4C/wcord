@@ -2029,6 +2029,7 @@ impl WcordApp {
                 // A click on the panel background drops input focus.
                 settings.name_focused = false;
                 settings.channel_focused = false;
+                settings.member_query_focused = false;
             }
             return;
         }
@@ -3452,6 +3453,7 @@ impl WcordApp {
                     (
                         settings.name_focused
                             || settings.channel_focused
+                            || settings.member_query_focused
                             || settings.edit_focus != 0
                             || settings.role_focus != 0,
                         settings.editing_channel.is_some()
@@ -3472,6 +3474,7 @@ impl WcordApp {
                 if let Some(settings) = &mut self.server_settings {
                     settings.name_focused = false;
                     settings.channel_focused = false;
+                    settings.member_query_focused = false;
                     settings.edit_focus = 0;
                     settings.role_focus = 0;
                 }
@@ -3482,7 +3485,7 @@ impl WcordApp {
             return;
         }
         if named == Some(NamedKey::Enter) {
-            let (name_focused, channel_focused, edit_focus, role_focus) = self
+            let (name_focused, channel_focused, edit_focus, role_focus, member_focused) = self
                 .server_settings
                 .as_ref()
                 .map(|settings| {
@@ -3491,10 +3494,15 @@ impl WcordApp {
                         settings.channel_focused,
                         settings.edit_focus,
                         settings.role_focus,
+                        settings.member_query_focused,
                     )
                 })
-                .unwrap_or((false, false, 0, 0));
-            if role_focus != 0 {
+                .unwrap_or((false, false, 0, 0, false));
+            if member_focused {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.member_query_focused = false;
+                }
+            } else if role_focus != 0 {
                 self.save_role();
             } else if edit_focus != 0 {
                 self.save_channel_edit();
@@ -3521,6 +3529,8 @@ impl WcordApp {
                 Some(&mut settings.name)
             } else if settings.channel_focused {
                 Some(&mut settings.channel_name)
+            } else if settings.member_query_focused {
+                Some(&mut settings.member_query)
             } else {
                 None
             };
@@ -3550,6 +3560,7 @@ impl WcordApp {
                     settings.tab = tab;
                     settings.name_focused = false;
                     settings.channel_focused = false;
+                    settings.member_query_focused = false;
                 }
                 if tab == ServerSettingsTab::Invites {
                     self.fetch_server_invites();
@@ -3565,12 +3576,14 @@ impl WcordApp {
                 if let Some(settings) = &mut self.server_settings {
                     settings.name_focused = true;
                     settings.channel_focused = false;
+                    settings.member_query_focused = false;
                 }
             }
             Action::FocusChannel => {
                 if let Some(settings) = &mut self.server_settings {
                     settings.channel_focused = true;
                     settings.name_focused = false;
+                    settings.member_query_focused = false;
                 }
             }
             Action::SaveName => self.save_server_name(),
@@ -3657,6 +3670,29 @@ impl WcordApp {
             Action::LoadMoreAudit => self.load_more_audit(),
             Action::UploadEmoji => self.pick_emoji_file(),
             Action::DeleteEmoji(emoji_id) => self.delete_emoji(emoji_id),
+            Action::FocusMemberQuery => {
+                if let Some(settings) = &mut self.server_settings {
+                    settings.member_query_focused = true;
+                    settings.name_focused = false;
+                    settings.channel_focused = false;
+                }
+            }
+            Action::ViewMember(user_id) => {
+                self.server_settings = None;
+                self.open_profile(user_id);
+            }
+            Action::KickMember(user_id) => {
+                if let Some(settings) = &self.server_settings {
+                    let guild_id = settings.guild_id;
+                    self.kick_member_guild(guild_id, user_id);
+                }
+            }
+            Action::BanMember(user_id) => {
+                if let Some(settings) = &self.server_settings {
+                    let guild_id = settings.guild_id;
+                    self.ban_member_guild(guild_id, user_id);
+                }
+            }
             Action::UnbanMember(user_id) => self.unban_member(user_id),
             Action::RevokeInvite(code) => self.revoke_server_invite(code),
         }
@@ -7792,6 +7828,116 @@ mod tests {
     }
 
     #[test]
+    fn members_tab_search_kick_ban_and_view_profile() {
+        use crate::app::{Pending, ServerSettingsAction, ServerSettingsTab};
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, User};
+
+        fn members_app(with_power: bool) -> crate::app::WcordApp {
+            let mut app = chat_app();
+            let my_roles = if with_power {
+                serde_json::json!(["20"])
+            } else {
+                serde_json::json!([])
+            };
+            let guild: Guild = serde_json::from_value(serde_json::json!({
+                "id": "80", "name": "Members",
+                "channels": [{"id": "61", "type": 0, "name": "chat", "guild_id": "80", "position": 0}],
+                "members": [
+                    {"user": {"id": "1", "username": "alice"}, "roles": my_roles},
+                    {"user": {"id": "2", "username": "bob"}, "roles": ["21"]},
+                    {"user": {"id": "3", "username": "mallory"}}
+                ],
+                // KICK_MEMBERS (1<<1) | BAN_MEMBERS (1<<2) = 6; my role outranks bob's.
+                "roles": [
+                    {"id": "20", "name": "mod", "permissions": "6", "position": 5},
+                    {"id": "21", "name": "helpers", "position": 1}
+                ]
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+            let me: User = serde_json::from_value(serde_json::json!({"id": "1", "username": "alice"})).unwrap();
+            app.state.me = Some(me);
+            app.active_guild = Some(80);
+            app.open_server_settings(80);
+            app.run_server_settings_action(ServerSettingsAction::Tab(ServerSettingsTab::Members));
+            app
+        }
+
+        let mut canvas = test_canvas();
+
+        // Without kick/ban power there are no moderation buttons.
+        let mut app = members_app(false);
+        app.draw(&mut canvas);
+        assert!(
+            !app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::KickMember(_))),
+            "no kick button without power"
+        );
+
+        let mut app = members_app(true);
+        app.draw(&mut canvas);
+        let kick_rect = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find_map(|(a, r)| matches!(a, ServerSettingsAction::KickMember(2)).then_some(*r))
+            .expect("kick bob button");
+        let ban_rect = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find_map(|(a, r)| matches!(a, ServerSettingsAction::BanMember(3)).then_some(*r))
+            .expect("ban mallory button");
+        // No buttons on our own row.
+        assert!(
+            !app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::KickMember(1) | ServerSettingsAction::BanMember(1))),
+            "no moderation buttons on self row"
+        );
+
+        // Search filters rows before drawing.
+        app.server_settings.as_mut().unwrap().member_query.set("BO");
+        app.draw(&mut canvas);
+        assert!(
+            app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::ViewMember(2))),
+            "bob row visible under filter"
+        );
+        assert!(
+            !app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::ViewMember(3))),
+            "mallory filtered out"
+        );
+        app.server_settings.as_mut().unwrap().member_query.clear();
+        app.draw(&mut canvas);
+
+        // Kick removes the member immediately and queues the request.
+        app.on_click(glam::Vec2::new(kick_rect.x + 4.0, kick_rect.y + 4.0));
+        assert!(
+            !app.state.guilds[&80].members.iter().any(|m| m.user.as_ref().map(|u| u.id) == Some(2)),
+            "bob removed on kick"
+        );
+        assert!(app.pending.values().any(|p| matches!(p, Pending::Server)), "kick request queued");
+
+        // Ban likewise.
+        app.on_click(glam::Vec2::new(ban_rect.x + 4.0, ban_rect.y + 4.0));
+        assert!(
+            !app.state.guilds[&80].members.iter().any(|m| m.user.as_ref().map(|u| u.id) == Some(3)),
+            "mallory removed on ban"
+        );
+
+        // Row click closes settings and opens the profile popout.
+        let mut app = members_app(true);
+        app.draw(&mut canvas);
+        let row_rect = app
+            .hit
+            .server_settings_rows
+            .iter()
+            .find_map(|(a, r)| matches!(a, ServerSettingsAction::ViewMember(2)).then_some(*r))
+            .expect("bob view row");
+        app.on_click(glam::Vec2::new(row_rect.x + 6.0, row_rect.y + 6.0));
+        assert!(app.server_settings.is_none(), "settings closes on view member");
+        assert!(app.profile.is_some(), "profile popout opens");
+    }
+
+    #[test]
     fn collapsible_items_expand_and_collapse_on_header_click() {
         use wcord_core::discord::gateway::GatewayEvent;
         use wcord_core::discord::model::Message;
@@ -8208,7 +8354,7 @@ mod tests {
         assert!(app.server_settings.is_some());
         app.draw(&mut canvas);
         assert!(app.hit.server_settings_panel.w > 700.0);
-        assert_eq!(app.hit.server_settings_tabs.len(), 7, "overview/channels/roles/invites/bans/audit/emojis");
+        assert_eq!(app.hit.server_settings_tabs.len(), 8, "overview/channels/roles/invites/bans/audit/emojis/members");
 
         // Channels tab: focus the name field, type, create.
         let (_, channels_tab) = app
