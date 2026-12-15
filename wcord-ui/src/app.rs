@@ -277,6 +277,7 @@ pub enum ServerSettingsAction {
     FetchAuditLog,
     LoadMoreAudit,
     CycleAuditFilter,
+    CycleAuditUser,
     UploadEmoji,
     DeleteEmoji(Snowflake),
     FocusMemberQuery,
@@ -372,6 +373,10 @@ pub struct ServerSettings {
     pub audit_loading: bool,
     /// Index into AUDIT_ACTION_FILTERS (0 = all actions).
     pub audit_filter_idx: u8,
+    /// Distinct actor ids from the latest audit fetch (filter menu).
+    pub audit_actors: Vec<Snowflake>,
+    /// Selected actor filter (None = anyone).
+    pub audit_user: Option<Snowflake>,
     pub scroll: f32,
     pub max_scroll: f32,
 }
@@ -3296,6 +3301,21 @@ impl WcordApp {
                         }
                     } else {
                         settings.audit_entries = entries;
+                        // Rebuild the actor filter menu from this page.
+                        let mut actors: Vec<Snowflake> = Vec::new();
+                        for entry in &settings.audit_entries {
+                            if let Some(user_id) = entry.user_id {
+                                if !actors.contains(&user_id) {
+                                    actors.push(user_id);
+                                }
+                            }
+                        }
+                        settings.audit_actors = actors;
+                        if let Some(selected) = settings.audit_user {
+                            if !settings.audit_actors.contains(&selected) {
+                                settings.audit_user = None;
+                            }
+                        }
                     }
                     settings.audit_loading = false;
                 }
@@ -7988,6 +8008,30 @@ impl WcordApp {
             .and_then(|(action_type, _)| *action_type)
     }
 
+    /// Current audit actor filter (None = anyone).
+    pub fn audit_user_filter(&self) -> Option<Snowflake> {
+        self.server_settings.as_ref().and_then(|settings| settings.audit_user)
+    }
+
+    /// Advance the audit actor filter (Anyone, then each known
+    /// actor) and refetch from the top.
+    pub fn cycle_audit_user(&mut self) {
+        if let Some(settings) = &mut self.server_settings {
+            let current = settings
+                .audit_user
+                .and_then(|user_id| settings.audit_actors.iter().position(|id| *id == user_id))
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            let next = if current >= settings.audit_actors.len() {
+                None
+            } else {
+                Some(settings.audit_actors[current])
+            };
+            settings.audit_user = next;
+        }
+        self.fetch_audit_log();
+    }
+
     /// Advance the audit action filter and refetch from the top.
     pub fn cycle_audit_filter(&mut self) {
         if let Some(settings) = &mut self.server_settings {
@@ -8003,9 +8047,10 @@ impl WcordApp {
         settings.audit_entries.clear();
         let guild_id = settings.guild_id;
         let action_type = self.audit_action_filter();
+        let user_id = self.audit_user_filter();
         self.request(
             Pending::AuditFetch { append: false },
-            RestRequest::FetchAuditLog { guild_id, before: None, action_type, user_id: None },
+            RestRequest::FetchAuditLog { guild_id, before: None, action_type, user_id },
         );
     }
 
@@ -8019,9 +8064,10 @@ impl WcordApp {
         settings.audit_loading = true;
         let guild_id = settings.guild_id;
         let action_type = self.audit_action_filter();
+        let user_id = self.audit_user_filter();
         self.request(
             Pending::AuditFetch { append: true },
-            RestRequest::FetchAuditLog { guild_id, before: Some(last), action_type, user_id: None },
+            RestRequest::FetchAuditLog { guild_id, before: Some(last), action_type, user_id },
         );
     }
 

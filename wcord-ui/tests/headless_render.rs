@@ -2541,6 +2541,7 @@ fn audit_log_tab_lists_entries_with_changes() {
         app.hit.server_settings_rows.iter().any(|(a, _)| matches!(a, ServerSettingsAction::CycleAuditFilter)),
         "filter pill hitbox"
     );
+    assert!(text.contains("User: Anyone >"), "user filter pill:\n{text}");
 }
 
 #[test]

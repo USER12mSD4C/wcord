@@ -5694,6 +5694,16 @@ impl WcordApp {
                 paint.rounded(filter, 6.0, self.theme.background_selected);
                 paint.centered_text(filter.x + filter.w / 2.0, filter.y + 20.0, &filter_text, 11.0, self.theme.text_normal, false);
                 self.hit.server_settings_rows.push((ServerSettingsAction::CycleAuditFilter, filter));
+                let user_label = settings
+                    .audit_user
+                    .map(|user_id| self.state.user_name(user_id))
+                    .unwrap_or_else(|| "Anyone".to_string());
+                let user_text = format!("User: {user_label} >");
+                let user_w = (text_width(&user_text, 11.0, false) + 16.0).max(110.0);
+                let user_filter = Rect::new(filter.right() + 8.0, y, user_w, 30.0);
+                paint.rounded(user_filter, 6.0, self.theme.background_selected);
+                paint.centered_text(user_filter.x + user_filter.w / 2.0, user_filter.y + 20.0, &user_text, 11.0, self.theme.text_normal, false);
+                self.hit.server_settings_rows.push((ServerSettingsAction::CycleAuditUser, user_filter));
                 y += 42.0;
                 if settings.audit_loading {
                     paint.text_top(content.x + 4.0, y, "Loading...", 12.0, self.theme.text_muted, false);

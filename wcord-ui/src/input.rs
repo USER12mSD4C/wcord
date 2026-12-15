@@ -3871,6 +3871,7 @@ impl WcordApp {
             Action::FetchAuditLog => self.fetch_audit_log(),
             Action::LoadMoreAudit => self.load_more_audit(),
             Action::CycleAuditFilter => self.cycle_audit_filter(),
+            Action::CycleAuditUser => self.cycle_audit_user(),
             Action::UploadEmoji => self.pick_emoji_file(),
             Action::DeleteEmoji(emoji_id) => self.delete_emoji(emoji_id),
             Action::FocusMemberQuery => {
@@ -8623,6 +8624,51 @@ mod tests {
         assert_eq!(app.config.voice_threshold, 0.0, "threshold clamps low");
         app.set_voice_threshold(0.25);
         assert_eq!(app.config.voice_threshold, 0.25);
+    }
+
+    #[test]
+    fn audit_user_filter_cycles_known_actors() {
+        use crate::app::Pending;
+        use wcord_core::discord::model::AuditLogEntry;
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        app.open_server_settings(10);
+        let entry = |id: u64, user_id: u64| -> AuditLogEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": id.to_string(), "target_id": "11", "action_type": 3, "user_id": user_id.to_string(), "changes": []
+            }))
+            .unwrap()
+        };
+
+        // First fetch collects distinct actors in order.
+        app.fetch_audit_log();
+        let pending_id = app.pending.iter().find_map(|(id, p)| matches!(p, Pending::AuditFetch { append: false }).then_some(*id)).unwrap();
+        app.handle_rest(
+            pending_id,
+            RestOutcome::AuditLog { entries: vec![entry(100, 7), entry(99, 1), entry(98, 7)], users: Vec::new() },
+        );
+        assert_eq!(app.server_settings.as_ref().unwrap().audit_actors, vec![7, 1]);
+        assert_eq!(app.audit_user_filter(), None);
+
+        app.cycle_audit_user();
+        assert_eq!(app.audit_user_filter(), Some(7));
+        assert!(app.pending.values().any(|p| matches!(p, Pending::AuditFetch { append: false })));
+        app.cycle_audit_user();
+        assert_eq!(app.audit_user_filter(), Some(1));
+        app.cycle_audit_user();
+        assert_eq!(app.audit_user_filter(), None, "wraps back to anyone");
+
+        // A later page without the selected actor drops the filter.
+        app.cycle_audit_user();
+        assert_eq!(app.audit_user_filter(), Some(7));
+        let pending_id = app.pending.iter().find_map(|(id, p)| matches!(p, Pending::AuditFetch { append: false }).then_some(*id)).unwrap();
+        app.handle_rest(
+            pending_id,
+            RestOutcome::AuditLog { entries: vec![entry(97, 1)], users: Vec::new() },
+        );
+        assert_eq!(app.audit_user_filter(), None, "stale actor selection dropped");
+        assert_eq!(app.server_settings.as_ref().unwrap().audit_actors, vec![1]);
     }
 
     #[test]
