@@ -337,6 +337,23 @@ pub struct GuildScheduledEvent {
     pub image: Option<String>,
 }
 
+/// An active stage instance in a stage channel.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StageInstance {
+    #[serde(with = "snowflake")]
+    pub id: Snowflake,
+    #[serde(default, with = "snowflake::option")]
+    pub channel_id: Option<Snowflake>,
+    #[serde(default, with = "snowflake::option")]
+    pub guild_id: Option<Snowflake>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub send_notification_to_all: bool,
+    #[serde(default)]
+    pub privacy_level: Option<u8>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ScheduledEventEntityMetadata {
     #[serde(default)]

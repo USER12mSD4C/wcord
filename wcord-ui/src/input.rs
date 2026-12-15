@@ -2897,6 +2897,26 @@ impl WcordApp {
                 if in_voice && self.active_guild.map(|g| self.can_move_members(g)).unwrap_or(false) {
                     entries.push(ContextEntry::new("Move to channel", ContextIcon::Join, ContextAction::MoveMemberTo(user)));
                 }
+                if in_voice && self.active_guild.map(|g| self.can_moderate_stage(g)).unwrap_or(false) {
+                    let guild_id = self.active_guild.unwrap();
+                    let vstate = self.voice_state_of(guild_id, user).cloned();
+                    let in_stage = vstate
+                        .as_ref()
+                        .and_then(|v| v.channel_id)
+                        .and_then(|c| self.state.channel(c))
+                        .map(|c| c.kind == wcord_core::discord::model::CHANNEL_STAGE)
+                        .unwrap_or(false);
+                    if in_stage {
+                        if let Some(v) = &vstate {
+                            if v.suppress {
+                                entries.push(ContextEntry::new("Invite to speak", ContextIcon::Mention, ContextAction::InviteSpeaker(user)));
+                            } else {
+                                let label = if v.mute { "Unmute speaker" } else { "Mute speaker" };
+                                entries.push(ContextEntry::new(label, ContextIcon::Volume, ContextAction::MuteSpeaker(user)));
+                            }
+                        }
+                    }
+                }
             }
             if let Some(guild_id) = self.active_guild {
                 let (can_kick, can_ban, can_timeout) = self.moderation_power(guild_id, user);
@@ -3158,6 +3178,8 @@ impl WcordApp {
             ContextAction::RenameGroupDm(channel) => self.begin_rename_dm(channel),
             ContextAction::OpenGroupAdd(channel) => self.open_group_add(channel),
             ContextAction::MoveMemberTo(user) => self.open_move_picker(user),
+            ContextAction::InviteSpeaker(user) => self.invite_speaker(user),
+            ContextAction::MuteSpeaker(user) => self.mute_speaker(user),
             ContextAction::ForwardMessage { channel, message } => self.begin_forward(channel, message),
             ContextAction::ServerSettings(guild) => self.open_server_settings(guild),
             ContextAction::ViewPins { channel } => {
@@ -6736,6 +6758,97 @@ mod tests {
         assert!(app.requesting_speak, "click requests to speak");
         app.on_click(glam::Vec2::new(btn.x + btn.w / 2.0, btn.y + btn.h / 2.0));
         assert!(!app.requesting_speak, "second click cancels the request");
+    }
+
+    #[test]
+    fn stage_moderation_invite_and_mute_speaker() {
+        use crate::app::Pending;
+        use wcord_core::discord::gateway::GatewayEvent;
+        use wcord_core::discord::model::{Guild, StageInstance, VoiceState};
+        use wcord_core::discord::RestOutcome;
+
+        let mut app = chat_app();
+        let mut canvas = test_canvas();
+        let guild: Guild = serde_json::from_value(serde_json::json!({
+            "id": "77", "name": "Stage Guild",
+            "channels": [
+                {"id": "11", "type": 0, "name": "general", "guild_id": "77", "position": 0},
+                {"id": "25", "type": 13, "name": "Town Hall", "guild_id": "77", "position": 1}
+            ],
+            "members": [
+                {"user": {"id": "1", "username": "me"}, "roles": ["11"]},
+                {"user": {"id": "42", "username": "kai"}, "roles": []},
+                {"user": {"id": "43", "username": "bob"}, "roles": []}
+            ],
+            "roles": [
+                {"id": "77", "name": "@everyone", "position": 0, "permissions": "0"},
+                {"id": "11", "name": "mod", "position": 1, "permissions": "4194304"}
+            ]
+        }))
+        .unwrap();
+        app.state.apply(&GatewayEvent::GuildCreate(Box::new(guild)));
+        app.state.me = Some(serde_json::from_value::<wcord_core::discord::model::User>(
+            serde_json::json!({"id": "1", "username": "me"}),
+        ).unwrap());
+        app.active_guild = Some(77);
+        app.select_channel(11);
+        assert!(app.can_moderate_stage(77), "MUTE_MEMBERS grants stage moderation");
+
+        for (user_id, suppress) in [(42u64, true), (43u64, false)] {
+            let voice: VoiceState = serde_json::from_value(serde_json::json!({
+                "guild_id": "77", "channel_id": "25", "user_id": user_id.to_string(), "suppress": suppress
+            }))
+            .unwrap();
+            app.state.apply(&GatewayEvent::VoiceState(Box::new(voice)));
+        }
+
+        // Audience member menu offers Invite to speak; speaker menu offers Mute.
+        app.draw(&mut canvas);
+        let kai_row = app.hit.member_rows.iter().find(|(id, _)| *id == 42).expect("kai member row").1;
+        app.on_right_click(glam::Vec2::new(kai_row.x + 10.0, kai_row.y + 10.0));
+        let labels: Vec<String> = app.context_menu.as_ref().unwrap().entries.iter().map(|e| e.label.clone()).collect();
+        assert!(labels.iter().any(|l| l == "Invite to speak"), "audience menu: {labels:?}");
+        app.context_menu = None;
+
+        let bob_row = app.hit.member_rows.iter().find(|(id, _)| *id == 43).expect("bob member row").1;
+        app.on_right_click(glam::Vec2::new(bob_row.x + 10.0, bob_row.y + 10.0));
+        let labels: Vec<String> = app.context_menu.as_ref().unwrap().entries.iter().map(|e| e.label.clone()).collect();
+        assert!(labels.iter().any(|l| l == "Mute speaker"), "speaker menu: {labels:?}");
+        app.context_menu = None;
+
+        // Muting a speaker flips state optimistically and rolls back on error.
+        app.mute_speaker(43);
+        assert!(app.voice_state_of(77, 43).unwrap().mute, "optimistic mute");
+        let pending_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::StageMute { .. }).then_some(*id))
+            .expect("stage mute pending");
+        app.handle_rest(
+            pending_id,
+            RestOutcome::Error { status: Some(403), message: "missing access".into(), retry_after: None },
+        );
+        assert!(!app.voice_state_of(77, 43).unwrap().mute, "failed mute rolls back");
+
+        // Inviting chains fetch-instance -> invite PUT.
+        app.invite_speaker(42);
+        let fetch_id = app
+            .pending
+            .iter()
+            .find_map(|(id, p)| matches!(p, Pending::InviteSpeaker { channel_id: 25, .. }).then_some(*id))
+            .expect("stage instance fetch pending");
+        app.handle_rest(
+            fetch_id,
+            RestOutcome::StageInstance(Some(Box::new(StageInstance {
+                id: 900,
+                channel_id: Some(25),
+                ..Default::default()
+            }))),
+        );
+        assert!(
+            app.pending.values().any(|p| matches!(p, Pending::InviteSpeaker { channel_id: 25, user_id: 42 })),
+            "invite PUT queued after instance resolves"
+        );
     }
 
     #[test]

@@ -52,6 +52,12 @@ pub enum RestRequest {
     EditMessage { channel_id: Snowflake, message_id: Snowflake, content: String },
     DeleteMessage { channel_id: Snowflake, message_id: Snowflake },
     MoveVoiceMember { guild_id: Snowflake, user_id: Snowflake, channel_id: Option<Snowflake> },
+    /// Moderator stage/voice control: server-mute a voice member.
+    SetVoiceMemberMute { channel_id: Snowflake, user_id: Snowflake, mute: bool },
+    /// The active stage instance for a stage channel (if any).
+    FetchStageInstance { channel_id: Snowflake },
+    /// Invite an audience member to speak on a stage.
+    InviteSpeaker { channel_id: Snowflake, instance_id: Snowflake, user_id: Snowflake },
     AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
     SendTyping { channel_id: Snowflake },
     CreateDm { recipient_id: Snowflake },
@@ -180,6 +186,7 @@ pub enum RestOutcome {
     InviteCreated(Box<Invite>),
     GuildInvites(Vec<Invite>),
     ScheduledEvents { guild_id: Snowflake, events: Vec<GuildScheduledEvent> },
+    StageInstance(Option<Box<StageInstance>>),
     ApplicationCommands {
         scope: AppCommandScope,
         commands: Vec<ApplicationCommand>,
@@ -271,9 +278,9 @@ impl RestRequest {
             RestRequest::VotePoll { .. } => "PUT",
             RestRequest::EditMessage { .. } | RestRequest::SetUserNote { .. } | RestRequest::EditOwnBio { .. } | RestRequest::EditOwnAvatar { .. } | RestRequest::EditChannel { .. } => "PATCH",
             RestRequest::DeleteMessage { .. } | RestRequest::UnpinMessage { .. } => "DELETE",
-            RestRequest::AddGroupRecipient { .. } => "PUT",
+            RestRequest::AddGroupRecipient { .. } | RestRequest::InviteSpeaker { .. } => "PUT",
             RestRequest::CreateThreadFromMessage { .. } | RestRequest::CreateForumPost { .. } | RestRequest::CreateRole { .. } => "POST",
-            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } => "PATCH",
+            RestRequest::EditRole { .. } | RestRequest::TimeoutMember { .. } | RestRequest::EditMemberNick { .. } | RestRequest::MoveVoiceMember { .. } | RestRequest::SetVoiceMemberMute { .. } => "PATCH",
             RestRequest::DeleteRole { .. } => "DELETE",
             RestRequest::JoinThread { .. } | RestRequest::AddMemberRole { .. } => "PUT",
             RestRequest::RemoveMemberRole { .. } | RestRequest::KickMember { .. } => "DELETE",
@@ -299,7 +306,7 @@ impl RestRequest {
             RestRequest::SubmitModalWithFiles { .. } => "POST",
             RestRequest::CreateGuildChannel { .. } | RestRequest::CreateInvite { .. } => "POST",
             RestRequest::DeleteChannel { .. } | RestRequest::DeleteInvite { .. } => "DELETE",
-            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } => "GET",
+            RestRequest::FetchGuildInvites { .. } | RestRequest::FetchScheduledEvents { .. } | RestRequest::FetchStageInstance { .. } => "GET",
 }
     }
 
@@ -437,6 +444,15 @@ impl RestRequest {
             RestRequest::CreateInvite { channel_id } => format!("{api_base}/channels/{channel_id}/invites"),
             RestRequest::FetchGuildInvites { guild_id } => format!("{api_base}/guilds/{guild_id}/invites"),
             RestRequest::FetchScheduledEvents { guild_id } => format!("{api_base}/guilds/{guild_id}/scheduled-events?with_user_count=true"),
+            RestRequest::SetVoiceMemberMute { channel_id, user_id, .. } => {
+                format!("{api_base}/channels/{channel_id}/voice-members/{user_id}")
+            }
+            RestRequest::FetchStageInstance { channel_id } => {
+                format!("{api_base}/channels/{channel_id}/stage-instances/active")
+            }
+            RestRequest::InviteSpeaker { channel_id, instance_id, user_id } => {
+                format!("{api_base}/channels/{channel_id}/stage-instances/{instance_id}/speakers/{user_id}")
+            }
             RestRequest::FetchMessagesAround { channel_id, around } => {
                 format!("{api_base}/channels/{channel_id}/messages?around={around}&limit=50")
             }
@@ -486,6 +502,9 @@ impl RestRequest {
             RestRequest::GetMe => "GET /users/@me".into(),
             RestRequest::FetchMessages { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
             RestRequest::FetchMessagesAround { channel_id, .. } => format!("GET /channels/{channel_id}/messages"),
+            RestRequest::SetVoiceMemberMute { channel_id, .. } => format!("PATCH /channels/{channel_id}/voice-members"),
+            RestRequest::FetchStageInstance { channel_id } => format!("GET /channels/{channel_id}/stage-instances/active"),
+            RestRequest::InviteSpeaker { channel_id, .. } => format!("PUT /channels/{channel_id}/stage-instances/speakers"),
             RestRequest::SearchMessages { guild_id: Some(guild_id), .. } => format!("GET /guilds/{guild_id}/messages/search"),
             RestRequest::SearchMessages { channel_id: Some(channel_id), .. } => format!("GET /channels/{channel_id}/messages/search"),
             RestRequest::SearchMessages { .. } => "GET /messages/search".into(),
@@ -649,6 +668,9 @@ impl RestRequest {
             }
             RestRequest::EditMemberNick { nick, .. } => {
                 RequestBody::Json(json!({ "nick": nick }))
+            }
+            RestRequest::SetVoiceMemberMute { mute, .. } => {
+                RequestBody::Json(json!({ "mute": mute }))
             }
             RestRequest::MoveVoiceMember { channel_id, .. } => {
                 RequestBody::Json(json!({
@@ -1375,6 +1397,10 @@ fn outcome_from_json(request: &RestRequest, value: Value) -> RestOutcome {
         RestRequest::SendSoundboardSound { .. } => RestOutcome::Done,
         RestRequest::AddGroupRecipient { .. } => RestOutcome::Done,
         RestRequest::MoveVoiceMember { .. } => RestOutcome::Done,
+        RestRequest::SetVoiceMemberMute { .. } | RestRequest::InviteSpeaker { .. } => RestOutcome::Done,
+        RestRequest::FetchStageInstance { .. } => serde_json::from_value::<StageInstance>(value)
+            .map(|instance| RestOutcome::StageInstance(Some(Box::new(instance))))
+            .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad stage instance payload: {e}"), retry_after: None }),
         RestRequest::SendSticker { channel_id, .. } => serde_json::from_value::<Message>(value)
             .map(|message| RestOutcome::MessageSent { channel_id: *channel_id, nonce: String::new(), message })
             .unwrap_or_else(|e| RestOutcome::Error { status: None, message: format!("bad message payload: {e}"), retry_after: None }),
@@ -2309,6 +2335,20 @@ mod tests {
             RequestBody::Json(body) => assert_eq!(body["channel_id"], serde_json::Value::Null),
             _ => panic!("expected a JSON body"),
         }
+
+        let stage_mute = RestRequest::SetVoiceMemberMute { channel_id: 25, user_id: 42, mute: true };
+        assert_eq!(stage_mute.method(), "PATCH");
+        assert_eq!(stage_mute.path("https://x/api"), "https://x/api/channels/25/voice-members/42");
+        match stage_mute.body() {
+            RequestBody::Json(body) => assert_eq!(body["mute"], true),
+            _ => panic!("expected a JSON body"),
+        }
+        let stage_instance = RestRequest::FetchStageInstance { channel_id: 25 };
+        assert_eq!(stage_instance.method(), "GET");
+        assert_eq!(stage_instance.path("https://x/api"), "https://x/api/channels/25/stage-instances/active");
+        let invite_speaker = RestRequest::InviteSpeaker { channel_id: 25, instance_id: 900, user_id: 42 };
+        assert_eq!(invite_speaker.method(), "PUT");
+        assert_eq!(invite_speaker.path("https://x/api"), "https://x/api/channels/25/stage-instances/900/speakers/42");
 
         let add_recipient = RestRequest::AddGroupRecipient { channel_id: 7, user_id: 42 };
         assert_eq!(add_recipient.method(), "PUT");

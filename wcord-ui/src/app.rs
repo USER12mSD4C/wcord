@@ -180,6 +180,8 @@ pub enum ContextAction {
     RenameGroupDm(Snowflake),
     OpenGroupAdd(Snowflake),
     MoveMemberTo(Snowflake),
+    InviteSpeaker(Snowflake),
+    MuteSpeaker(Snowflake),
     ForwardMessage { channel: Snowflake, message: Snowflake },
     /// Per-user volume slider row (dragged, not clicked).
     UserVolume(Snowflake),
@@ -547,6 +549,8 @@ pub enum Pending {
     ScheduledEvents { guild_id: Snowflake },
     AddGroupRecipient { channel_id: Snowflake, user_id: Snowflake },
     MoveMember { guild_id: Snowflake, user_id: Snowflake, prev_state: Option<wcord_core::discord::model::VoiceState> },
+    InviteSpeaker { channel_id: Snowflake, user_id: Snowflake },
+    StageMute { guild_id: Snowflake, channel_id: Snowflake, user_id: Snowflake, prev_mute: bool },
     Search { query: String },
     Pin { channel_id: Snowflake, message_id: Snowflake },
     Threads { channel_id: Snowflake },
@@ -2666,6 +2670,23 @@ impl WcordApp {
                 }
                 self.dirty = true;
             }
+            RestOutcome::StageInstance(instance) => {
+                if let Pending::InviteSpeaker { channel_id, user_id } = pending {
+                    match instance {
+                        Some(instance) => {
+                            self.request(
+                                Pending::InviteSpeaker { channel_id, user_id },
+                                RestRequest::InviteSpeaker {
+                                    channel_id,
+                                    instance_id: instance.id,
+                                    user_id,
+                                },
+                            );
+                        }
+                        None => self.toast_text("no active stage to invite to"),
+                    }
+                }
+            }
             RestOutcome::SearchMessages(messages) => {
                 // Only apply if the query hasn't moved on since firing.
                 if let Pending::Search { query } = &pending {
@@ -2759,6 +2780,11 @@ impl WcordApp {
                 Pending::MoveMember { user_id, .. } => {
                     if let Some(user) = self.state.users.get(&user_id) {
                         self.toast_text(format!("moved {}", user.display_name()));
+                    }
+                }
+                Pending::InviteSpeaker { user_id, .. } => {
+                    if let Some(user) = self.state.users.get(&user_id) {
+                        self.toast_text(format!("invited {} to speak", user.display_name()));
                     }
                 }
                 _ => {}
@@ -2863,6 +2889,13 @@ impl WcordApp {
                         guild.voice_states.retain(|s| s.user_id != *user_id);
                         if let Some(prev) = prev_state {
                             guild.voice_states.push(prev.clone());
+                        }
+                    }
+                }
+                if let Pending::StageMute { guild_id, user_id, prev_mute, .. } = &pending {
+                    if let Some(guild) = self.state.guilds.get_mut(guild_id) {
+                        for state in guild.voice_states.iter_mut().filter(|s| s.user_id == *user_id) {
+                            state.mute = *prev_mute;
                         }
                     }
                 }
@@ -7499,6 +7532,71 @@ impl WcordApp {
             (role.id == guild_id || member.roles.contains(&role.id))
                 && role.permissions & 0x18 != 0
         })
+    }
+
+    /// Whether our member may moderate a stage (MANAGE_CHANNELS or
+    /// MUTE_MEMBERS, ADMINISTRATOR, or guild owner): inviting speakers
+    /// and muting them go through this gate.
+    pub fn can_moderate_stage(&self, guild_id: Snowflake) -> bool {
+        let Some(me) = self.state.me.as_ref().map(|me| me.id) else { return false };
+        let Some(guild) = self.state.guilds.get(&guild_id) else { return false };
+        if guild.owner_id == Some(me) {
+            return true;
+        }
+        let Some(member) = guild
+            .members
+            .iter()
+            .find(|member| member.user.as_ref().map(|u| u.id) == Some(me))
+        else {
+            return false;
+        };
+        // ADMINISTRATOR (1<<3) | MANAGE_CHANNELS (1<<4) | MUTE_MEMBERS (1<<22).
+        guild.roles.iter().any(|role| {
+            (role.id == guild_id || member.roles.contains(&role.id))
+                && role.permissions & 0x400018 != 0
+        })
+    }
+
+    /// Our cached voice state for a user in a guild, if any.
+    pub fn voice_state_of(&self, guild_id: Snowflake, user_id: Snowflake) -> Option<&wcord_core::discord::model::VoiceState> {
+        self.state
+            .guilds
+            .get(&guild_id)
+            .and_then(|guild| guild.voice_states.iter().find(|v| v.user_id == user_id))
+    }
+
+    /// Invite an audience member to speak: fetch the active stage
+    /// instance first (the invite needs its id), chained in the
+    /// StageInstance outcome handler.
+    pub fn invite_speaker(&mut self, user_id: Snowflake) {
+        let Some(guild_id) = self.active_guild else { return };
+        let Some(channel_id) = self.voice_state_of(guild_id, user_id).and_then(|v| v.channel_id) else { return };
+        self.request(
+            Pending::InviteSpeaker { channel_id, user_id },
+            RestRequest::FetchStageInstance { channel_id },
+        );
+    }
+
+    /// Server-mute/unmute a stage speaker (optimistic, rolled back
+    /// on request failure).
+    pub fn mute_speaker(&mut self, user_id: Snowflake) {
+        let Some(guild_id) = self.active_guild else { return };
+        let Some((channel_id, prev_mute)) = self
+            .voice_state_of(guild_id, user_id)
+            .and_then(|v| v.channel_id.map(|c| (c, v.mute)))
+        else {
+            return;
+        };
+        if let Some(guild) = self.state.guilds.get_mut(&guild_id) {
+            for state in guild.voice_states.iter_mut().filter(|s| s.user_id == user_id) {
+                state.mute = !prev_mute;
+            }
+        }
+        self.dirty = true;
+        self.request(
+            Pending::StageMute { guild_id, channel_id, user_id, prev_mute },
+            RestRequest::SetVoiceMemberMute { channel_id, user_id, mute: !prev_mute },
+        );
     }
 
     /// Whether our member holds MANAGE_THREADS (or ADMINISTRATOR, or
